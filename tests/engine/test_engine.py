@@ -741,13 +741,15 @@ def test_shading_off_when_no_mode_active_and_unknown_blocks_off() -> None:
     assert shading.raw_decision is OFF
     assert shading.trace.code == "none"
 
-    # Missing forecast_2h makes mandatory mode 3 UNKNOWN while all other modes are false.
+    # Missing forecast_2h makes mandatory modes 2 and 3 UNKNOWN; the highest
+    # priority unknown mode supplies the trace reason.
     missing_fc2 = make_snapshot(drop=(KEY_FORECAST_2H,))
     unknown_result = step(missing_fc2, config)
+    assert mode_of(unknown_result, 2).state is U
     assert mode_of(unknown_result, 3).state is U
     unknown_shading = unknown_result.windows[WINDOW_ID].rules[RuleKind.SHADING]
     assert unknown_shading.raw_decision is UNKNOWN
-    assert unknown_shading.trace.code == "cooling_release"
+    assert unknown_shading.trace.code == "wind_cooling"
 
 
 # ---------------------------------------------------------------------------
@@ -1510,3 +1512,235 @@ def test_measured_radiation_is_accepted_in_both_policies_and_marked() -> None:
     assert replay.not_live_equivalent is True
     assert live.windows[WINDOW_ID].load is not None
     assert replay.windows[WINDOW_ID].load is not None
+
+
+# ---------------------------------------------------------------------------
+# Fix round 1: mandatory inputs, source provenance, derived wind opportunity
+
+
+def _resolved(value: float, source: Source, now: datetime = NOW) -> ResolvedReading:
+    return ResolvedReading(value=value, quality=Quality.OK, source=source, observed_at=now)
+
+
+@pytest.mark.parametrize("missing_key", [indoor_temp_key(WINDOW_ID), KEY_GHI])
+def test_mode2_missing_mandatory_is_unknown_even_with_calm_wind(missing_key: str) -> None:
+    config = make_config(make_window())
+    values = wind_values(NOW)
+    values[KEY_WIND_KMH] = 5.0
+    values[missing_key] = None
+
+    result = step(make_snapshot(values=values), config)
+
+    assert mode_of(result, 2).state is U
+    assert result.windows[WINDOW_ID].rules[RuleKind.WIND_COOLING].raw_decision is UNKNOWN
+
+
+@pytest.mark.parametrize("missing_key", [indoor_temp_key(WINDOW_ID), KEY_GHI])
+def test_mode2_missing_mandatory_is_unknown_before_stability(missing_key: str) -> None:
+    config = make_config(make_window())
+    values = wind_values(NOW)
+    values[missing_key] = None
+
+    # Fresh state: raw stability is true but the 10-minute timer is not stable yet.
+    result = step(make_snapshot(values=values), config)
+
+    assert result.engine_state.wind_stable is False
+    assert mode_of(result, 2).state is U
+
+
+def test_mode2_complete_inputs_before_stability_is_legitimate_false() -> None:
+    config = make_config(make_window())
+    result = step(make_snapshot(values=wind_values(NOW)), config)
+
+    assert result.engine_state.wind_stable is False
+    assert mode_of(result, 2).state is F
+
+
+def test_mode2_dhi_above_ghi_load_failure_is_unknown_without_stability() -> None:
+    config = make_config(make_window())
+    values = wind_values(NOW)
+    values[KEY_DHI] = 50.0  # > GHI 40 -> load unusable / GHI mandatory missing
+
+    result = step(make_snapshot(values=values), config)
+
+    assert result.windows[WINDOW_ID].load is None
+    assert result.engine_state.wind_stable is False
+    assert mode_of(result, 2).state is U
+
+
+@pytest.mark.parametrize("source", [Source.MODEL, Source.FORECAST, Source.ARCHIVE, Source.EXTERNAL])
+@pytest.mark.parametrize("policy", [Policy.LIVE, Policy.REPLAY])
+def test_indoor_temperature_requires_measured_source(source: Source, policy: Policy) -> None:
+    config = make_config(_active_solar_window())
+    snapshot = make_snapshot(values={indoor_temp_key(WINDOW_ID): _resolved(24.0, source)})
+
+    result = step(snapshot, config, policy=policy)
+    mode4 = mode_of(result, 4)
+
+    assert mode4.state is U
+    indoor_cond = next(c for c in mode4.conditions if c.key == "indoor_above_ziel_a_preheat")
+    assert indoor_cond.state is U
+    assert indoor_cond.reason == f"source_{source.value}_not_allowed"
+    assert result.windows[WINDOW_ID].rules[RuleKind.SHADING].raw_decision is not ON
+
+
+def test_archive_outdoor_temperature_only_accepted_in_replay() -> None:
+    config = make_config(make_window(schwelle_poa_an=300.0, temp_innen_a=22.0, temp_aussen_a=15.0))
+    snapshot = make_snapshot(
+        values={
+            indoor_temp_key(WINDOW_ID): 15.0,
+            KEY_TEMP_OUTDOOR: _resolved(25.0, Source.ARCHIVE),
+        }
+    )
+
+    replay = step(snapshot, config, policy=Policy.REPLAY)
+    live = step(snapshot, config, policy=Policy.LIVE)
+
+    assert mode_of(replay, 4).state is T
+    assert mode_of(live, 4).state is U
+    assert live.windows[WINDOW_ID].rules[RuleKind.SHADING].raw_decision is not ON
+
+
+@pytest.mark.parametrize("source", [Source.MODEL, Source.FORECAST, Source.EXTERNAL])
+def test_outdoor_wrong_source_rejected_even_in_replay(source: Source) -> None:
+    config = make_config(make_window(schwelle_poa_an=300.0, temp_innen_a=22.0, temp_aussen_a=15.0))
+    snapshot = make_snapshot(
+        values={
+            indoor_temp_key(WINDOW_ID): 15.0,
+            KEY_TEMP_OUTDOOR: _resolved(25.0, source),
+        }
+    )
+
+    result = step(snapshot, config, policy=Policy.REPLAY)
+
+    assert mode_of(result, 4).state is U
+    assert result.windows[WINDOW_ID].rules[RuleKind.SHADING].raw_decision is not ON
+
+
+def test_archive_wind_and_gust_only_accepted_in_replay() -> None:
+    config = make_config(make_window())
+    values = wind_values(NOW)
+    values[KEY_WIND_KMH] = _resolved(10.0, Source.ARCHIVE)
+    values[KEY_GUST_KMH] = _resolved(20.0, Source.ARCHIVE)
+    snapshot = make_snapshot(values=values)
+
+    replay = step(snapshot, config, pre_stable_state(NOW), policy=Policy.REPLAY)
+    live = step(snapshot, config, pre_stable_state(NOW), policy=Policy.LIVE)
+
+    assert mode_of(replay, 2).state is T
+    assert mode_of(live, 2).state is U
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [(KEY_TEMP_OUTDOOR, 25.0), (KEY_WIND_KMH, 10.0), (KEY_GUST_KMH, 20.0)],
+)
+@pytest.mark.parametrize("policy", [Policy.LIVE, Policy.REPLAY])
+def test_model_source_is_inadmissible_everywhere(key: str, value: float, policy: Policy) -> None:
+    config = make_config(make_window())
+    values = wind_values(NOW)
+    values[key] = _resolved(value, Source.MODEL)
+
+    result = step(make_snapshot(values=values), config, pre_stable_state(NOW), policy=policy)
+
+    assert mode_of(result, 2).state is U
+
+
+@pytest.mark.parametrize("source", [Source.MEASURED, Source.ARCHIVE, Source.MODEL, Source.EXTERNAL])
+def test_forecast_1h_requires_forecast_source(source: Source) -> None:
+    config = make_config(make_window())
+    values = wind_values(NOW)
+    values[KEY_FORECAST_1H] = _resolved(18.0, source)
+
+    result = step(make_snapshot(values=values), config, pre_stable_state(NOW))
+
+    assert mode_of(result, 2).state is U
+
+
+def test_forecast_2h_requires_forecast_source() -> None:
+    config = make_config(make_window())
+    values = wind_values(NOW)
+    values[KEY_FORECAST_2H] = _resolved(17.0, Source.MEASURED)
+
+    result = step(make_snapshot(values=values), config, pre_stable_state(NOW))
+
+    assert mode_of(result, 2).state is U
+
+
+@pytest.mark.parametrize("source", [Source.MEASURED, Source.ARCHIVE, Source.MODEL, Source.EXTERNAL])
+def test_daily_high_requires_forecast_source(source: Source) -> None:
+    config = make_config(make_window())
+    snapshot = make_snapshot(
+        values={
+            indoor_temp_key(WINDOW_ID): 22.0,
+            KEY_TEMP_OUTDOOR: 26.0,
+            KEY_DAILY_HIGH: _resolved(30.0, source),
+            KEY_FORECAST_1H: 27.0,
+            KEY_FORECAST_2H: 28.0,
+        }
+    )
+
+    result = step(snapshot, config, policy=Policy.REPLAY)
+
+    assert mode_of(result, 7).state is U
+    assert result.windows[WINDOW_ID].rules[RuleKind.SHADING].raw_decision is not ON
+
+
+@pytest.mark.parametrize("source", [Source.MEASURED, Source.ARCHIVE, Source.MODEL, Source.EXTERNAL])
+def test_daily_high_peak_at_requires_forecast_source(source: Source) -> None:
+    config = make_config(make_window())
+    values = wind_values(NOW)
+    values[KEY_DAILY_HIGH_PEAK_AT] = _resolved(NOW.timestamp() - 60.0, source)
+
+    result = step(make_snapshot(values=values), config, pre_stable_state(NOW))
+
+    # Rejected peak -> time OR UNKNOWN (hour 13 < 17, sun el >= 20).
+    assert mode_of(result, 2).state is U
+
+
+@pytest.mark.parametrize("source", [Source.MEASURED, Source.ARCHIVE, Source.MODEL, Source.FORECAST])
+@pytest.mark.parametrize("policy", [Policy.LIVE, Policy.REPLAY])
+def test_warning_and_maintenance_require_external_source(source: Source, policy: Policy) -> None:
+    config = make_config(make_window())
+
+    warning_result = step(
+        make_snapshot(values={KEY_WEATHER_WARNING: _resolved(0.0, source)}),
+        config,
+        policy=policy,
+    )
+    assert mode_of(warning_result, 1).state is U
+    assert warning_result.windows[WINDOW_ID].rules[RuleKind.SHADING].raw_decision is UNKNOWN
+
+    maintenance_result = step(
+        make_snapshot(values={KEY_MAINTENANCE: _resolved(0.0, source)}),
+        config,
+        policy=policy,
+    )
+    assert mode_of(maintenance_result, 0).state is U
+    assert maintenance_result.windows[WINDOW_ID].rules[RuleKind.SHADING].raw_decision is UNKNOWN
+
+
+def test_mode7_stays_blocked_by_derived_wind_opportunity_when_switch_off() -> None:
+    config = make_config(make_window(), wind_cooling=False)
+    values = {
+        indoor_temp_key(WINDOW_ID): 22.0,
+        KEY_TEMP_OUTDOOR: 26.0,
+        KEY_DAILY_HIGH: 30.0,
+        KEY_FORECAST_1H: 22.0,
+        KEY_FORECAST_2H: 21.0,
+        KEY_DAILY_HIGH_PEAK_AT: NOW.timestamp() - 60.0,
+        KEY_GHI: 40.0,
+        KEY_DHI: 30.0,
+        KEY_WIND_KMH: 10.0,
+        KEY_GUST_KMH: 20.0,
+    }
+    snapshot = make_snapshot(values=values)
+
+    result = step(snapshot, config, pre_stable_state(NOW))
+    mode7_conditions = {c.key: c for c in mode_of(result, 7).conditions}
+
+    assert mode_of(result, 2).state is F
+    assert mode7_conditions["wind_cooling_opportunity"].state is T
+    assert mode7_conditions["not_wind_cooling_opportunity"].state is F
+    assert mode_of(result, 7).state is F
+    assert result.windows[WINDOW_ID].rules[RuleKind.SHADING].raw_decision is OFF

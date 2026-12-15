@@ -316,16 +316,34 @@ def _rule_settings(config: SystemConfig, window: WindowConfig) -> RuleSettings:
     )
 
 
-_ALLOWED_RADIATION_SOURCES = {
-    Policy.LIVE: frozenset({Source.MEASURED}),
-    Policy.REPLAY: frozenset({Source.MEASURED, Source.ARCHIVE}),
+_MEASURED_ONLY = frozenset({Source.MEASURED})
+_OBSERVED_SOURCES = frozenset({Source.MEASURED, Source.ARCHIVE})
+_FORECAST_ONLY = frozenset({Source.FORECAST})
+_EXTERNAL_ONLY = frozenset({Source.EXTERNAL})
+
+# Per-signal source provenance (ruling I2). MODEL is inadmissible everywhere
+# (O4: the thermal model is never a rule input). FORECAST radiation is never
+# usable; archive observations are only accepted in REPLAY for weather/radiation.
+_ALLOWED_SOURCES: dict[str, dict[Policy, frozenset[Source]]] = {
+    "ghi": {Policy.LIVE: _MEASURED_ONLY, Policy.REPLAY: _OBSERVED_SOURCES},
+    "dhi": {Policy.LIVE: _MEASURED_ONLY, Policy.REPLAY: _OBSERVED_SOURCES},
+    "outdoor": {Policy.LIVE: _MEASURED_ONLY, Policy.REPLAY: _OBSERVED_SOURCES},
+    "wind": {Policy.LIVE: _MEASURED_ONLY, Policy.REPLAY: _OBSERVED_SOURCES},
+    "gust": {Policy.LIVE: _MEASURED_ONLY, Policy.REPLAY: _OBSERVED_SOURCES},
+    "indoor": {Policy.LIVE: _MEASURED_ONLY, Policy.REPLAY: _MEASURED_ONLY},
+    "forecast_1h": {Policy.LIVE: _FORECAST_ONLY, Policy.REPLAY: _FORECAST_ONLY},
+    "forecast_2h": {Policy.LIVE: _FORECAST_ONLY, Policy.REPLAY: _FORECAST_ONLY},
+    "daily_high": {Policy.LIVE: _FORECAST_ONLY, Policy.REPLAY: _FORECAST_ONLY},
+    "daily_high_peak_at": {Policy.LIVE: _FORECAST_ONLY, Policy.REPLAY: _FORECAST_ONLY},
+    "weather_warning": {Policy.LIVE: _EXTERNAL_ONLY, Policy.REPLAY: _EXTERNAL_ONLY},
+    "maintenance": {Policy.LIVE: _EXTERNAL_ONLY, Policy.REPLAY: _EXTERNAL_ONLY},
 }
 
 
 def _usable_float(
     snapshot: Snapshot,
     key: str,
-    policy: Policy | None = None,
+    allowed_sources: frozenset[Source] | None = None,
 ) -> tuple[float | None, str | None]:
     """Extract a usable numeric reading or `(None, reason)`."""
     reading: ResolvedReading | None = snapshot.readings.get(key)
@@ -335,7 +353,7 @@ def _usable_float(
         return None, reading.quality.value
     if reading.value is None:
         return None, "missing"
-    if policy is not None and reading.source not in _ALLOWED_RADIATION_SOURCES[policy]:
+    if allowed_sources is not None and reading.source not in allowed_sources:
         return None, f"source_{reading.source.value}_not_allowed"
     value = float(reading.value)
     if not math.isfinite(value):
@@ -343,8 +361,12 @@ def _usable_float(
     return value, None
 
 
-def _usable_bool(snapshot: Snapshot, key: str) -> tuple[bool | None, str | None]:
-    value, reason = _usable_float(snapshot, key)
+def _usable_bool(
+    snapshot: Snapshot,
+    key: str,
+    allowed_sources: frozenset[Source] | None = None,
+) -> tuple[bool | None, str | None]:
+    value, reason = _usable_float(snapshot, key, allowed_sources)
     if value is None:
         return None, reason
     if value == 1.0:
@@ -451,8 +473,7 @@ def evaluate(
         "daily_high_peak_at": KEY_DAILY_HIGH_PEAK_AT,
     }
     for semantic, key in key_map.items():
-        gate = policy if semantic in ("ghi", "dhi") else None
-        value, reason = _usable_float(snapshot, key, gate)
+        value, reason = _usable_float(snapshot, key, _ALLOWED_SOURCES[semantic][policy])
         readings[semantic] = value
         if reason is not None:
             reasons[semantic] = reason
@@ -461,7 +482,7 @@ def evaluate(
         ("weather_warning", KEY_WEATHER_WARNING),
         ("maintenance", KEY_MAINTENANCE),
     ):
-        bool_value, reason = _usable_bool(snapshot, key)
+        bool_value, reason = _usable_bool(snapshot, key, _ALLOWED_SOURCES[semantic][policy])
         readings[semantic] = None if bool_value is None else (1.0 if bool_value else 0.0)
         if reason is not None:
             reasons[semantic] = reason
@@ -498,7 +519,11 @@ def evaluate(
     new_rules: dict[tuple[str, RuleKind], RuleState] = {}
 
     for window in config.windows:
-        indoor, indoor_reason = _usable_float(snapshot, indoor_temp_key(window.window_id))
+        indoor, indoor_reason = _usable_float(
+            snapshot,
+            indoor_temp_key(window.window_id),
+            _ALLOWED_SOURCES["indoor"][policy],
+        )
         situation_reasons = dict(reasons)
         if indoor_reason is not None:
             situation_reasons["indoor"] = indoor_reason

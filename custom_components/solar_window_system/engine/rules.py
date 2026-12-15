@@ -640,12 +640,6 @@ def _cooling_release(
 def _wind_opportunity(
     situation: WindowSituation, settings: RuleSettings
 ) -> tuple[ConditionState, ConditionState, tuple[ConditionResult, ...]]:
-    if not settings.wind_cooling:
-        disabled = ConditionResult(
-            key="wind_cooling_enabled", state=ConditionState.FALSE, reason="disabled"
-        )
-        return ConditionState.FALSE, ConditionState.FALSE, (disabled,)
-
     raw_state, raw_conditions = evaluate_stability_raw(
         wind_kmh=situation.wind_kmh,
         gust_kmh=situation.gust_kmh,
@@ -735,29 +729,42 @@ def _mode1(situation: WindowSituation) -> ModeResult:
 
 
 def _mode2(situation: WindowSituation, settings: RuleSettings) -> ModeResult:
-    state, raw_state, conditions = _wind_opportunity(situation, settings)
-    if settings.wind_cooling and raw_state is ConditionState.TRUE and situation.wind_stable:
-        mandatory_missing = (
-            situation.indoor is None
-            or situation.outdoor is None
-            or situation.wind_kmh is None
-            or situation.gust_kmh is None
-            or situation.weather_warning is None
-            or situation.forecast_1h is None
-            or situation.forecast_2h is None
-            or situation.load is None
-            or situation.load.total_wm2 is None
-        )
-        if mandatory_missing:
-            state = ConditionState.UNKNOWN
-            conditions = (
-                *conditions,
+    if not settings.wind_cooling:
+        return ModeResult(
+            mode=2,
+            code="wind_cooling",
+            state=ConditionState.FALSE,
+            conditions=(
                 ConditionResult(
-                    key="mandatory_inputs_complete",
-                    state=ConditionState.UNKNOWN,
-                    reason="mandatory_input_missing",
+                    key="wind_cooling_enabled",
+                    state=ConditionState.FALSE,
+                    reason="disabled",
                 ),
-            )
+            ),
+        )
+
+    mandatory_missing = (
+        situation.indoor is None
+        or situation.outdoor is None
+        or situation.wind_kmh is None
+        or situation.gust_kmh is None
+        or situation.weather_warning is None
+        or situation.forecast_1h is None
+        or situation.forecast_2h is None
+        or situation.load is None
+        or situation.load.total_wm2 is None
+    )
+    state, _, conditions = _wind_opportunity(situation, settings)
+    if mandatory_missing:
+        state = ConditionState.UNKNOWN
+        conditions = (
+            *conditions,
+            ConditionResult(
+                key="mandatory_inputs_complete",
+                state=ConditionState.UNKNOWN,
+                reason="mandatory_input_missing",
+            ),
+        )
     return ModeResult(mode=2, code="wind_cooling", state=state, conditions=conditions)
 
 
