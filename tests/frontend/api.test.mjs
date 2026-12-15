@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   createApi,
   GET_STATE_TYPE,
+  mergeImportDraft,
   resolveEntryId,
 } from "../../custom_components/solar_window_system/frontend/api.js";
 
@@ -106,5 +107,124 @@ describe("resolveEntryId", () => {
       delete globalThis.__solarWindowMockEntryId;
     }
     assert.equal(resolveEntryId({ solarWindowEntryId: "mock_entry" }), null);
+  });
+});
+
+describe("createApi draft commands", () => {
+  async function capture(invoke) {
+    const seen = [];
+    const api = createApi((msg) => { seen.push(msg); return Promise.resolve({ ok: true }); });
+    await invoke(api);
+    return seen;
+  }
+  test("getConfig sends get_config", async () => {
+    assert.deepEqual(await capture((a) => a.getConfig("e1")), [
+      { type: "solar_window_system/get_config", entry_id: "e1" },
+    ]);
+  });
+  test("saveDraft/discardDraft/previewCurrent send draft payloads", async () => {
+    const draft = { windows: [] };
+    assert.deepEqual(await capture((a) => a.saveDraft("e1", draft)), [
+      { type: "solar_window_system/save_draft", entry_id: "e1", draft },
+    ]);
+    assert.deepEqual(await capture((a) => a.discardDraft("e1")), [
+      { type: "solar_window_system/discard_draft", entry_id: "e1" },
+    ]);
+    assert.deepEqual(await capture((a) => a.previewCurrent("e1", draft)), [
+      { type: "solar_window_system/preview_current", entry_id: "e1", draft },
+    ]);
+    assert.deepEqual(await capture((a) => a.previewCurrent("e1")), [
+      { type: "solar_window_system/preview_current", entry_id: "e1" },
+    ]);
+  });
+  test("applyDraft sends expected_revision and optional draft", async () => {
+    const draft = { windows: [] };
+    assert.deepEqual(await capture((a) => a.applyDraft("e1", 3, draft)), [
+      { type: "solar_window_system/apply_draft", entry_id: "e1", expected_revision: 3, draft },
+    ]);
+    assert.deepEqual(await capture((a) => a.applyDraft("e1", 3)), [
+      { type: "solar_window_system/apply_draft", entry_id: "e1", expected_revision: 3 },
+    ]);
+  });
+  test("getDayChart sends window/day/source/config_source", async () => {
+    assert.deepEqual(
+      await capture((a) => a.getDayChart("e1", { window_id: "w1", day: "2026-06-01", source: "recorder" })),
+      [{ type: "solar_window_system/get_day_chart", entry_id: "e1", window_id: "w1", day: "2026-06-01", source: "recorder" }],
+    );
+    assert.deepEqual(
+      await capture((a) => a.getDayChart("e1", { window_id: "w1", day: "2026-06-01", source: "archive", config_source: "draft" })),
+      [{ type: "solar_window_system/get_day_chart", entry_id: "e1", window_id: "w1", day: "2026-06-01", source: "archive", config_source: "draft" }],
+    );
+  });
+  test("reloadIntegration sends reload_integration", async () => {
+    assert.deepEqual(await capture((a) => a.reloadIntegration("e1")), [
+      { type: "solar_window_system/reload_integration", entry_id: "e1" },
+    ]);
+  });
+});
+
+describe("mergeImportDraft", () => {
+  const CURRENT = {
+    name: "Solar Window System",
+    site: { latitude_deg: 50.29, longitude_deg: 8.87, elevation_m: 123.0, timezone_name: "Europe/Berlin" },
+    engine: { preset_factor: 1.0, sensitivity: 1.0 },
+    entity_ids: { ghi: "sensor.weather_station_solar_radiation" },
+    indoor_entity_ids: { w1: "sensor.indoor_w1" },
+    thermal: { w1: { h_w_per_k: 70.0 } },
+    windows: [{ window_id: "w1", name: "Alt" }],
+    revision: 3,
+  };
+  const IMPORT_WIN = { window_id: "w2", name: "Neu", legacy_reference: { note: "x" } };
+
+  test("merges windows+indoor from import, injects current name/site/engine/entity_ids/thermal", () => {
+    const importJson = JSON.stringify({
+      windows: [IMPORT_WIN],
+      indoor_entity_ids: { w2: "sensor.indoor_w2" },
+      legacy_reference: { w2: { note: "pruefen" } },
+      source: { file: "legacy.yaml", window_count: 1 },
+      name: "IMPORT NAME",
+      site: { latitude_deg: 0 },
+      engine: { preset_factor: 9 },
+      entity_ids: { ghi: "sensor.evil" },
+      thermal: {},
+    });
+    const before = JSON.stringify(CURRENT);
+    const result = mergeImportDraft(CURRENT, importJson);
+    assert.equal(result.ok, true);
+    const merged = result.config;
+    assert.equal(merged.name, CURRENT.name);
+    assert.deepEqual(merged.site, CURRENT.site);
+    assert.deepEqual(merged.engine, CURRENT.engine);
+    assert.deepEqual(merged.entity_ids, CURRENT.entity_ids);
+    assert.deepEqual(merged.thermal, CURRENT.thermal);
+    assert.equal(merged.windows.length, 1);
+    assert.equal(merged.windows[0].window_id, "w2");
+    assert.deepEqual(merged.indoor_entity_ids, { w2: "sensor.indoor_w2" });
+    assert.equal("legacy_reference" in merged, false);
+    assert.equal("source" in merged, false);
+    assert.equal("legacy_reference" in merged.windows[0], false);
+    assert.equal("revision" in merged, false);
+    assert.equal(JSON.stringify(CURRENT), before, "current config not mutated");
+  });
+
+  test("accepts an already-parsed object import", () => {
+    const result = mergeImportDraft(CURRENT, { windows: [IMPORT_WIN], indoor_entity_ids: {} });
+    assert.equal(result.ok, true);
+    assert.equal(result.config.windows[0].window_id, "w2");
+    assert.deepEqual(result.config.indoor_entity_ids, {});
+  });
+
+  test("malformed JSON returns an error result instead of throwing", () => {
+    const result = mergeImportDraft(CURRENT, "{nope");
+    assert.equal(result.ok, false);
+    assert.match(result.error, /JSON|Import|import/i);
+  });
+
+  test("import without a windows array returns an error result", () => {
+    const result = mergeImportDraft(CURRENT, JSON.stringify({ indoor_entity_ids: {} }));
+    assert.equal(result.ok, false);
+    assert.match(result.error, /windows/);
+    const bad = mergeImportDraft(CURRENT, JSON.stringify({ windows: "nope" }));
+    assert.equal(bad.ok, false);
   });
 });

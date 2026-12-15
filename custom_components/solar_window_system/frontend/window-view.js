@@ -165,11 +165,11 @@ function buildRuleRow(kind, confirmedMap, windowEntry, trace) {
  *
  * Returns [{ windowId, name, rules: [{ kind, label, state, stateLabel,
  * mode, reason, reasonTextKey, rawState, conditions }], dataProblem }].
- * The get_state payload carries no window names, so the name falls back
- * to the window_id unless the payload provides one (windowNames map or
- * a per-window name field).
+ * The get_state payload carries no window names: the caller passes a
+ * window_id -> name map (from get_config) as the second argument, and
+ * the name falls back to the window_id when no map entry exists.
  */
-export function buildWindowRows(state) {
+export function buildWindowRows(state, windowNames) {
   if (!state || typeof state !== "object") {
     return [];
   }
@@ -214,10 +214,18 @@ export function buildWindowRows(state) {
     const rules = kinds.map((kind) =>
       buildRuleRow(kind, confirmedMap, windowEntry, traceRules[kind]),
     );
+    // Name precedence: explicit caller map (panel passes the get_config
+    // names) wins over a payload windowNames map, then a per-entry name;
+    // the window_id stays the fallback.
+    const paramName =
+      isPlainObject(windowNames) && typeof windowNames[windowId] === "string"
+        ? windowNames[windowId]
+        : "";
     const names = isPlainObject(state.windowNames) ? state.windowNames : {};
     const name =
-      (typeof windowEntry.name === "string" && windowEntry.name) ||
+      paramName ||
       (typeof names[windowId] === "string" && names[windowId]) ||
+      (typeof windowEntry.name === "string" && windowEntry.name) ||
       windowId;
     rows.push({
       windowId,
@@ -227,4 +235,64 @@ export function buildWindowRows(state) {
     });
   }
   return rows;
+}
+
+
+/**
+ * Editable per-window config fields for the panel edit view.
+ * "field" is the dotted config path (also the form input's data-field);
+ * "highlight" is the shared highlightField id used by the facade diagram
+ * (geometry sizes) and the day chart (threshold lines), so selecting a
+ * form field highlights the same data-field in the diagrams.
+ */
+export const EDITABLE_WINDOW_FIELDS = [
+  { field: "schwelle_poa_an", label: "Schwelle POA direkt (W/m²)", highlight: "schwelle_poa_an" },
+  { field: "schwelle_poa_diffus", label: "Schwelle POA diffus (W/m²)", highlight: "schwelle_poa_diffus" },
+  { field: "schwelle_poa_c", label: "Schwelle POA C (W/m²)", highlight: "schwelle_poa_c" },
+  { field: "geometry.azimuth_deg", label: "Azimut (°)", highlight: "azimuth_deg" },
+  { field: "geometry.tilt_deg", label: "Neigung (°)", highlight: "tilt_deg" },
+  { field: "geometry.width_m", label: "Breite (m)", highlight: "width_m" },
+  { field: "geometry.height_m", label: "Höhe (m)", highlight: "height_m" },
+  { field: "geometry.frame_width_m", label: "Rahmenbreite (m)", highlight: "frame_width_m" },
+  { field: "geometry.shade_depth_m", label: "Schattentiefe (m)", highlight: "shade_depth_m" },
+  { field: "geometry.shade_offset_m", label: "Schattenversatz (m)", highlight: "shade_offset_m" },
+  { field: "temp_innen_a", label: "Innenziel A (°C)", highlight: "temp_innen_a" },
+  { field: "temp_innen_b", label: "Innenziel B (°C)", highlight: "temp_innen_b" },
+  { field: "temp_innen_c", label: "Innenziel C (°C)", highlight: "temp_innen_c" },
+  { field: "temp_aussen_a", label: "Außen A (°C)", highlight: "temp_aussen_a" },
+  { field: "temp_aussen_b", label: "Außen B (°C)", highlight: "temp_aussen_b" },
+  { field: "temp_aussen_c", label: "Außen C (°C)", highlight: "temp_aussen_c" },
+  { field: "temp_prognose_c", label: "Prognose C (°C)", highlight: "temp_prognose_c" },
+];
+
+/** Read a dotted-path field (e.g. "geometry.width_m") from a window config. */
+export function getWindowFieldValue(windowConfig, field) {
+  if (!windowConfig || typeof windowConfig !== "object" || typeof field !== "string") {
+    return undefined;
+  }
+  let current = windowConfig;
+  for (const part of field.split(".")) {
+    if (!current || typeof current !== "object") {
+      return undefined;
+    }
+    current = current[part];
+  }
+  return current;
+}
+
+/** Set a dotted-path field on a window config copy (creating objects). */
+export function setWindowFieldValue(windowConfig, field, value) {
+  if (!windowConfig || typeof windowConfig !== "object" || typeof field !== "string") {
+    return windowConfig;
+  }
+  const parts = field.split(".");
+  let current = windowConfig;
+  for (const part of parts.slice(0, -1)) {
+    if (!current[part] || typeof current[part] !== "object") {
+      current[part] = {};
+    }
+    current = current[part];
+  }
+  current[parts[parts.length - 1]] = value;
+  return windowConfig;
 }

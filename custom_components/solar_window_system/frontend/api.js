@@ -6,6 +6,13 @@
 // it is a plain function returning fixture payloads.
 
 export const GET_STATE_TYPE = "solar_window_system/get_state";
+export const GET_CONFIG_TYPE = "solar_window_system/get_config";
+export const SAVE_DRAFT_TYPE = "solar_window_system/save_draft";
+export const DISCARD_DRAFT_TYPE = "solar_window_system/discard_draft";
+export const PREVIEW_CURRENT_TYPE = "solar_window_system/preview_current";
+export const APPLY_DRAFT_TYPE = "solar_window_system/apply_draft";
+export const GET_DAY_CHART_TYPE = "solar_window_system/get_day_chart";
+export const RELOAD_INTEGRATION_TYPE = "solar_window_system/reload_integration";
 export const DEFAULT_POLL_INTERVAL_MS = 5000;
 
 /**
@@ -20,6 +27,71 @@ export function resolveEntryId(config) {
   return typeof entryId === "string" && entryId !== "" ? entryId : null;
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function deepClone(value) {
+  if (value === null || value === undefined) {
+    return value;
+  }
+  return JSON.parse(JSON.stringify(value));
+}
+
+/**
+ * Merge a pasted legacy-import JSON into the current config as a draft.
+ *
+ * Pure mapping only (the backend validates the result on save_draft):
+ * name/site/engine/entity_ids/thermal are injected from the current
+ * config, windows + indoor_entity_ids are taken from the import, and
+ * legacy_reference/source are stripped (top level and per window).
+ * The merged draft carries no revision, so the normal save_draft ->
+ * apply_draft(expected_revision) flow applies unchanged.
+ *
+ * importJson may be the pasted text or an already-parsed object.
+ * Malformed input returns { ok: false, error } instead of throwing,
+ * so the panel can show the error without crashing.
+ */
+export function mergeImportDraft(currentConfig, importJson) {
+  const fail = (error) => ({ ok: false, error });
+  if (!isPlainObject(currentConfig)) {
+    return fail("Import fehlgeschlagen: keine aktuelle Konfiguration geladen.");
+  }
+  let imported = importJson;
+  if (typeof importJson === "string") {
+    try {
+      imported = JSON.parse(importJson);
+    } catch (err) {
+      return fail(`Import fehlgeschlagen: ungültiges JSON (${err?.message ?? err}).`);
+    }
+  }
+  if (!isPlainObject(imported)) {
+    return fail("Import fehlgeschlagen: das JSON muss ein Objekt sein.");
+  }
+  if (!Array.isArray(imported.windows)) {
+    return fail("Import fehlgeschlagen: 'windows' fehlt oder ist keine Liste.");
+  }
+  if (
+    imported.indoor_entity_ids !== undefined &&
+    !isPlainObject(imported.indoor_entity_ids)
+  ) {
+    return fail("Import fehlgeschlagen: 'indoor_entity_ids' muss ein Objekt sein.");
+  }
+  const merged = deepClone(currentConfig);
+  merged.windows = deepClone(imported.windows).map((window) => {
+    if (isPlainObject(window)) {
+      delete window.legacy_reference;
+      delete window.source;
+    }
+    return window;
+  });
+  merged.indoor_entity_ids = deepClone(imported.indoor_entity_ids ?? {});
+  delete merged.legacy_reference;
+  delete merged.source;
+  delete merged.revision;
+  return { ok: true, config: merged };
+}
+
 /**
  * Create the panel API over a websocket-like transport.
  * getState(entryId) sends { type: "solar_window_system/get_state",
@@ -32,11 +104,66 @@ export function createApi(transport) {
   let pollTimer = null;
   let pollInFlight = false;
 
-  function getState(entryId) {
-    const msg = { type: GET_STATE_TYPE, entry_id: entryId };
+  function send(msg) {
     // Defer through a promise so a synchronously throwing transport
     // surfaces as a rejection the caller can handle uniformly.
     return Promise.resolve().then(() => transport(msg));
+  }
+
+  function getState(entryId) {
+    return send({ type: GET_STATE_TYPE, entry_id: entryId });
+  }
+
+  function getConfig(entryId) {
+    return send({ type: GET_CONFIG_TYPE, entry_id: entryId });
+  }
+
+  function saveDraft(entryId, draft) {
+    return send({ type: SAVE_DRAFT_TYPE, entry_id: entryId, draft });
+  }
+
+  function discardDraft(entryId) {
+    return send({ type: DISCARD_DRAFT_TYPE, entry_id: entryId });
+  }
+
+  function previewCurrent(entryId, draft) {
+    const msg = { type: PREVIEW_CURRENT_TYPE, entry_id: entryId };
+    if (draft !== undefined) {
+      msg.draft = draft;
+    }
+    return send(msg);
+  }
+
+  function applyDraft(entryId, expectedRevision, draft) {
+    const msg = {
+      type: APPLY_DRAFT_TYPE,
+      entry_id: entryId,
+      expected_revision: expectedRevision,
+    };
+    if (draft !== undefined) {
+      msg.draft = draft;
+    }
+    return send(msg);
+  }
+
+  function getDayChart(entryId, options = {}) {
+    const msg = {
+      type: GET_DAY_CHART_TYPE,
+      entry_id: entryId,
+      window_id: options.window_id ?? options.windowId,
+      day: options.day,
+      source: options.source,
+    };
+    if (options.config_source !== undefined) {
+      msg.config_source = options.config_source;
+    } else if (options.configSource !== undefined) {
+      msg.config_source = options.configSource;
+    }
+    return send(msg);
+  }
+
+  function reloadIntegration(entryId) {
+    return send({ type: RELOAD_INTEGRATION_TYPE, entry_id: entryId });
   }
 
   /**
@@ -80,5 +207,16 @@ export function createApi(transport) {
     pollInFlight = false;
   }
 
-  return { getState, startPolling, stopPolling };
+  return {
+    getState,
+    getConfig,
+    saveDraft,
+    discardDraft,
+    previewCurrent,
+    applyDraft,
+    getDayChart,
+    reloadIntegration,
+    startPolling,
+    stopPolling,
+  };
 }

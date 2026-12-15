@@ -173,4 +173,123 @@ export const PANEL_CSS = `
   color: var(--secondary-text-color, #757575);
   padding: 12px 0;
 }
+
+.diagram-wrap {
+  margin: 10px 0;
+  overflow-x: auto;
+}
+
+.diagram-wrap svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.dim-highlighted {
+  font-weight: 700;
+}
+
+.window-actions,
+.edit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.action-btn {
+  font: inherit;
+  color: inherit;
+  background: var(--secondary-background-color, #f5f5f5);
+  border: 1px solid var(--divider-color, #e0e0e0);
+  border-radius: 6px;
+  padding: 6px 12px;
+  cursor: pointer;
+}
+
+.action-btn.primary {
+  border-color: var(--primary-color, #03a9f4);
+  font-weight: 600;
+}
+
+.edit-section h3 {
+  margin: 16px 0 6px;
+  font-size: 1em;
+}
+
+.preview-badge {
+  display: inline-block;
+  border-radius: 999px;
+  padding: 2px 10px;
+  margin-bottom: 8px;
+  font-size: 0.85em;
+  font-weight: 600;
+  color: var(--primary-text-color, #212121);
+  background: var(--warning-color-opacity, rgba(255, 152, 0, 0.18));
+  border: 1px solid var(--warning-color, #ff9800);
+}
+
+.edit-hint {
+  color: var(--secondary-text-color, #757575);
+  font-size: 0.9em;
+  margin-bottom: 10px;
+  overflow-wrap: anywhere;
+}
+
+.edit-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 8px 14px;
+  margin: 8px 0 4px;
+}
+
+.edit-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.9em;
+}
+
+.edit-field input {
+  font: inherit;
+  color: inherit;
+  background: var(--card-background-color, #ffffff);
+  border: 1px solid var(--divider-color, #e0e0e0);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.edit-field input.field-highlighted {
+  outline: 2px solid var(--primary-color, #03a9f4);
+  outline-offset: 1px;
+}
+
+.import-text {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: var(--font-family-monospace, monospace);
+  font-size: 0.85em;
+  color: inherit;
+  background: var(--card-background-color, #ffffff);
+  border: 1px solid var(--divider-color, #e0e0e0);
+  border-radius: 6px;
+  padding: 8px;
+  margin-bottom: 8px;
+}
+
+.sim-table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.sim-table th,
+.sim-table td {
+  text-align: left;
+  padding: 2px 8px 2px 0;
+  vertical-align: top;
+}
+
+.sim-intervals {
+  margin: 2px 0;
+  padding-left: 18px;
+}
 `;

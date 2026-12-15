@@ -17,11 +17,13 @@ from __future__ import annotations
 import copy
 import logging
 import math
+import re
 import threading
 from collections.abc import Mapping
 from dataclasses import replace as _dc_replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import probatio
 from homeassistant.components.websocket_api import (
@@ -34,10 +36,22 @@ from homeassistant.components.websocket_api import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.util import dt as dt_util
 
+from .archive import load_archive_snapshots
 from .config import DEFAULT_NAME, ConfigError, ParsedConfig, entry_data, parse_entry_data
 from .const import DOMAIN
-from .engine.engine import Policy, StepResult, evaluate
-from .engine.model import Reading, SensorSpec, Snapshot, Source, resolve
+from .engine.engine import Policy, StepResult, effective_thresholds, evaluate
+from .engine.model import (
+    KEY_DHI,
+    KEY_GHI,
+    KEY_TEMP_OUTDOOR,
+    Quality,
+    Reading,
+    SensorSpec,
+    Snapshot,
+    Source,
+    indoor_temp_key,
+    resolve,
+)
 from .engine.rules import RuleKind
 from .engine.simulation import (
     SimulationRun,
@@ -47,6 +61,8 @@ from .engine.simulation import (
     run_series,
     smallest_debounce_delay,
 )
+from .engine.solar import sun_position
+from .history import load_history_snapshots
 from .runtime import DecisionRuntime
 from .snapshot import DEFAULT_SPECS, INDOOR_TEMP_TEMPLATE_KEY
 
@@ -138,6 +154,18 @@ def _serialize_conditions(conditions: Any) -> list[dict[str, Any]]:
     ]
 
 
+def _serialize_sun(site: Any, at: datetime) -> dict[str, Any]:
+    """Bounded sun position for the panel (numbers or None, never raises)."""
+    try:
+        position = sun_position(site, at)
+    except TypeError, ValueError:
+        return {"elevation_deg": None, "azimuth_deg": None}
+    return {
+        "elevation_deg": _json_number(position.elevation_deg),
+        "azimuth_deg": _json_number(position.azimuth_deg),
+    }
+
+
 def serialize_step_result(result: StepResult) -> dict[str, Any]:
     """Bounded JSON-safe StepResult (no raw traces beyond reason/conditions)."""
     windows: dict[str, Any] = {}
@@ -200,6 +228,7 @@ async def handle_get_state(
             confirmed_map[kind.value] = decision.value if decision is not None else None
         windows[window.window_id] = confirmed_map
     last_result = getattr(coordinator, "last_result", None) if coordinator else None
+    sun_at = last_result.evaluated_at if last_result else dt_util.utcnow()
     connection.send_result(
         msg["id"],
         {
@@ -208,6 +237,7 @@ async def handle_get_state(
             "last_raw_unknown": runtime.last_raw_unknown,
             "restore_complete": runtime.restore_complete,
             "windows": windows,
+            "sun": _serialize_sun(runtime.config.site, sun_at),
             "last_result": serialize_step_result(last_result) if last_result else None,
         },
     )
@@ -736,6 +766,216 @@ async def handle_cancel_simulation(
     connection.send_result(msg["id"], {"cancelled": True})
 
 
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_local_day(
+    day_raw: Any, timezone_name: str
+) -> tuple[datetime, datetime, datetime] | None:
+    """Resolve a YYYY-MM-DD local day to (start_utc, end_utc, noon_utc)."""
+    if not isinstance(day_raw, str) or not _DAY_RE.match(day_raw):
+        return None
+    try:
+        day = datetime.strptime(day_raw, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    try:
+        tz = ZoneInfo(timezone_name)
+    except ZoneInfoNotFoundError, ValueError:
+        tz = UTC
+    start_local = datetime(day.year, day.month, day.day, tzinfo=tz)
+    end_local = start_local + timedelta(days=1)
+    noon_local = start_local + timedelta(hours=12)
+    return (
+        start_local.astimezone(UTC),
+        end_local.astimezone(UTC),
+        noon_local.astimezone(UTC),
+    )
+
+
+def _usable_reading_value(snapshot: Snapshot, key: str) -> Any:
+    """Raw reading value when quality is OK, else None (chart gap)."""
+    reading = snapshot.readings.get(key)
+    if reading is None or reading.quality is not Quality.OK:
+        return None
+    return _json_number(reading.value)
+
+
+def _shading_decisions(result: Any, window_id: str) -> tuple[str, str]:
+    window_result = result.windows.get(window_id) if result is not None else None
+    rule = window_result.rules.get(RuleKind.SHADING) if window_result is not None else None
+    if rule is None:
+        return "unknown", "unknown"
+    return rule.decision.value, rule.raw_decision.value
+
+
+def _build_day_points(snapshots, active_run, draft_run, window_id: str) -> list[dict[str, Any]]:
+    active_by_time = dict(active_run.entries)
+    draft_by_time = dict(draft_run.entries) if draft_run else {}
+    points: list[dict[str, Any]] = []
+    for snapshot in snapshots:
+        decision, raw_decision = _shading_decisions(
+            active_by_time.get(snapshot.taken_at), window_id
+        )
+        window_result = None
+        active_result = active_by_time.get(snapshot.taken_at)
+        if active_result is not None:
+            window_result = active_result.windows.get(window_id)
+        load = window_result.load if window_result is not None else None
+        point: dict[str, Any] = {
+            "t": snapshot.taken_at.isoformat(),
+            "ghi": _usable_reading_value(snapshot, KEY_GHI),
+            "dhi": _usable_reading_value(snapshot, KEY_DHI),
+            "beam_wm2": _json_number(load.beam_wm2) if load is not None else None,
+            "diffuse_wm2": _json_number(load.diffuse_wm2) if load is not None else None,
+            "temp_outdoor": _usable_reading_value(snapshot, KEY_TEMP_OUTDOOR),
+            "temp_indoor": _usable_reading_value(snapshot, indoor_temp_key(window_id)),
+            "decision": decision,
+            "raw_decision": raw_decision,
+            "unknown": decision == "unknown",
+        }
+        if draft_run is not None:
+            draft_decision, _draft_raw = _shading_decisions(
+                draft_by_time.get(snapshot.taken_at), window_id
+            )
+            point["draft_decision"] = draft_decision
+            point["draft_changed"] = draft_decision != decision
+        points.append(point)
+    return points
+
+
+@require_admin
+@websocket_command(
+    {
+        probatio.Required("type"): _cmd("get_day_chart"),
+        probatio.Required("entry_id"): str,
+        probatio.Required("window_id"): str,
+        probatio.Required("day"): str,
+        probatio.Required("source"): str,
+        probatio.Optional("config_source"): str,
+    }
+)
+@async_response
+async def handle_get_day_chart(
+    hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Replay one local day for one window and return bounded chart points.
+
+    Decisions are backend verdicts from run_series(REPLAY); the panel only
+    renders them. With config_source="draft" both the active and the stored
+    draft series run and every point carries draft_decision plus the
+    backend-computed draft_changed flag. Domain failures (unknown window,
+    invalid day, unsupported source, no draft) return an error result.
+    """
+    entry_id = msg["entry_id"]
+    window_id = str(msg.get("window_id", ""))
+    day_raw = msg.get("day")
+    source = msg.get("source")
+    config_source = msg.get("config_source") or "active"
+    store = _store(hass, entry_id)
+    if store is None:
+        connection.send_result(msg["id"], _entry_not_found(entry_id))
+        return
+    if config_source not in ("active", "draft"):
+        connection.send_result(
+            msg["id"], {"error": "invalid_config_source", "config_source": config_source}
+        )
+        return
+    if source not in ("recorder", "archive"):
+        connection.send_result(msg["id"], {"error": "unsupported_source", "source": source})
+        return
+
+    runtime: DecisionRuntime = store["runtime"]
+    site = runtime.config.site
+    parsed_day = _parse_local_day(day_raw, site.timezone_name)
+    if parsed_day is None:
+        connection.send_result(msg["id"], {"error": "invalid_day", "day": day_raw})
+        return
+    start_utc, end_utc, noon_utc = parsed_day
+
+    draft_parsed: ParsedConfig | None = None
+    draft_engine = None
+    if config_source == "draft":
+        draft_raw = _drafts(store).get(_user_id(connection))
+        if not isinstance(draft_raw, Mapping):
+            connection.send_result(msg["id"], {"error": "no_draft"})
+            return
+        try:
+            draft_parsed = parse_entry_data(draft_raw)
+        except ConfigError as err:
+            connection.send_result(msg["id"], {"error": "invalid_config", "message": str(err)})
+            return
+        draft_engine = draft_parsed.engine_config
+
+    primary_engine = draft_engine if draft_engine is not None else runtime.config
+    window = next((w for w in primary_engine.windows if w.window_id == window_id), None)
+    if window is None:
+        connection.send_result(msg["id"], {"error": "unknown_window", "window_id": window_id})
+        return
+    active_window = next((w for w in runtime.config.windows if w.window_id == window_id), window)
+
+    snapshot_config = (
+        draft_parsed.snapshot_config
+        if draft_parsed is not None
+        else _current_parsed(store).snapshot_config
+    )
+    try:
+        if source == "recorder":
+            load_result = await load_history_snapshots(hass, snapshot_config, start_utc, end_utc)
+        else:
+            load_result = await load_archive_snapshots(site, start_utc, end_utc, hass=hass)
+    except Exception as err:  # noqa: BLE001 - domain failure becomes a result
+        _LOGGER.warning("Solar Window day chart load failed for %s: %s", entry_id, err)
+        connection.send_result(msg["id"], {"error": "load_failed", "message": str(err)})
+        return
+
+    snapshots = sorted(
+        (timed.snapshot for timed in load_result.snapshots if start_utc <= timed.at < end_utc),
+        key=lambda snap: snap.taken_at,
+    )
+
+    def _run_series_both():
+        active = run_series(snapshots, runtime.config, policy=Policy.REPLAY)
+        draft = (
+            run_series(snapshots, draft_engine, policy=Policy.REPLAY)
+            if draft_engine is not None
+            else None
+        )
+        return active, draft
+
+    try:
+        active_run, draft_run = await hass.async_add_executor_job(_run_series_both)
+    except Exception as err:  # noqa: BLE001 - domain failure becomes a result
+        _LOGGER.warning("Solar Window day chart run failed for %s: %s", entry_id, err)
+        connection.send_result(msg["id"], {"error": "run_failed", "message": str(err)})
+        return
+
+    direct, diffus, threshold_c = effective_thresholds(runtime.config, active_window)
+    result: dict[str, Any] = {
+        "entry_id": entry_id,
+        "window_id": window_id,
+        "day": day_raw,
+        "source": source,
+        "not_live_equivalent": True,
+        "resolution_limited": bool(
+            active_run.resolution_limited
+            or (draft_run.resolution_limited if draft_run is not None else False)
+        ),
+        "points": _build_day_points(snapshots, active_run, draft_run, window_id),
+        "thresholds": {"direct": direct, "diffus": diffus, "c": threshold_c},
+        "sun": _serialize_sun(site, noon_utc),
+    }
+    if draft_run is not None and draft_engine is not None:
+        draft_window = next((w for w in draft_engine.windows if w.window_id == window_id), window)
+        d_direct, d_diffus, d_c = effective_thresholds(draft_engine, draft_window)
+        result["draft_thresholds"] = {
+            "direct": d_direct,
+            "diffus": d_diffus,
+            "c": d_c,
+        }
+    connection.send_result(msg["id"], result)
+
+
 _HANDLERS = (
     handle_get_state,
     handle_get_config,
@@ -746,6 +986,7 @@ _HANDLERS = (
     handle_run_simulation,
     handle_cancel_simulation,
     handle_reload_integration,
+    handle_get_day_chart,
 )
 
 

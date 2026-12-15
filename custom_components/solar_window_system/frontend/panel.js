@@ -5,9 +5,14 @@
 // config registered in panel.py (property `config`, carrying the
 // entry_id). The element polls the backend get_state command through
 // api.js over hass.connection.sendMessagePromise and renders the live
-// window overview plus an expandable per-rule debug trace (condition
-// chain). Every decision shown here comes from the backend; this file
-// only maps backend results to display text. No CDN, no build step.
+// window overview, per-window explanatory diagrams (facade, rule
+// chain, day chart) and the draft edit view. Every decision, threshold
+// and changed interval shown here comes from the backend; this file
+// only maps backend results to display text and edits a client copy
+// of the config that the backend validates on save/preview/apply.
+// Labels must state plainly that previews on the draft run against a
+// copy of the live state ("Vorschau mit aktuellem Zustand"). No CDN,
+// no build step.
 //
 // Intra-frontend imports carry the manifest version as ?v=<version>:
 // panel.py registers this module with that query, and the version is
@@ -29,19 +34,58 @@ function loadDeps() {
       import(versioned("api.js")),
       import(versioned("window-view.js")),
       import(versioned("debug-view.js")),
+      import(versioned("config-diagram.js")),
+      import(versioned("rule-diagram.js")),
+      import(versioned("day-chart.js")),
+      import(versioned("simulation-view.js")),
       import(versioned("styles.js")),
-    ]).then(([api, windowView, debugView, styles]) => ({
-      createApi: api.createApi,
-      resolveEntryId: api.resolveEntryId,
-      buildWindowRows: windowView.buildWindowRows,
-      qualityLabel: windowView.qualityLabel,
-      escapeHtml: windowView.escapeHtml,
-      buildConditionRows: debugView.buildConditionRows,
-      formatConditionValue: debugView.formatConditionValue,
-      PANEL_CSS: styles.PANEL_CSS,
-    }));
+    ]).then(
+      ([
+        api,
+        windowView,
+        debugView,
+        configDiagram,
+        ruleDiagram,
+        dayChart,
+        simulationView,
+        styles,
+      ]) => ({
+        createApi: api.createApi,
+        resolveEntryId: api.resolveEntryId,
+        mergeImportDraft: api.mergeImportDraft,
+        buildWindowRows: windowView.buildWindowRows,
+        qualityLabel: windowView.qualityLabel,
+        escapeHtml: windowView.escapeHtml,
+        EDITABLE_WINDOW_FIELDS: windowView.EDITABLE_WINDOW_FIELDS,
+        getWindowFieldValue: windowView.getWindowFieldValue,
+        setWindowFieldValue: windowView.setWindowFieldValue,
+        buildConditionRows: debugView.buildConditionRows,
+        formatConditionValue: debugView.formatConditionValue,
+        buildFacadeDiagram: configDiagram.buildFacadeDiagram,
+        renderFacadeDiagram: configDiagram.renderFacadeDiagram,
+        buildRuleDiagram: ruleDiagram.buildRuleDiagram,
+        renderRuleDiagram: ruleDiagram.renderRuleDiagram,
+        buildDayChart: dayChart.buildDayChart,
+        renderDayChart: dayChart.renderDayChart,
+        buildComparisonModel: simulationView.buildComparisonModel,
+        renderComparisonHtml: simulationView.renderComparisonHtml,
+        PANEL_CSS: styles.PANEL_CSS,
+      }),
+    );
   }
   return depsPromise;
+}
+
+function clonePlain(value) {
+  return value === null || value === undefined
+    ? value
+    : JSON.parse(JSON.stringify(value));
+}
+
+function todayLocal() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 }
 
 class SolarWindowSystemPanel extends HTMLElement {
@@ -52,13 +96,27 @@ class SolarWindowSystemPanel extends HTMLElement {
     this._config = null;
     this._deps = null;
     this._api = null;
+    this._entryId = null;
     this._state = null;
     this._error = null;
     this._rows = [];
     this._expanded = new Set();
     this._connected = false;
     this._started = false;
+    this._configData = null;
+    this._configRevision = null;
+    this._windowNames = {};
+    this._configLoading = null;
+    this._dayCharts = {};
+    this._dayChartErrors = {};
+    this._editing = null;
+    this._highlightField = null;
+    this._focusField = null;
+    this._debounceTimer = null;
+    this._editSeq = 0;
     this.shadowRoot.addEventListener("click", (event) => this._onClick(event));
+    this.shadowRoot.addEventListener("input", (event) => this._onInput(event));
+    this.shadowRoot.addEventListener("focusin", (event) => this._onFocusIn(event));
   }
 
   set hass(hass) {
@@ -89,6 +147,10 @@ class SolarWindowSystemPanel extends HTMLElement {
     this._api?.stopPolling();
     this._api = null;
     this._started = false;
+    if (this._debounceTimer !== null) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
   }
 
   // Entry resolution comes from the panel config only (set by Home
@@ -124,7 +186,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       this._renderNotConfigured();
       return;
     }
-    const esc = this._deps.escapeHtml;
+    this._entryId = entryId;
     this.shadowRoot.innerHTML = `<style>${this._deps.PANEL_CSS}</style><div class="loading">Wird geladen…</div>`;
     this._api = this._deps.createApi((msg) => {
       const hass = this._hass;
@@ -133,11 +195,21 @@ class SolarWindowSystemPanel extends HTMLElement {
       }
       return hass.connection.sendMessagePromise(msg);
     });
+    void this._loadConfig(entryId);
     this._api.startPolling(
       entryId,
       (state) => {
         this._state = state;
         this._error = null;
+        if (
+          state &&
+          typeof state.revision === "number" &&
+          this._configRevision !== null &&
+          state.revision !== this._configRevision &&
+          !this._editing
+        ) {
+          void this._loadConfig(entryId);
+        }
         this._render();
       },
       {
@@ -149,8 +221,95 @@ class SolarWindowSystemPanel extends HTMLElement {
     );
   }
 
+  /** Load get_config: window names for the live view + editor cache. */
+  async _loadConfig(entryId) {
+    if (!this._api || !entryId) {
+      return null;
+    }
+    if (this._configLoading) {
+      return this._configLoading;
+    }
+    this._configLoading = (async () => {
+      try {
+        const result = await this._api.getConfig(entryId);
+        if (result && !result.error) {
+          this._configData = result;
+          this._configRevision =
+            typeof result.revision === "number" ? result.revision : null;
+          const names = {};
+          for (const win of result.config?.windows ?? []) {
+            if (win?.window_id && typeof win.name === "string" && win.name) {
+              names[win.window_id] = win.name;
+            }
+          }
+          this._windowNames = names;
+        }
+        return result;
+      } catch {
+        return null;
+      } finally {
+        this._configLoading = null;
+      }
+    })();
+    const result = await this._configLoading;
+    if (this._state && !this._editing) {
+      this._render();
+    }
+    return result;
+  }
+
+  _activeWindowConfig(windowId) {
+    const windows = this._configData?.config?.windows;
+    if (!Array.isArray(windows)) {
+      return null;
+    }
+    return windows.find((w) => w.window_id === windowId) ?? null;
+  }
+
+  _traceWindow(windowId) {
+    const windows = this._state?.last_result?.windows;
+    if (!windows || typeof windows !== "object") {
+      return null;
+    }
+    return windows[windowId] ?? null;
+  }
+
+  // --- events -------------------------------------------------------
+
   _onClick(event) {
-    const button = event.target?.closest?.("button[data-window-index]");
+    const target = event.target?.closest?.("button");
+    if (!target) {
+      return;
+    }
+    if (target.hasAttribute("data-edit-window")) {
+      void this._openEditor(target.getAttribute("data-edit-window"));
+      return;
+    }
+    if (target.hasAttribute("data-day-window")) {
+      void this._toggleDayChart(target.getAttribute("data-day-window"));
+      return;
+    }
+    if (target.hasAttribute("data-apply-draft")) {
+      void this._applyDraft();
+      return;
+    }
+    if (target.hasAttribute("data-discard-draft")) {
+      void this._discardDraft();
+      return;
+    }
+    if (target.hasAttribute("data-reload-config")) {
+      void this._reloadConfigInEditor();
+      return;
+    }
+    if (target.hasAttribute("data-reload-integration")) {
+      void this._reloadIntegration();
+      return;
+    }
+    if (target.hasAttribute("data-import-apply")) {
+      this._applyImport();
+      return;
+    }
+    const button = target.closest?.("button[data-window-index]");
     if (!button) {
       return;
     }
@@ -164,6 +323,345 @@ class SolarWindowSystemPanel extends HTMLElement {
       this._render();
     }
   }
+
+  _onInput(event) {
+    const input = event.target?.closest?.("input[data-edit-field]");
+    if (!input || !this._editing) {
+      return;
+    }
+    const deps = this._deps;
+    const field = input.getAttribute("data-edit-field");
+    const descriptor = deps.EDITABLE_WINDOW_FIELDS.find((f) => f.field === field);
+    const draftWindow = this._draftWindow();
+    if (!draftWindow || !descriptor) {
+      return;
+    }
+    this._highlightField = descriptor.highlight;
+    this._focusField = field;
+    const raw = input.value.trim();
+    const value = Number(raw);
+    if (raw === "" || !Number.isFinite(value)) {
+      this._editing.error = `Ungültiger Wert für „${descriptor.label}“.`;
+      this._render();
+      return;
+    }
+    deps.setWindowFieldValue(draftWindow, field, value);
+    this._editing.error = null;
+    this._scheduleRefresh();
+  }
+
+  _onFocusIn(event) {
+    const input = event.target?.closest?.("input[data-edit-field]");
+    if (!input || !this._editing) {
+      return;
+    }
+    const field = input.getAttribute("data-edit-field");
+    const descriptor = this._deps.EDITABLE_WINDOW_FIELDS.find((f) => f.field === field);
+    if (!descriptor) {
+      return;
+    }
+    if (this._highlightField !== descriptor.highlight) {
+      this._highlightField = descriptor.highlight;
+      this._focusField = field;
+      this._render();
+    }
+  }
+
+  _scheduleRefresh() {
+    if (this._debounceTimer !== null) {
+      clearTimeout(this._debounceTimer);
+    }
+    this._debounceTimer = setTimeout(() => {
+      this._debounceTimer = null;
+      void this._refreshPreview();
+    }, 400);
+  }
+
+  // --- draft editing flow ------------------------------------------
+
+  _draftWindow() {
+    const edit = this._editing;
+    if (!edit) {
+      return null;
+    }
+    const windows = edit.draftConfig?.windows;
+    if (!Array.isArray(windows)) {
+      return null;
+    }
+    return windows.find((w) => w.window_id === edit.windowId) ?? null;
+  }
+
+  _draftPayload() {
+    const payload = clonePlain(this._editing?.draftConfig) ?? {};
+    delete payload.revision;
+    return payload;
+  }
+
+  async _openEditor(windowId) {
+    if (!this._api || !this._entryId) {
+      return;
+    }
+    if (!this._configData) {
+      await this._loadConfig(this._entryId);
+    }
+    const base = this._configData?.draft ?? this._configData?.config;
+    if (!base) {
+      return;
+    }
+    this._editing = {
+      windowId,
+      draftConfig: clonePlain(base),
+      baseRevision:
+        typeof this._configRevision === "number"
+          ? this._configRevision
+          : (this._state?.revision ?? 0),
+      preview: null,
+      dayChart: null,
+      error: null,
+      notice: null,
+      importError: null,
+      importText: "",
+      reloadRequired: false,
+      conflictRevision: null,
+    };
+    this._highlightField = null;
+    this._focusField = null;
+    this._render();
+    await this._refreshPreview();
+  }
+
+  async _refreshPreview() {
+    const edit = this._editing;
+    if (!edit || !this._api || !this._entryId) {
+      return;
+    }
+    const seq = ++this._editSeq;
+    const payload = this._draftPayload();
+    try {
+      const saved = await this._api.saveDraft(this._entryId, payload);
+      if (seq !== this._editSeq || !this._editing) {
+        return;
+      }
+      if (saved?.error) {
+        edit.error = saved.message ?? saved.error;
+        this._render();
+        return;
+      }
+      const preview = await this._api.previewCurrent(this._entryId, payload);
+      if (seq !== this._editSeq || !this._editing) {
+        return;
+      }
+      if (preview?.error) {
+        edit.error = preview.message ?? preview.error;
+        this._render();
+        return;
+      }
+      edit.preview = preview;
+      const chart = await this._api.getDayChart(this._entryId, {
+        window_id: edit.windowId,
+        day: todayLocal(),
+        source: "recorder",
+        config_source: "draft",
+      });
+      if (seq !== this._editSeq || !this._editing) {
+        return;
+      }
+      if (chart?.error) {
+        edit.error = chart.message ?? chart.error;
+      } else {
+        edit.dayChart = chart;
+        edit.error = null;
+      }
+      this._render();
+    } catch (err) {
+      if (seq === this._editSeq && this._editing) {
+        this._editing.error = err?.message ?? String(err);
+        this._render();
+      }
+    }
+  }
+
+  async _applyDraft() {
+    const edit = this._editing;
+    if (!edit || !this._api || !this._entryId) {
+      return;
+    }
+    try {
+      const result = await this._api.applyDraft(
+        this._entryId,
+        edit.baseRevision,
+        this._draftPayload(),
+      );
+      if (!this._editing) {
+        return;
+      }
+      if (result?.error === "revision_conflict") {
+        edit.conflictRevision = result.current_revision ?? null;
+        edit.error =
+          `Revisionkonflikt: Die aktive Konfiguration hat inzwischen die Revision ` +
+          `${result.current_revision ?? "?"}. Der Entwurf wurde nicht übernommen. ` +
+          `Bitte die Konfiguration neu laden.`;
+        this._render();
+        return;
+      }
+      if (result?.error || result?.applied !== true) {
+        edit.error = result?.message ?? result?.error ?? "Übernehmen fehlgeschlagen.";
+        this._render();
+        return;
+      }
+      edit.reloadRequired = result.reload_required === true;
+      edit.conflictRevision = null;
+      edit.error = null;
+      if (typeof result.revision === "number") {
+        edit.baseRevision = result.revision;
+      }
+      edit.notice = edit.reloadRequired
+        ? "Entwurf übernommen. Für die strukturelle Änderung muss die Integration neu geladen werden."
+        : "Entwurf übernommen.";
+      await this._loadConfig(this._entryId);
+      if (!edit.reloadRequired) {
+        this._editing = null;
+      }
+      this._render();
+    } catch (err) {
+      if (this._editing) {
+        this._editing.error = err?.message ?? String(err);
+        this._render();
+      }
+    }
+  }
+
+  async _discardDraft() {
+    if (!this._api || !this._entryId) {
+      return;
+    }
+    try {
+      await this._api.discardDraft(this._entryId);
+    } catch {
+      // Closing the editor restores the active view either way.
+    }
+    this._editing = null;
+    this._highlightField = null;
+    this._focusField = null;
+    await this._loadConfig(this._entryId);
+    if (this._state) {
+      this._render();
+    }
+  }
+
+  async _reloadConfigInEditor() {
+    const edit = this._editing;
+    if (!edit || !this._api || !this._entryId) {
+      return;
+    }
+    await this._loadConfig(this._entryId);
+    const active = this._configData?.config;
+    if (!active) {
+      edit.error = "Aktive Konfiguration konnte nicht geladen werden.";
+      this._render();
+      return;
+    }
+    edit.draftConfig = clonePlain(active);
+    edit.baseRevision =
+      typeof this._configRevision === "number"
+        ? this._configRevision
+        : (this._state?.revision ?? edit.baseRevision);
+    edit.conflictRevision = null;
+    edit.error = null;
+    edit.notice = "Aktive Konfiguration neu geladen.";
+    const windowExists = (edit.draftConfig.windows ?? []).some(
+      (w) => w.window_id === edit.windowId,
+    );
+    if (!windowExists && Array.isArray(edit.draftConfig.windows) && edit.draftConfig.windows.length > 0) {
+      edit.windowId = edit.draftConfig.windows[0].window_id;
+    }
+    this._render();
+    await this._refreshPreview();
+  }
+
+  async _reloadIntegration() {
+    if (!this._api || !this._entryId) {
+      return;
+    }
+    try {
+      await this._api.reloadIntegration(this._entryId);
+    } catch {
+      // The reload outcome surfaces via the next poll/error banner.
+    }
+    this._editing = null;
+    this._highlightField = null;
+    this._focusField = null;
+    await this._loadConfig(this._entryId);
+    if (this._state) {
+      this._render();
+    }
+  }
+
+  _applyImport() {
+    const edit = this._editing;
+    if (!edit) {
+      return;
+    }
+    const deps = this._deps;
+    const textarea = this.shadowRoot.querySelector("textarea[data-import-text]");
+    const text = textarea?.value ?? edit.importText ?? "";
+    edit.importText = text;
+    const result = deps.mergeImportDraft(edit.draftConfig, text);
+    if (!result.ok) {
+      edit.importError = result.error;
+      edit.error = null;
+      this._render();
+      const restored = this.shadowRoot.querySelector("textarea[data-import-text]");
+      if (restored) {
+        restored.value = text;
+        restored.focus();
+      }
+      return;
+    }
+    edit.draftConfig = result.config;
+    edit.importError = null;
+    const drafts = edit.draftConfig.windows ?? [];
+    if (!drafts.some((w) => w.window_id === edit.windowId) && drafts.length > 0) {
+      edit.windowId = drafts[0].window_id;
+    }
+    edit.notice =
+      "Import in den Entwurf übernommen – prüfen und dann „Übernehmen“ klicken. " +
+      "Es erfolgt kein automatisches Übernehmen.";
+    edit.error = null;
+    this._render();
+    void this._refreshPreview();
+  }
+
+  async _toggleDayChart(windowId) {
+    if (this._dayCharts[windowId]) {
+      delete this._dayCharts[windowId];
+      this._render();
+      return;
+    }
+    if (!this._api || !this._entryId) {
+      return;
+    }
+    try {
+      const chart = await this._api.getDayChart(this._entryId, {
+        window_id: windowId,
+        day: todayLocal(),
+        source: "recorder",
+      });
+      if (chart?.error) {
+        this._dayChartErrors[windowId] = chart.message ?? chart.error;
+      } else {
+        this._dayCharts[windowId] = chart;
+        delete this._dayChartErrors[windowId];
+      }
+    } catch (err) {
+      this._dayChartErrors[windowId] = err?.message ?? String(err);
+    }
+    if (this._state) {
+      this._render();
+    }
+  }
+
+  // --- rendering ----------------------------------------------------
 
   _renderPlain(message, bannerClass) {
     const esc = this._deps?.escapeHtml ?? ((v) => String(v ?? ""));
@@ -191,13 +689,24 @@ class SolarWindowSystemPanel extends HTMLElement {
     );
   }
 
-  _debugTraceHtml(rule, esc) {
-    const rows = this._deps.buildConditionRows(rule);
+  _debugTraceHtml(rule, esc, windowId) {
+    const deps = this._deps;
+    const rows = deps.buildConditionRows(rule);
     let html = `<div class="debug-trace">`;
     html += `<div class="trace-meta">Roh-Entscheidung: ${esc(rule.rawState ?? "–")} · Grund: ${esc(rule.reason ?? "–")} (${esc(rule.reasonTextKey ?? "–")})${rule.mode !== null && rule.mode !== undefined ? ` · Modus ${esc(rule.mode)}` : ""}</div>`;
     if (rows.length === 0) {
       html += `<div>Keine Bedingungen übermittelt.</div>`;
     } else {
+      const trace =
+        this._traceWindow(windowId)?.rules?.[rule.kind] ?? {
+          decision: rule.state,
+          raw_decision: rule.rawState,
+          mode: rule.mode,
+          reason: rule.reason,
+          reason_text_key: rule.reasonTextKey,
+          conditions: rule.conditions,
+        };
+      html += `<div class="diagram-wrap">${deps.renderRuleDiagram(deps.buildRuleDiagram(trace, this._activeWindowConfig(windowId)))}</div>`;
       html +=
         `<table class="cond-table"><thead><tr><th></th><th>Bedingung</th><th>Status</th><th>Wert</th><th>Schwelle</th></tr></thead><tbody>`;
       for (const cond of rows) {
@@ -205,12 +714,115 @@ class SolarWindowSystemPanel extends HTMLElement {
           `<tr><td class="cond-${esc(cond.state)}">${esc(cond.stateSymbol)}</td>` +
           `<td>${esc(cond.key)}</td>` +
           `<td class="cond-${esc(cond.state)}">${esc(cond.label)}</td>` +
-          `<td>${esc(this._deps.formatConditionValue(cond.value))}</td>` +
-          `<td>${esc(this._deps.formatConditionValue(cond.threshold))}</td></tr>`;
+          `<td>${esc(deps.formatConditionValue(cond.value))}</td>` +
+          `<td>${esc(deps.formatConditionValue(cond.threshold))}</td></tr>`;
       }
       html += `</tbody></table>`;
     }
     html += `</div>`;
+    return html;
+  }
+
+  _facadeHtml(windowId, windowConfig, load) {
+    const deps = this._deps;
+    if (!windowConfig) {
+      return "";
+    }
+    const model = deps.buildFacadeDiagram(
+      windowConfig,
+      this._state?.sun ?? null,
+      load ?? null,
+      this._highlightField,
+    );
+    return `<div class="diagram-wrap">${deps.renderFacadeDiagram(model)}</div>`;
+  }
+
+  _editHtml(esc) {
+    const deps = this._deps;
+    const edit = this._editing;
+    const draftWindow = this._draftWindow();
+    const displayName =
+      this._windowNames[edit.windowId] ?? draftWindow?.name ?? edit.windowId;
+    let html = `<section class="window-card edit-section">`;
+    html +=
+      `<div class="window-title">Fenster bearbeiten: ${esc(displayName)} ` +
+      `<span class="window-id">${esc(edit.windowId)}</span></div>`;
+    html += `<div class="preview-badge">Vorschau mit aktuellem Zustand</div>`;
+    html += `<div class="edit-hint">Änderungen werden als Entwurf gespeichert und sofort gegen eine Kopie des Live-Zustands geprüft (Backend-Vorschau). Erst „Übernehmen“ macht den Entwurf aktiv.</div>`;
+    if (edit.error) {
+      html += `<div class="banner banner-error">${esc(edit.error)}</div>`;
+    }
+    if (edit.notice) {
+      html += `<div class="banner">${esc(edit.notice)}</div>`;
+    }
+    if (edit.conflictRevision !== null) {
+      html +=
+        `<div class="banner banner-problem">Aktuelle Revision: ${esc(edit.conflictRevision)}. ` +
+        `Der gespeicherte Entwurf basiert auf Revision ${esc(edit.baseRevision)}.</div>` +
+        `<button type="button" class="action-btn" data-reload-config>Konfiguration neu laden</button>`;
+    }
+    if (edit.reloadRequired) {
+      html +=
+        `<div class="banner banner-problem">Strukturelle Änderung übernommen: Die Integration muss neu geladen werden, damit sie aktiv wird.</div>` +
+        `<button type="button" class="action-btn" data-reload-integration>Integration neu laden</button>`;
+    }
+    if (!draftWindow) {
+      html += `<div class="empty">Dieses Fenster ist im Entwurf nicht vorhanden.</div>`;
+    } else {
+      html += `<div class="edit-grid">`;
+      for (const descriptor of deps.EDITABLE_WINDOW_FIELDS) {
+        const value = deps.getWindowFieldValue(draftWindow, descriptor.field);
+        const highlighted = this._highlightField === descriptor.highlight;
+        html +=
+          `<label class="edit-field">${esc(descriptor.label)}` +
+          `<input type="number" step="any" class="oc-input${highlighted ? " field-highlighted" : ""}" ` +
+          `data-edit-field="${esc(descriptor.field)}" data-highlight="${esc(descriptor.highlight)}" ` +
+          `value="${esc(value === undefined ? "" : value)}"/></label>`;
+      }
+      html += `</div>`;
+
+      const previewWindow =
+        edit.preview?.result?.windows?.[edit.windowId] ?? this._traceWindow(edit.windowId);
+      html += `<h3>Konfigurationsgrafik (Entwurf)</h3>`;
+      html += this._facadeHtml(edit.windowId, draftWindow, previewWindow?.load ?? null);
+
+      const shadingTrace = previewWindow?.rules?.shading;
+      if (shadingTrace) {
+        html += `<h3>Regelbild (Entwurf)</h3>`;
+        html += `<div class="diagram-wrap">${deps.renderRuleDiagram(deps.buildRuleDiagram(shadingTrace, draftWindow))}</div>`;
+      }
+
+      html += `<h3>Tagesverlauf (Entwurf)</h3>`;
+      if (edit.dayChart) {
+        const model = deps.buildDayChart(
+          edit.dayChart,
+          draftWindow,
+          true,
+          this._highlightField,
+        );
+        html += `<div class="diagram-wrap">${deps.renderDayChart(model)}</div>`;
+        html += `<h3>Unterschiede aktiv ↔ Entwurf</h3>`;
+        html += deps.renderComparisonHtml(deps.buildComparisonModel(edit.dayChart));
+      } else {
+        html += `<div class="empty">Tagesverlauf wird geladen…</div>`;
+      }
+    }
+
+    html +=
+      `<div class="edit-actions">` +
+      `<button type="button" class="action-btn primary" data-apply-draft>Übernehmen</button>` +
+      `<button type="button" class="action-btn" data-discard-draft>Verwerfen</button>` +
+      `</div>`;
+
+    html += `<h3>Legacy-Import einfügen</h3>`;
+    if (edit.importError) {
+      html += `<div class="banner banner-error">${esc(edit.importError)}</div>`;
+    }
+    html +=
+      `<div class="edit-hint">Fügt windows und indoor_entity_ids aus dem eingefügten Legacy-JSON in den Entwurf ein. Name, Standort, Engine, Entity-IDs und Thermik der aktuellen Konfiguration bleiben erhalten. Kein automatisches Übernehmen.</div>` +
+      `<textarea class="import-text" data-import-text rows="6" placeholder='{"windows": [...], "indoor_entity_ids": {...}}'>${esc(edit.importText ?? "")}</textarea>` +
+      `<div><button type="button" class="action-btn" data-import-apply>Import in Entwurf übernehmen</button></div>`;
+    html += `</section>`;
     return html;
   }
 
@@ -227,7 +839,7 @@ class SolarWindowSystemPanel extends HTMLElement {
     }
 
     const quality = deps.qualityLabel(state);
-    const rows = deps.buildWindowRows(state);
+    const rows = deps.buildWindowRows(state, this._windowNames);
     this._rows = rows;
     const takenAt = state?.last_result?.taken_at ?? "–";
     html +=
@@ -240,16 +852,22 @@ class SolarWindowSystemPanel extends HTMLElement {
 
     if (rows.length === 0) {
       html += `<div class="empty">Keine Fenster vorhanden.</div>`;
+      if (this._editing) {
+        html += this._editHtml(esc);
+      }
       this.shadowRoot.innerHTML = html;
       return;
     }
 
     rows.forEach((row, windowIndex) => {
+      const traceWindow = this._traceWindow(row.windowId);
       html += `<section class="window-card">`;
       html +=
         `<div class="window-title">${esc(row.name)} <span class="window-id">${esc(row.windowId)}</span>` +
         (row.dataProblem ? `<span class="data-problem">Datenproblem</span>` : "") +
-        `</div><div class="rules">`;
+        `</div>`;
+      html += this._facadeHtml(row.windowId, this._activeWindowConfig(row.windowId), traceWindow?.load ?? null);
+      html += `<div class="rules">`;
       row.rules.forEach((rule, ruleIndex) => {
         const key = `${windowIndex}:${ruleIndex}`;
         const expanded = this._expanded.has(key);
@@ -265,12 +883,56 @@ class SolarWindowSystemPanel extends HTMLElement {
             : "") +
           `</button>`;
         if (expanded) {
-          html += this._debugTraceHtml(rule, esc);
+          html += this._debugTraceHtml(rule, esc, row.windowId);
         }
       });
-      html += `</div></section>`;
+      html += `</div>`;
+      html +=
+        `<div class="window-actions">` +
+        `<button type="button" class="action-btn" data-day-window="${esc(row.windowId)}">Tagesverlauf</button>` +
+        `<button type="button" class="action-btn" data-edit-window="${esc(row.windowId)}">Bearbeiten</button>` +
+        `</div>`;
+      if (this._dayChartErrors[row.windowId]) {
+        html += `<div class="banner banner-error">Tagesverlauf: ${esc(this._dayChartErrors[row.windowId])}</div>`;
+      }
+      const dayChart = this._dayCharts[row.windowId];
+      if (dayChart) {
+        const model = deps.buildDayChart(
+          dayChart,
+          this._activeWindowConfig(row.windowId),
+          false,
+          this._highlightField,
+        );
+        html += `<div class="diagram-wrap">${deps.renderDayChart(model)}</div>`;
+      }
+      html += `</section>`;
     });
+
+    if (this._editing) {
+      html += this._editHtml(esc);
+    }
     this.shadowRoot.innerHTML = html;
+    this._restoreFocus();
+  }
+
+  _restoreFocus() {
+    const field = this._focusField;
+    if (!field) {
+      return;
+    }
+    this._focusField = null;
+    try {
+      const input = this.shadowRoot.querySelector(
+        `input[data-edit-field="${CSS.escape(field)}"]`,
+      );
+      if (input) {
+        input.focus();
+        const len = input.value.length;
+        input.setSelectionRange?.(len, len);
+      }
+    } catch {
+      // Focus restore is a convenience only.
+    }
   }
 }
 

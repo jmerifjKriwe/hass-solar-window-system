@@ -744,3 +744,179 @@ async def test_panel_registered_admin_only_with_versioned_module(hass, hass_ws_c
     assert http is not None
     canonicals = {resource.canonical for resource in http.app.router.resources()}
     assert "/solar_window_system_panel" in canonicals
+
+
+# --- get_day_chart (Task 12) ---
+
+
+def _day_series(start, end):
+    from datetime import timedelta as _td
+
+    from custom_components.solar_window_system.history import build_grid_snapshots
+
+    series = {
+        "ghi": [
+            (start, 0.0),
+            (start + _td(hours=6), 200.0),
+            (start + _td(hours=12), 850.0),
+            (start + _td(hours=18), 100.0),
+        ],
+        "dhi": [(start, 10.0), (start + _td(hours=12), 90.0)],
+        "temp_outdoor": [(start, 18.0), (start + _td(hours=12), 26.5)],
+        "wind_kmh": [(start, 8.0)],
+        "gust_kmh": [(start, 12.0)],
+        "indoor_temp:w1": [(start, 22.0), (start + _td(hours=12), 24.0)],
+    }
+    return build_grid_snapshots(series, start, end, step=_td(hours=6))
+
+
+def _patch_day_loaders(monkeypatch):
+    from custom_components.solar_window_system import websocket_api as ws_api
+    from custom_components.solar_window_system.history import LoadOrigin, LoadResult
+
+    async def fake_history(hass, snapshot_config, start, end, **kwargs):
+        return LoadResult(
+            snapshots=_day_series(start, end), warnings=(), source=LoadOrigin.RECORDER
+        )
+
+    async def fake_archive(site, start, end, **kwargs):
+        return LoadResult(snapshots=_day_series(start, end), warnings=(), source=LoadOrigin.ARCHIVE)
+
+    monkeypatch.setattr(ws_api, "load_history_snapshots", fake_history, raising=False)
+    monkeypatch.setattr(ws_api, "load_archive_snapshots", fake_archive, raising=False)
+
+
+async def test_get_state_includes_sun(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+    result = await ws_result(client, {"type": f"{DOMAIN}/get_state", "entry_id": ENTRY_ID})
+    assert "sun" in result
+    assert isinstance(result["sun"]["elevation_deg"], float)
+    assert isinstance(result["sun"]["azimuth_deg"], float)
+    assert -90.0 <= result["sun"]["elevation_deg"] <= 90.0
+    assert 0.0 <= result["sun"]["azimuth_deg"] < 360.0
+
+
+async def test_get_day_chart_recorder(hass, hass_ws_client, monkeypatch) -> None:
+    _patch_day_loaders(monkeypatch)
+    await setup_entry(hass)
+    client = await hass_ws_client()
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/get_day_chart",
+            "entry_id": ENTRY_ID,
+            "window_id": "w1",
+            "day": "2026-06-01",
+            "source": "recorder",
+        },
+    )
+    assert "error" not in result, result
+    assert result["window_id"] == "w1"
+    assert result["day"] == "2026-06-01"
+    assert result["source"] == "recorder"
+    assert result["not_live_equivalent"] is True
+    assert result["thresholds"]["direct"] == pytest.approx(300.0)
+    assert result["thresholds"]["diffus"] == pytest.approx(1000.0)
+    assert len(result["points"]) >= 3
+    for point in result["points"]:
+        taken = datetime.fromisoformat(point["t"])
+        assert taken.tzinfo is not None
+        assert datetime(2026, 5, 31, 22, tzinfo=UTC) <= taken < datetime(2026, 6, 1, 22, tzinfo=UTC)
+        assert point["decision"] in {"on", "off", "unknown"}
+        assert point["raw_decision"] in {"on", "off", "unknown"}
+        assert isinstance(point["unknown"], bool)
+        assert point["unknown"] == (point["decision"] == "unknown")
+        assert "ghi" in point and "dhi" in point
+        assert "draft_decision" not in point
+    handlers = hass.data.get("websocket_api", {})
+    assert f"{DOMAIN}/get_day_chart" in handlers
+
+
+async def test_get_day_chart_archive_and_draft(hass, hass_ws_client, monkeypatch) -> None:
+    _patch_day_loaders(monkeypatch)
+    await setup_entry(hass)
+    client = await hass_ws_client()
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    draft = draft_from_config(config_result["config"])
+    draft["windows"][0]["schwelle_poa_an"] = 100.0
+    saved = await ws_result(
+        client, {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": draft}
+    )
+    assert saved["saved"] is True
+
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/get_day_chart",
+            "entry_id": ENTRY_ID,
+            "window_id": "w1",
+            "day": "2026-06-01",
+            "source": "archive",
+            "config_source": "draft",
+        },
+    )
+    assert "error" not in result, result
+    assert result["source"] == "archive"
+    assert result["thresholds"]["direct"] == pytest.approx(300.0)
+    assert result["draft_thresholds"]["direct"] == pytest.approx(100.0)
+    for point in result["points"]:
+        assert point["draft_decision"] in {"on", "off", "unknown"}
+        assert isinstance(point["draft_changed"], bool)
+        assert point["draft_changed"] == (point["draft_decision"] != point["decision"])
+
+
+async def test_get_day_chart_errors_are_results(hass, hass_ws_client, monkeypatch) -> None:
+    _patch_day_loaders(monkeypatch)
+    await setup_entry(hass)
+    client = await hass_ws_client()
+
+    unknown_window = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/get_day_chart",
+            "entry_id": ENTRY_ID,
+            "window_id": "w9",
+            "day": "2026-06-01",
+            "source": "recorder",
+        },
+    )
+    assert unknown_window["error"] == "unknown_window"
+
+    for bad_day in ("2026-02-30", "01.06.2026", "not-a-day"):
+        bad = await ws_result(
+            client,
+            {
+                "type": f"{DOMAIN}/get_day_chart",
+                "entry_id": ENTRY_ID,
+                "window_id": "w1",
+                "day": bad_day,
+                "source": "recorder",
+            },
+        )
+        assert bad["error"] == "invalid_day", bad_day
+
+    unsupported = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/get_day_chart",
+            "entry_id": ENTRY_ID,
+            "window_id": "w1",
+            "day": "2026-06-01",
+            "source": "manual",
+        },
+    )
+    assert unsupported["error"] == "unsupported_source"
+
+    no_draft = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/get_day_chart",
+            "entry_id": ENTRY_ID,
+            "window_id": "w1",
+            "day": "2026-06-01",
+            "source": "recorder",
+            "config_source": "draft",
+        },
+    )
+    assert no_draft["error"] == "no_draft"

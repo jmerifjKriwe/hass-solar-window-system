@@ -2,12 +2,15 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  EDITABLE_WINDOW_FIELDS,
   buildWindowRows,
   escapeHtml,
+  getWindowFieldValue,
   normalizeRuleState,
   qualityLabel,
   ruleLabel,
   ruleStateLabel,
+  setWindowFieldValue,
 } from "../../custom_components/solar_window_system/frontend/window-view.js";
 
 const MIXED_STATE = {
@@ -170,5 +173,53 @@ describe("escapeHtml", () => {
     assert.equal(escapeHtml(null), "");
     assert.equal(escapeHtml(undefined), "");
     assert.equal(escapeHtml(42), "42");
+  });
+});
+
+describe("buildWindowRows windowNames parameter", () => {
+  test("explicit window_id->name map supplies display names, fallback to id", () => {
+    const state = {
+      last_raw_unknown: false,
+      windows: { w1: { shading: "off" }, w2: { shading: "on" } },
+      last_result: null,
+    };
+    const rows = buildWindowRows(state, { w1: "Wohnzimmer Süd" });
+    assert.equal(rows[0].name, "Wohnzimmer Süd");
+    assert.equal(rows[1].name, "w2");
+  });
+  test("map parameter wins over state.windowNames", () => {
+    const state = {
+      last_raw_unknown: false,
+      windowNames: { w1: "FromState" },
+      windows: { w1: { shading: "off" } },
+      last_result: null,
+    };
+    assert.equal(buildWindowRows(state, { w1: "FromParam" })[0].name, "FromParam");
+    assert.equal(buildWindowRows(state)[0].name, "FromState");
+  });
+});
+
+describe("editable window fields", () => {
+  test("threshold and geometry fields exist with shared highlight ids", () => {
+    const byField = Object.fromEntries(EDITABLE_WINDOW_FIELDS.map((f) => [f.field, f]));
+    assert.equal(byField["schwelle_poa_an"].highlight, "schwelle_poa_an");
+    assert.equal(byField["schwelle_poa_diffus"].highlight, "schwelle_poa_diffus");
+    assert.equal(byField["geometry.azimuth_deg"].highlight, "azimuth_deg");
+    assert.equal(byField["geometry.width_m"].highlight, "width_m");
+    assert.equal(byField["geometry.shade_depth_m"].highlight, "shade_depth_m");
+    assert.equal(byField["geometry.shade_offset_m"].highlight, "shade_offset_m");
+    assert.ok(byField["geometry.frame_width_m"]);
+    assert.ok(byField["temp_innen_a"]);
+  });
+  test("get/set nested field values on a window config copy", () => {
+    const win = { schwelle_poa_an: 300, geometry: { width_m: 1.8 } };
+    assert.equal(getWindowFieldValue(win, "schwelle_poa_an"), 300);
+    assert.equal(getWindowFieldValue(win, "geometry.width_m"), 1.8);
+    setWindowFieldValue(win, "geometry.width_m", 2.4);
+    assert.equal(win.geometry.width_m, 2.4);
+    setWindowFieldValue(win, "schwelle_poa_an", 150);
+    assert.equal(win.schwelle_poa_an, 150);
+    assert.equal(getWindowFieldValue(win, "geometry.height_m"), undefined);
+    assert.equal(getWindowFieldValue(null, "geometry.width_m"), undefined);
   });
 });

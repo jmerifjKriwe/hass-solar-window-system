@@ -24,19 +24,29 @@
   <button type="button" data-scene="normal" aria-pressed="true">Normal gemischt</button>
   <button type="button" data-scene="ok">Alles bekannt / OK</button>
   <button type="button" data-scene="empty">Leere Fensterliste</button>
+  <button type="button" data-scene="draft">Entwurf-Szene</button>
 </div>
 <p>Letzte Transport-Nachricht: <code id="last-msg">(noch keine)</code></p>
 <div id="panel-host"></div>
 
 <script type="module">
-import "../../../custom_components/solar_window_system/frontend/panel.js?v=mock-1";
+import "../../../custom_components/solar_window_system/frontend/panel.js?v=mock-2";
+
+const LOAD_W1 = { beam_wm2: 640.0, diffuse_wm2: 90.0, total_wm2: 730.0, total_w: 876.0, visible: true, shading_factor: 0.0, effective_area_m2: 1.2 };
+
+function trace(decision, reason, conditions) {
+  return {
+    decision, raw_decision: decision, mode: 2,
+    reason, reason_text_key: `reason.${reason}`,
+    conditions, load: null,
+  };
+}
 
 const FIXTURES = {
   // Real-shaped get_state payload: shading ON with a condition chain,
   // ventilate UNKNOWN (confirmed null), raw decisions degraded.
   normal: {
     entry_id: "mock_entry",
-    revision: 7,
     last_raw_unknown: true,
     restore_complete: true,
     windows: {
@@ -50,30 +60,18 @@ const FIXTURES = {
       resolution_limited: false,
       windows: {
         w1: {
-          load: { beam_wm2: 640.0, diffuse_wm2: 90.0, total_wm2: 730.0, total_w: 876.0, visible: true, shading_factor: 0.0, effective_area_m2: 1.2 },
+          load: LOAD_W1,
           rules: {
-            shading: {
-              decision: "on",
-              raw_decision: "on",
-              mode: 2,
-              reason: "shading_active",
-              reason_text_key: "reason.shading_active",
-              conditions: [
-                { key: "visible", state: "TRUE", value: null, threshold: null },
-                { key: "poa_total", state: "TRUE", value: 730.0, threshold: 300.0 },
-                { key: "poa_diffuse", state: "FALSE", value: 90.0, threshold: 1000.0 },
-              ],
-              load: null,
-            },
+            shading: trace("on", "shading_active", [
+              { key: "visible", state: "TRUE", value: null, threshold: null },
+              { key: "poa_total", state: "TRUE", value: 730.0, threshold: 300.0 },
+              { key: "poa_posterior_diffuse", state: "FALSE", value: 90.0, threshold: 1000.0 },
+            ]),
             ventilate: {
-              decision: "unknown",
-              raw_decision: "unknown",
-              mode: 0,
+              decision: "unknown", raw_decision: "unknown", mode: 0,
               reason: "mandatory_input_missing",
               reason_text_key: "reason.mandatory_input_missing",
-              conditions: [
-                { key: "indoor_temp", state: "UNKNOWN", value: null, threshold: null },
-              ],
+              conditions: [{ key: "indoor_temp", state: "UNKNOWN", value: null, threshold: null }],
               load: null,
             },
           },
@@ -85,7 +83,6 @@ const FIXTURES = {
   },
   ok: {
     entry_id: "mock_entry",
-    revision: 8,
     last_raw_unknown: false,
     restore_complete: true,
     windows: {
@@ -95,13 +92,156 @@ const FIXTURES = {
   },
   empty: {
     entry_id: "mock_entry",
-    revision: 9,
     last_raw_unknown: null,
     restore_complete: false,
     windows: {},
     last_result: null,
   },
+  draft: null, // filled from normal below
 };
+FIXTURES.draft = FIXTURES.normal;
+
+function mockWindow(window_id, name, azimuth_deg) {
+  return {
+    window_id, name,
+    geometry: {
+      window_id, azimuth_deg, tilt_deg: 90.0,
+      width_m: 1.8, height_m: 1.4, frame_width_m: 0.125,
+      shade_depth_m: 0.6, shade_offset_m: 0.1,
+    },
+    schwelle_poa_an: 300.0, schwelle_poa_diffus: 1000.0, schwelle_poa_c: 1000.0,
+    temp_innen_a: 22.0, temp_innen_b: 26.0, temp_innen_c: 26.0,
+    temp_aussen_a: 30.0, temp_aussen_b: 35.0, temp_aussen_c: 35.0,
+    temp_prognose_c: 35.0, schutzraum: false, start_hour: null,
+  };
+}
+
+function initialActiveConfig() {
+  return {
+    name: "Solar Window System",
+    site: { latitude_deg: 50.29123, longitude_deg: 8.87123, elevation_m: 123.0, timezone_name: "Europe/Berlin" },
+    engine: { preset_factor: 1.0, sensitivity: 1.0 },
+    entity_ids: { ghi: "sensor.weather_station_solar_radiation" },
+    indoor_entity_ids: { w1: "sensor.indoor_w1", w2: "sensor.indoor_w2" },
+    thermal: {},
+    windows: [mockWindow("w1", "Wohnzimmer Süd", 180.0), mockWindow("w2", "Küche West", 270.0)],
+  };
+}
+
+// In-memory fixture backend: stands in for websocket_api.py responses.
+const backend = {
+  active: initialActiveConfig(),
+  draft: null,
+  revision: 7,
+};
+
+function resetBackend(scene) {
+  backend.active = initialActiveConfig();
+  backend.draft = null;
+  backend.revision = 7;
+  if (scene === "draft") {
+    const draft = structuredClone(backend.active);
+    draft.windows[0].schwelle_poa_an = 150.0;
+    backend.draft = draft;
+  }
+}
+
+function windowOf(config, windowId) {
+  return (config?.windows ?? []).find((w) => w.window_id === windowId) ?? null;
+}
+
+const DAY_HOURS = [4, 6, 8, 9, 10, 11, 12, 14, 16, 18, 19, 20];
+const DAY_BEAM = [0, 0, null, 120, 380, 640, 730, 690, 480, 220, 40, 0];
+
+function dayChart(msg) {
+  const activeWin = windowOf(backend.active, msg.window_id);
+  if (!activeWin) {
+    return { error: "unknown_window", window_id: msg.window_id };
+  }
+  const isDraft = msg.config_source === "draft";
+  const draftWin = isDraft ? windowOf(backend.draft ?? backend.active, msg.window_id) : null;
+  const pad = (n) => String(n).padStart(2, "0");
+  const points = DAY_HOURS.map((hour, i) => {
+    const beam = DAY_BEAM[i];
+    const diffuse = beam === null ? null : 80.0;
+    const decision = beam === null ? "unknown" : beam >= activeWin.schwelle_poa_an ? "on" : "off";
+    const point = {
+      t: `${msg.day}T${pad(hour)}:00:00+02:00`,
+      ghi: beam === null ? null : beam + 80.0,
+      dhi: diffuse,
+      beam_wm2: beam,
+      diffuse_wm2: diffuse,
+      temp_outdoor: 18.0 + i,
+      temp_indoor: beam === null ? null : 22.0 + i * 0.1,
+      decision,
+      raw_decision: decision,
+      unknown: decision === "unknown",
+    };
+    if (isDraft) {
+      const draftDecision =
+        beam === null ? "unknown" : beam >= (draftWin?.schwelle_poa_an ?? 300.0) ? "on" : "off";
+      point.draft_decision = draftDecision;
+      point.draft_changed = draftDecision !== decision;
+    }
+    return point;
+  });
+  const result = {
+    entry_id: msg.entry_id,
+    window_id: msg.window_id,
+    day: msg.day,
+    source: msg.source,
+    not_live_equivalent: true,
+    resolution_limited: false,
+    points,
+    thresholds: { direct: activeWin.schwelle_poa_an, diffus: activeWin.schwelle_poa_diffus, c: activeWin.schwelle_poa_c },
+    sun: { elevation_deg: 38.5, azimuth_deg: 205.2 },
+  };
+  if (isDraft) {
+    result.draft_thresholds = {
+      direct: draftWin?.schwelle_poa_an ?? activeWin.schwelle_poa_an,
+      diffus: draftWin?.schwelle_poa_diffus ?? 1000.0,
+      c: draftWin?.schwelle_poa_c ?? 1000.0,
+    };
+  }
+  return result;
+}
+
+function previewCurrent(msg) {
+  const draft = msg.draft ?? backend.draft ?? backend.active;
+  const win = windowOf(draft, "w1");
+  const threshold = win?.schwelle_poa_an ?? 300.0;
+  const decision = 730.0 >= threshold ? "on" : "off";
+  return {
+    entry_id: msg.entry_id,
+    taken_at: "2026-06-01T10:00:00+02:00",
+    result: {
+      taken_at: "2026-06-01T10:00:00+02:00",
+      policy: "live",
+      not_live_equivalent: false,
+      resolution_limited: false,
+      windows: {
+        w1: {
+          load: LOAD_W1,
+          rules: {
+            shading: trace(decision, decision === "on" ? "shading_active" : "heat_release", [
+              { key: "visible", state: "TRUE", value: null, threshold: null },
+              { key: "poa_total", state: decision === "on" ? "TRUE" : "FALSE", value: 730.0, threshold },
+            ]),
+            ventilate: {
+              decision: "unknown", raw_decision: "unknown", mode: 0,
+              reason: "mandatory_input_missing",
+              reason_text_key: "reason.mandatory_input_missing",
+              conditions: [{ key: "indoor_temp", state: "UNKNOWN", value: null, threshold: null }],
+              load: null,
+            },
+          },
+          modes: [],
+        },
+        w2: { load: null, rules: {}, modes: [] },
+      },
+    },
+  };
+}
 
 let currentScene = "normal";
 const lastMsgEl = document.getElementById("last-msg");
@@ -114,10 +254,64 @@ const fakeHass = {
     sendMessagePromise(msg) {
       console.info("[mock] sendMessagePromise", msg);
       lastMsgEl.textContent = JSON.stringify(msg);
-      if (msg.type !== "solar_window_system/get_state" || msg.entry_id !== "mock_entry") {
-        console.error("[mock] unexpected message shape", msg);
+      const type = msg.type;
+      const entryOk = msg.entry_id === "mock_entry";
+      if (!entryOk) {
+        return Promise.resolve({ error: "entry_not_found", entry_id: msg.entry_id });
       }
-      return Promise.resolve(structuredClone(FIXTURES[currentScene]));
+      switch (type) {
+        case "solar_window_system/get_state": {
+          const state = structuredClone(FIXTURES[currentScene]);
+          state.revision = backend.revision;
+          state.sun = { elevation_deg: 38.5, azimuth_deg: 205.2 };
+          return Promise.resolve(state);
+        }
+        case "solar_window_system/get_config":
+          return Promise.resolve({
+            entry_id: "mock_entry",
+            revision: backend.revision,
+            config: { ...structuredClone(backend.active), revision: backend.revision },
+            draft: backend.draft ? structuredClone(backend.draft) : null,
+          });
+        case "solar_window_system/save_draft": {
+          backend.draft = structuredClone(msg.draft);
+          delete backend.draft.revision;
+          return Promise.resolve({ saved: true, revision: backend.revision });
+        }
+        case "solar_window_system/discard_draft": {
+          const existed = backend.draft !== null;
+          backend.draft = null;
+          return Promise.resolve({ discarded: existed });
+        }
+        case "solar_window_system/preview_current":
+          return Promise.resolve(previewCurrent(msg));
+        case "solar_window_system/apply_draft": {
+          if (msg.expected_revision !== backend.revision) {
+            return Promise.resolve({
+              applied: false, error: "revision_conflict", current_revision: backend.revision,
+            });
+          }
+          const draft = msg.draft ?? backend.draft;
+          if (!draft) {
+            return Promise.resolve({ applied: false, error: "no_draft", current_revision: backend.revision });
+          }
+          const before = new Set((backend.active.windows ?? []).map((w) => w.window_id));
+          const after = new Set((draft.windows ?? []).map((w) => w.window_id));
+          const structural =
+            before.size !== after.size || [...before].some((id) => !after.has(id));
+          backend.active = structuredClone(draft);
+          backend.draft = null;
+          backend.revision += 1;
+          return Promise.resolve({ applied: true, revision: backend.revision, reload_required: structural });
+        }
+        case "solar_window_system/reload_integration":
+          return Promise.resolve({ reloaded: true });
+        case "solar_window_system/get_day_chart":
+          return Promise.resolve(dayChart(msg));
+        default:
+          console.error("[mock] unexpected message shape", msg);
+          return Promise.resolve({ error: "unsupported_command" });
+      }
     },
   },
 };
@@ -134,6 +328,7 @@ document.getElementById("scene-bar").addEventListener("click", (event) => {
     return;
   }
   currentScene = button.dataset.scene;
+  resetBackend(currentScene);
   for (const btn of document.querySelectorAll("button[data-scene]")) {
     btn.setAttribute("aria-pressed", String(btn === button));
   }
