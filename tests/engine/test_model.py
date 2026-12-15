@@ -126,6 +126,13 @@ def test_stale_when_age_exceeds_max_age() -> None:
     assert at_limit.quality is Quality.OK
 
 
+def test_no_max_age_never_stale() -> None:
+    spec = make_spec(max_age=None)
+    resolved = resolve(make_reading(observed_at=NOW - timedelta(days=365)), spec, NOW)
+    assert resolved.quality is Quality.OK
+    assert resolved.value == 500.0
+
+
 @pytest.mark.parametrize("bad_value", [math.nan, math.inf, -math.inf, -0.1, 1400.1])
 def test_non_finite_or_out_of_range_is_invalid_and_never_clamped(bad_value: float) -> None:
     resolved = resolve(make_reading(value=bad_value), make_spec(), NOW)

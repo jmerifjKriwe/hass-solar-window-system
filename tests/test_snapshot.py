@@ -186,11 +186,16 @@ def test_const_defaults_and_default_specs() -> None:
     assert peak_at.max_age == timedelta(hours=3)
     assert (peak_at.min_value, peak_at.max_value) == (0.0, 4102444800.0)
 
-    for key in (KEY_WEATHER_WARNING, KEY_MAINTENANCE):
-        spec = DEFAULT_SPECS[key]
-        assert spec.source is Source.EXTERNAL
-        assert spec.max_age == timedelta(hours=6)
-        assert (spec.min_value, spec.max_value) == (0.0, 1.0)
+    warning_spec = DEFAULT_SPECS[KEY_WEATHER_WARNING]
+    assert warning_spec.source is Source.EXTERNAL
+    assert warning_spec.max_age == timedelta(hours=6)
+    assert (warning_spec.min_value, warning_spec.max_value) == (0.0, 1.0)
+
+    # Persistent helper: no staleness bound (see exemption in snapshot.py).
+    maintenance_spec = DEFAULT_SPECS[KEY_MAINTENANCE]
+    assert maintenance_spec.source is Source.EXTERNAL
+    assert maintenance_spec.max_age is None
+    assert (maintenance_spec.min_value, maintenance_spec.max_value) == (0.0, 1.0)
 
     indoor = DEFAULT_SPECS["indoor_temp:*"]
     assert indoor.source is Source.MEASURED
@@ -319,6 +324,64 @@ def test_restored_state_from_before_start_is_missing_not_stale() -> None:
     temp = readings[KEY_TEMP_OUTDOOR]
     assert temp.quality is Quality.MISSING
     assert temp.value is None
+
+
+@pytest.mark.parametrize(("state_value", "expected"), [("on", 1.0), ("off", 0.0)])
+def test_maintenance_persistent_helper_exempt_from_start_freshness(
+    state_value: str, expected: float
+) -> None:
+    # A readable persistent-helper state counts as observed even when its
+    # timestamp predates builder start and is days old (no staleness verdict).
+    reported = datetime(2026, 6, 19, 10, 0, tzinfo=UTC)
+    states = fresh_states(**{ENTITY_MAINTENANCE: fake_state(state_value, reported=reported)})
+    readings = make_builder(states).build(NOW).readings
+
+    maintenance = readings[KEY_MAINTENANCE]
+    assert maintenance.quality is Quality.OK
+    assert maintenance.value == pytest.approx(expected)
+    assert maintenance.source is Source.EXTERNAL
+
+
+def test_maintenance_without_timestamp_but_readable_is_ok() -> None:
+    states = fresh_states(**{ENTITY_MAINTENANCE: fake_state("on", reported=None, updated=None)})
+    readings = make_builder(states).build(NOW).readings
+
+    maintenance = readings[KEY_MAINTENANCE]
+    assert maintenance.quality is Quality.OK
+    assert maintenance.value == pytest.approx(1.0)
+
+
+def test_maintenance_missing_or_unavailable_is_missing() -> None:
+    states = fresh_states()
+    del states[ENTITY_MAINTENANCE]
+    readings = make_builder(states).build(NOW).readings
+    assert readings[KEY_MAINTENANCE].quality is Quality.MISSING
+    assert readings[KEY_MAINTENANCE].value is None
+
+    old_reported = datetime(2026, 6, 19, 10, 0, tzinfo=UTC)
+    states = fresh_states(**{ENTITY_MAINTENANCE: fake_state("unavailable", reported=old_reported)})
+    readings = make_builder(states).build(NOW).readings
+    assert readings[KEY_MAINTENANCE].quality is Quality.MISSING
+    assert readings[KEY_MAINTENANCE].value is None
+
+
+def test_weather_warning_pre_start_still_missing_unlike_maintenance() -> None:
+    reported = STARTED - timedelta(minutes=5)
+    states = fresh_states(
+        **{
+            ENTITY_WARNING: fake_state("off", reported=reported),
+            ENTITY_MAINTENANCE: fake_state("off", reported=reported),
+        }
+    )
+    readings = make_builder(states).build(NOW).readings
+
+    # Asymmetry pinned: weather_warning keeps the seen gate (age 95min is
+    # below its 6h bound, so staleness is not the blocker); the persistent
+    # maintenance helper is exempt.
+    assert readings[KEY_WEATHER_WARNING].quality is Quality.MISSING
+    assert readings[KEY_WEATHER_WARNING].value is None
+    assert readings[KEY_MAINTENANCE].quality is Quality.OK
+    assert readings[KEY_MAINTENANCE].value == pytest.approx(0.0)
 
 
 def test_new_report_after_start_makes_key_seen() -> None:

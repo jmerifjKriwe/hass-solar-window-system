@@ -60,12 +60,17 @@ class Reading:
 
 @dataclass(frozen=True, slots=True)
 class SensorSpec:
-    """Validation and freshness bounds for one signal."""
+    """Validation and freshness bounds for one signal.
+
+    `max_age=None` disables the staleness verdict entirely (no STALE);
+    persistent helpers whose readable state is authoritative regardless of
+    its timestamp use it. All other specs keep a finite bound.
+    """
 
     key: str
     unit: str
     source: Source
-    max_age: timedelta
+    max_age: timedelta | None
     min_value: float
     max_value: float
     clear_sky_max_factor: float | None = None
@@ -127,7 +132,7 @@ def resolve(
     """Resolve a raw reading into a quality-tagged reading.
 
     Precedence: missing reading/value -> MISSING; future or absent timestamp ->
-    INVALID; age above `spec.max_age` -> STALE; non-finite or out-of-range
+    INVALID; age above `spec.max_age` (when not None) -> STALE; non-finite or out-of-range
     value -> INVALID; value above `clear_sky_max_factor * clear_sky` (only when
     both are provided) -> SUSPICIOUS. Values are never clamped or replaced.
     """
@@ -161,7 +166,7 @@ def resolve(
     age = now - reading.observed_at
     if age < timedelta(0):
         return invalid()
-    if age > spec.max_age:
+    if spec.max_age is not None and age > spec.max_age:
         return ResolvedReading(
             value=value,
             quality=Quality.STALE,

@@ -12,6 +12,16 @@ Start freshness: a reading key counts as seen only after a state whose
 start instant has been observed. Until then the key resolves as MISSING
 regardless of its value or age, so restored/pre-start states are never
 silently accepted.
+
+Persistent-helper exemption: keys in ``_PERSISTENT_HELPER_KEYS`` (currently
+only maintenance, an input_boolean-style helper that reports only on
+toggle) are exempt from the seen gate and carry ``max_age=None``. Their
+readable on/off state is authoritative and counts as the observation even
+when its timestamp predates builder start, so a restart never blocks the
+system until the next toggle. A missing, unavailable or non-binary helper
+state still resolves MISSING (never a silent off). weather_warning is not
+exempt: it is fed by a periodic integration and keeps the seen gate plus
+its 6h bound.
 """
 
 from __future__ import annotations
@@ -141,7 +151,8 @@ DEFAULT_SPECS: dict[str, SensorSpec] = {
         key=KEY_MAINTENANCE,
         unit="",
         source=Source.EXTERNAL,
-        max_age=timedelta(hours=6),
+        # Persistent helper (see _PERSISTENT_HELPER_KEYS): no staleness bound.
+        max_age=None,
         min_value=0.0,
         max_value=1.0,
     ),
@@ -156,6 +167,10 @@ DEFAULT_SPECS: dict[str, SensorSpec] = {
 }
 
 _BINARY_KEYS = frozenset({KEY_WEATHER_WARNING, KEY_MAINTENANCE})
+# Persistent EXTERNAL helpers: readable state counts as the observation and
+# is exempt from start freshness (default spec max_age=None). Narrow by
+# design - periodic integrations such as weather_warning stay gated.
+_PERSISTENT_HELPER_KEYS = frozenset({KEY_MAINTENANCE})
 _WIND_KEYS = frozenset({KEY_WIND_KMH, KEY_GUST_KMH})
 _RADIATION_KEYS = frozenset({KEY_GHI, "dhi"})
 _TEMPERATURE_KEYS = frozenset({KEY_TEMP_OUTDOOR, KEY_FORECAST_1H, KEY_FORECAST_2H, KEY_DAILY_HIGH})
@@ -331,10 +346,18 @@ class SnapshotBuilder:
             return resolve(Reading(None, None, spec.source), spec, now, clear_sky)
 
         observed_at = self._observed_at(state)
-        if observed_at is not None and observed_at > self._started_at:
-            self._seen.add(key)
-        if key not in self._seen:
-            return resolve(Reading(None, observed_at, spec.source), spec, now, clear_sky)
+        if key in _PERSISTENT_HELPER_KEYS:
+            # Persistent helper: a readable state is the observation, even
+            # when its timestamp predates builder start. A state without any
+            # timestamp is observed now; extraction below still yields None
+            # (MISSING) for absent/unavailable/non-binary states.
+            if observed_at is None:
+                observed_at = now
+        else:
+            if observed_at is not None and observed_at > self._started_at:
+                self._seen.add(key)
+            if key not in self._seen:
+                return resolve(Reading(None, observed_at, spec.source), spec, now, clear_sky)
 
         value = self._extract_value(key, state, attribute)
         return resolve(Reading(value, observed_at, spec.source), spec, now, clear_sky)
