@@ -74,6 +74,7 @@ _VARIABLE_TO_KEY = (
 
 _MIDPOINT = timedelta(minutes=30)
 _MAX_CHUNK_DAYS = 31
+_MAX_ARCHIVE_POINTS = 20_000
 
 
 class ArchiveLoadError(Exception):
@@ -236,6 +237,14 @@ async def load_archive_snapshots(
     end_utc = _as_utc(end)
     if end_utc < start_utc:
         raise ValueError("end must not be before start")
+    # Preflight BEFORE any HTTP work: hourly midpoints give at most
+    # range-hours + 1 points inside [start, end].
+    estimated_points = (end_utc - start_utc) // timedelta(hours=1) + 1
+    if estimated_points > _MAX_ARCHIVE_POINTS:
+        raise ValueError(
+            f"archive range of ~{estimated_points} hourly points exceeds "
+            f"the {_MAX_ARCHIVE_POINTS} point limit"
+        )
     if session is None:
         session = _resolve_session(hass)
 

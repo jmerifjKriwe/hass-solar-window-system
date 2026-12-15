@@ -939,6 +939,144 @@ async def test_run_simulation_recorder_no_draft_when_requested(
     assert result["cancelled"] is False
 
 
+async def test_run_simulation_post_processing_failure_is_run_failed(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    import custom_components.solar_window_system.websocket_api as ws_api
+
+    await setup_entry(hass)
+    seen = {}
+
+    def failing_diff(before, after):
+        seen["thread"] = threading.current_thread()
+        raise RuntimeError("diff boom")
+
+    monkeypatch.setattr(ws_api, "diff_runs", failing_diff)
+    client = await hass_ws_client()
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "manual",
+            "job_id": "job_run_failed",
+            "snapshots": _manual_snapshots(),
+            "config": "active",
+        },
+    )
+    assert result["error"] == "run_failed"
+    assert "diff boom" in result["message"]
+    assert result["cancelled"] is False
+    # Post-processing ran in the executor, not on the event-loop thread.
+    assert seen["thread"] is not threading.main_thread()
+
+
+async def test_run_simulation_cancel_during_post_processing(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    import custom_components.solar_window_system.websocket_api as ws_api
+    from custom_components.solar_window_system.history import LoadOrigin, LoadResult
+
+    await setup_entry(hass)
+    original_summary = ws_api._run_summary
+
+    def cancelling_summary(run):
+        jobs = store_of(hass).get("simulation_jobs") or {}
+        event = jobs.get("job_cancel_post")
+        if event is not None:
+            event.set()
+        return original_summary(run)
+
+    async def fake_load(hass_arg, snapshot_config, start, end, **kwargs):
+        return LoadResult(
+            snapshots=_timed_manual_snapshots("recorder"),
+            warnings=(),
+            source=LoadOrigin.RECORDER,
+        )
+
+    monkeypatch.setattr(ws_api, "load_history_snapshots", fake_load)
+    monkeypatch.setattr(ws_api, "_run_summary", cancelling_summary)
+    client = await hass_ws_client()
+    start = datetime(2026, 6, 21, 11, 30, tzinfo=UTC)
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "recorder",
+            "job_id": "job_cancel_post",
+            "start": start.isoformat(),
+            "end": (start + timedelta(hours=3)).isoformat(),
+        },
+    )
+    # Cancel landed during executor post-processing: the handler must
+    # re-check after the await and answer cancelled, never success.
+    assert result == {"job_id": "job_cancel_post", "cancelled": True}
+
+
+async def test_run_simulation_recorder_preflight_too_large(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    import custom_components.solar_window_system.websocket_api as ws_api
+
+    await setup_entry(hass)
+    calls = []
+
+    async def fake_load(hass_arg, snapshot_config, start, end, **kwargs):
+        calls.append((start, end))
+        raise AssertionError("loader must not be called on oversize preflight")
+
+    monkeypatch.setattr(ws_api, "load_history_snapshots", fake_load)
+    client = await hass_ws_client()
+    start = datetime(2025, 1, 1, tzinfo=UTC)
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "recorder",
+            "job_id": "job_preflight_rec",
+            "start": start.isoformat(),
+            "end": (start + timedelta(days=400)).isoformat(),
+        },
+    )
+    assert result["error"] == "too_large"
+    assert result["cancelled"] is False
+    assert result["estimated_points"] > 20_000
+    assert calls == []
+
+
+async def test_run_simulation_archive_preflight_too_large(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    import custom_components.solar_window_system.websocket_api as ws_api
+
+    await setup_entry(hass)
+    calls = []
+
+    async def fake_load(site, start, end, **kwargs):
+        calls.append((start, end))
+        raise AssertionError("archive loader must not be called on oversize preflight")
+
+    monkeypatch.setattr(ws_api, "load_archive_snapshots", fake_load)
+    client = await hass_ws_client()
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "archive",
+            "job_id": "job_preflight_arc",
+            "start": "2023-01-01T00:00:00+00:00",
+            "end": "2026-01-01T00:00:00+00:00",
+        },
+    )
+    assert result["error"] == "too_large"
+    assert result["cancelled"] is False
+    assert result["estimated_points"] > 20_000
+    assert calls == []
+
+
 async def test_reload_integration_command(hass, hass_ws_client, monkeypatch) -> None:
     await setup_entry(hass)
     reload_mock = AsyncMock(return_value=True)

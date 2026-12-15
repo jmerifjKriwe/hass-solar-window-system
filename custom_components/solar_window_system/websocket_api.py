@@ -23,6 +23,7 @@ import threading
 from collections.abc import Mapping
 from dataclasses import replace as _dc_replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -791,6 +792,61 @@ def _enrich_diff_intervals(diff_dict: Any, after_run: SimulationRun | None) -> A
     return diff_dict
 
 
+def _run_and_summarize(
+    snapshots,
+    active_engine,
+    after_engine,
+    cancel_event: threading.Event,
+    *,
+    draft_summary: bool,
+) -> tuple[str, Any]:
+    """Executor job: run the series and compute every payload piece.
+
+    Returns ("ok", pieces) where pieces carries resolution_limited (from
+    the runs), source_mix, runs summaries and the enriched diff (None
+    when there is no after run), ("cancelled", None) when cancel_event
+    was set at a chunk boundary, or ("run_failed", message) for any
+    other exception (logged server-side). Running diff/summaries here
+    keeps all long post-processing off the event loop; the handler
+    re-checks cancel_event after the await before sending success.
+    after_engine None means active-only (no draft run, no diff).
+    draft_summary controls runs.draft (manual legacy active runs still
+    compute a zero diff against themselves without a draft summary).
+    """
+    try:
+        before_run = _run_chunked(snapshots, active_engine, cancel_event)
+        after_run = (
+            _run_chunked(snapshots, after_engine, cancel_event)
+            if after_engine is not None
+            else None
+        )
+        diff_dict = (
+            _enrich_diff_intervals(diff_runs(before_run, after_run).to_dict(), after_run)
+            if after_run is not None
+            else None
+        )
+        pieces = {
+            "resolution_limited": bool(
+                before_run.resolution_limited
+                or (after_run.resolution_limited if after_run is not None else False)
+            ),
+            "source_mix": _source_mix(snapshots),
+            "runs": {
+                "active": _run_summary(before_run),
+                "draft": _run_summary(after_run)
+                if (draft_summary and after_run is not None)
+                else None,
+            },
+            "diff": diff_dict,
+        }
+        return "ok", pieces
+    except _SimulationCancelledError:
+        return "cancelled", None
+    except Exception as err:  # noqa: BLE001 - mapped to a run_failed result
+        _LOGGER.exception("Solar Window simulation run failed: %s", err)
+        return "run_failed", str(err)
+
+
 @require_admin
 @websocket_command(
     {
@@ -824,6 +880,16 @@ async def handle_run_simulation(
     are null). Snapshot loads above 20_000 points (recorder/archive)
     return a too_large result; loader failures (grid guard, archive
     HTTP, ...) return load_failed results -- no exception escapes.
+
+    start/end arrive as ISO datetimes: aware values are honoured as
+    instants, naive values are interpreted as UTC (clients should send
+    aware ISO; the panel builder converts local picker times to aware
+    UTC ISO before sending). Ranges whose preflight point estimate
+    (15-minute recorder grid / hourly archive midpoints) exceeds
+    20_000 return too_large before any loading. Engine runs plus
+    diff/summary post-processing run as ONE executor job; failures
+    there return run_failed, and a cancel landing after the executor
+    await still yields a cancelled (never success) result.
     """
     entry_id = msg["entry_id"]
     job_id = str(msg.get("job_id", ""))
@@ -932,20 +998,30 @@ async def handle_run_simulation(
                 else runtime.config
             )
 
-            def _run_both_manual():
-                before = _run_chunked(snapshots, runtime.config, cancel_event)
-                after = _run_chunked(snapshots, after_engine, cancel_event)
-                return before, after
-
-            try:
-                before_run, after_run = await hass.async_add_executor_job(_run_both_manual)
-            except _SimulationCancelledError:
+            kind, pieces = await hass.async_add_executor_job(
+                partial(
+                    _run_and_summarize,
+                    snapshots,
+                    runtime.config,
+                    after_engine,
+                    cancel_event,
+                    draft_summary=run_draft,
+                )
+            )
+            if kind == "cancelled" or cancel_event.is_set():
                 connection.send_result(msg["id"], {"job_id": job_id, "cancelled": True})
                 return
-
-            diff_dict = _enrich_diff_intervals(
-                diff_runs(before_run, after_run).to_dict(), after_run
-            )
+            if kind == "run_failed":
+                connection.send_result(
+                    msg["id"],
+                    {
+                        "error": "run_failed",
+                        "message": str(pieces),
+                        "job_id": job_id,
+                        "cancelled": False,
+                    },
+                )
+                return
             connection.send_result(
                 msg["id"],
                 {
@@ -955,17 +1031,12 @@ async def handle_run_simulation(
                     "artificial": True,
                     "load_source": "manual",
                     "not_live_equivalent": True,
-                    "resolution_limited": bool(
-                        before_run.resolution_limited or after_run.resolution_limited
-                    ),
+                    "resolution_limited": pieces["resolution_limited"],
                     "warnings": [],
-                    "source_mix": _source_mix(snapshots),
+                    "source_mix": pieces["source_mix"],
                     "points": len(snapshots),
-                    "runs": {
-                        "active": _run_summary(before_run),
-                        "draft": _run_summary(after_run) if run_draft else None,
-                    },
-                    "diff": diff_dict,
+                    "runs": pieces["runs"],
+                    "diff": pieces["diff"],
                 },
             )
             return
@@ -1010,6 +1081,25 @@ async def handle_run_simulation(
             return
         if cancel_event.is_set():
             connection.send_result(msg["id"], {"job_id": job_id, "cancelled": True})
+            return
+
+        # Preflight BEFORE any loading: recorder grids step 15 min,
+        # archive snapshots are hourly (midpoints), so the upper-bound
+        # point estimate is range/step + 1 in both paths.
+        if source == "recorder":
+            estimated_points = (end_dt - start_dt) // timedelta(minutes=15) + 1
+        else:
+            estimated_points = (end_dt - start_dt) // timedelta(hours=1) + 1
+        if estimated_points > MAX_RECORDER_SNAPSHOTS:
+            connection.send_result(
+                msg["id"],
+                {
+                    "error": "too_large",
+                    "job_id": job_id,
+                    "cancelled": False,
+                    "estimated_points": estimated_points,
+                },
+            )
             return
 
         try:
@@ -1062,26 +1152,30 @@ async def handle_run_simulation(
         run_draft = candidate_parsed is not None
         draft_engine = candidate_parsed.engine_config if candidate_parsed is not None else None
 
-        def _run_both():
-            before = _run_chunked(snapshots, runtime.config, cancel_event)
-            after = (
-                _run_chunked(snapshots, draft_engine, cancel_event)
-                if draft_engine is not None
-                else None
+        kind, pieces = await hass.async_add_executor_job(
+            partial(
+                _run_and_summarize,
+                snapshots,
+                runtime.config,
+                draft_engine,
+                cancel_event,
+                draft_summary=draft_engine is not None,
             )
-            return before, after
-
-        try:
-            active_run, draft_run = await hass.async_add_executor_job(_run_both)
-        except _SimulationCancelledError:
+        )
+        if kind == "cancelled" or cancel_event.is_set():
             connection.send_result(msg["id"], {"job_id": job_id, "cancelled": True})
             return
-
-        diff_dict = (
-            _enrich_diff_intervals(diff_runs(active_run, draft_run).to_dict(), draft_run)
-            if draft_run is not None
-            else None
-        )
+        if kind == "run_failed":
+            connection.send_result(
+                msg["id"],
+                {
+                    "error": "run_failed",
+                    "message": str(pieces),
+                    "job_id": job_id,
+                    "cancelled": False,
+                },
+            )
+            return
         load_source = getattr(load_result.source, "value", load_result.source)
         connection.send_result(
             msg["id"],
@@ -1093,18 +1187,13 @@ async def handle_run_simulation(
                 "load_source": str(load_source),
                 "not_live_equivalent": True,
                 "resolution_limited": bool(
-                    active_run.resolution_limited
-                    or (draft_run.resolution_limited if draft_run is not None else False)
-                    or getattr(load_result, "truncated", False)
+                    pieces["resolution_limited"] or getattr(load_result, "truncated", False)
                 ),
                 "warnings": list(load_result.warnings),
-                "source_mix": _source_mix(snapshots),
+                "source_mix": pieces["source_mix"],
                 "points": len(snapshots),
-                "runs": {
-                    "active": _run_summary(active_run),
-                    "draft": _run_summary(draft_run) if draft_run is not None else None,
-                },
-                "diff": diff_dict,
+                "runs": pieces["runs"],
+                "diff": pieces["diff"],
             },
         )
     finally:

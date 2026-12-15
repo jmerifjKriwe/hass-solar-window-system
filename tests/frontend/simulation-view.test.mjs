@@ -104,8 +104,8 @@ describe("buildSimulationRequest", () => {
       job_id: "job-42",
       source: "recorder",
       config_source: "draft",
-      start: "2026-06-01T00:00",
-      end: "2026-06-02T00:00",
+      start: new Date("2026-06-01T00:00").toISOString(),
+      end: new Date("2026-06-02T00:00").toISOString(),
     });
     assert.equal(built.request, built.msg);
   });
@@ -121,6 +121,8 @@ describe("buildSimulationRequest", () => {
     assert.equal(built.ok, true);
     assert.equal(built.msg.config_source, "active");
     assert.equal(built.msg.source, "archive");
+    assert.equal(built.msg.start, "2026-05-31T22:00:00.000Z");
+    assert.equal(built.msg.end, "2026-06-02T22:00:00.000Z");
   });
 
   test("rejects inverted ranges and missing start/end for recorder/archive", () => {
@@ -353,5 +355,100 @@ describe("renderSimulationResultHtml", () => {
       summarizeSimulationResult({ error: "too_large", message: "zu gross", job_id: "j" }),
     );
     assert.match(html, /too_large|zu gross/);
+  });
+});
+
+describe("fix round 1 regressions (I3/I4)", () => {
+  test("I4: naive local picker times convert to aware UTC ISO instants", () => {
+    const built = buildSimulationRequest({
+      entryId: ENTRY,
+      jobId: "jtz",
+      source: "recorder",
+      start: "2026-06-01T00:00",
+      end: "2026-06-01T23:59",
+    });
+    assert.equal(built.ok, true);
+    assert.match(built.msg.start, /Z$/);
+    assert.match(built.msg.end, /Z$/);
+    assert.equal(built.msg.start, new Date("2026-06-01T00:00").toISOString());
+    assert.equal(built.msg.end, new Date("2026-06-01T23:59").toISOString());
+    if (new Date("2026-06-01T12:00:00").getTimezoneOffset() !== 0) {
+      assert.notEqual(built.msg.start, "2026-06-01T00:00");
+      assert.notEqual(built.msg.start, "2026-06-01T00:00:00.000");
+    }
+    const aware = buildSimulationRequest({
+      entryId: ENTRY,
+      jobId: "jtz2",
+      source: "recorder",
+      start: "2026-06-01T00:00:00+02:00",
+      end: "2026-06-02T00:00:00+02:00",
+    });
+    assert.equal(aware.ok, true);
+    assert.equal(aware.msg.start, "2026-05-31T22:00:00.000Z");
+    assert.equal(aware.msg.end, "2026-06-01T22:00:00.000Z");
+  });
+
+  test("I3: active-only run intervals render single-sided from their real decision", () => {
+    const result = recorderResult();
+    result.diff = null;
+    result.runs = {
+      active: {
+        w1: {
+          shading: {
+            on_hours: 5.5,
+            unknown_share: 0.125,
+            intervals: [
+              {
+                start: "2026-06-01T10:00:00+02:00",
+                end: "2026-06-01T12:00:00+02:00",
+                decision: "on",
+                mode: 4,
+                reason: "solar_direct",
+                reason_text_key: "reason.solar_direct",
+              },
+            ],
+          },
+        },
+      },
+      draft: null,
+    };
+    const model = summarizeSimulationResult(result);
+    assert.equal(model.rows.length, 1);
+    const interval = model.rows[0].intervals[0];
+    assert.equal(interval.singleSided, true);
+    assert.equal(interval.decision, "on");
+    assert.equal(interval.before, "on");
+    assert.equal(interval.after, null);
+    const html = renderSimulationResultHtml(model);
+    assert.match(html, /on \(Modus 4, reason\.solar_direct\)/);
+    assert.ok(!html.includes("unknown → unknown"), "run-only ON must not render unknown -> unknown");
+  });
+
+  test("I3: null diff sides render as em dash, genuine UNKNOWN stays unknown", () => {
+    const result = recorderResult();
+    result.diff.w1.shading.intervals = [
+      {
+        start: "2026-06-01T08:00:00+02:00",
+        end: "2026-06-01T09:00:00+02:00",
+        before: null,
+        after: "off",
+        after_mode: 0,
+        after_reason_text_key: "reason.none",
+      },
+      {
+        start: "2026-06-01T14:00:00+02:00",
+        end: "2026-06-01T15:00:00+02:00",
+        before: "unknown",
+        after: "off",
+      },
+    ];
+    const model = summarizeSimulationResult(result);
+    assert.equal(model.rows[0].intervals[0].before, "—");
+    assert.equal(model.rows[0].intervals[0].after, "off");
+    assert.equal(model.rows[0].intervals[0].singleSided, false);
+    assert.equal(model.rows[0].intervals[1].before, "unknown");
+    const html = renderSimulationResultHtml(model);
+    assert.match(html, /— → off/);
+    assert.match(html, /unknown → off/);
   });
 });

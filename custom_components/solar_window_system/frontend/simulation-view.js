@@ -231,11 +231,13 @@ function parseInstant(value) {
   return Number.isFinite(parsed.getTime()) ? parsed : null;
 }
 
-function isoString(value) {
-  if (value instanceof Date) {
-    return value.toISOString();
-  }
-  return typeof value === "string" ? value : "";
+// Convert a picker value (naive local string, aware string or Date)
+// to an aware UTC ISO instant. Naive datetime-local strings parse as
+// LOCAL time in JS, so toISOString() yields the correct instant (I4);
+// the backend contract is aware ISO (naive would be read as UTC).
+function instantToIsoString(value) {
+  const instant = parseInstant(value);
+  return instant ? instant.toISOString() : "";
 }
 
 /**
@@ -309,10 +311,10 @@ export function buildSimulationRequest(formState) {
       errors.end = "Ende muss nach dem Start liegen (Start/Ende vertauscht?).";
     }
     if (!errors.start) {
-      msg.start = isoString(form.start);
+      msg.start = instantToIsoString(form.start);
     }
     if (!errors.end) {
-      msg.end = isoString(form.end);
+      msg.end = instantToIsoString(form.end);
     }
   } else if (source === "manual") {
     const raw = form.snapshotsText ?? form.manualText ?? form.snapshots;
@@ -335,17 +337,38 @@ function numberOrNull(value) {
 }
 
 function normalizeRunInterval(interval) {
-  const base = normalizeInterval(interval);
   const entry = isPlainObject(interval) ? interval : {};
+  const start = typeof entry.start === "string" ? entry.start : "";
+  const end = typeof entry.end === "string" ? entry.end : "";
+  const decision = typeof entry.decision === "string" ? entry.decision : null;
+  // Diff intervals carry explicit before/after sides (null = channel
+  // absent in that run -> rendered as an em dash, never as UNKNOWN).
+  // Run-only intervals carry a single real decision instead: render
+  // them single-sided from that decision (I3).
+  const hasBefore = "before" in entry;
+  const hasAfter = "after" in entry;
+  let before;
+  let after;
+  const singleSided = !hasBefore && !hasAfter;
+  if (singleSided) {
+    before = decision;
+    after = null;
+  } else {
+    before = hasBefore ? (typeof entry.before === "string" ? entry.before : "—") : "—";
+    after = hasAfter ? (typeof entry.after === "string" ? entry.after : "—") : "—";
+  }
   return {
-    ...base,
-    decision: typeof entry.decision === "string" ? entry.decision : base.before,
+    start,
+    end,
+    before,
+    after,
+    decision,
+    singleSided,
     mode: entry.after_mode ?? entry.mode ?? null,
     reason: entry.after_reason ?? entry.reason ?? null,
     reasonTextKey: entry.after_reason_text_key ?? entry.reason_text_key ?? entry.text_key ?? null,
   };
 }
-
 function runEntry(runs, side, windowId, rule) {
   const perWindow = runs?.[side]?.[windowId];
   const entry = perWindow?.[rule];
@@ -560,10 +583,15 @@ export function renderSimulationResultHtml(model) {
       html += `<tr><td colspan="6"><ul class="sim-intervals">`;
       for (const interval of row.intervals) {
         const when = formatInterval(interval);
-        let line = when
-          ? `${escapeText(when)}: ${escapeText(interval.before)} → ${escapeText(interval.after)}`
-          : `${escapeText(interval.before)} → ${escapeText(interval.after)}`;
-        const reasonParts = [];
+        let line;
+        if (interval.singleSided) {
+          const decisionLabel = interval.decision ?? interval.before ?? "—";
+          line = when ? `${when}: ${escapeText(decisionLabel)}` : escapeText(decisionLabel);
+        } else {
+          line = when
+            ? `${escapeText(when)}: ${escapeText(interval.before)} → ${escapeText(interval.after)}`
+            : `${escapeText(interval.before)} → ${escapeText(interval.after)}`;
+        }        const reasonParts = [];
         if (interval.mode !== null && interval.mode !== undefined) {
           reasonParts.push(`Modus ${interval.mode}`);
         }

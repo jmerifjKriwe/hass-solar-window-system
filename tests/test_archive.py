@@ -213,6 +213,20 @@ def test_archive_fetch_http_error_raises_typed_error() -> None:
         asyncio.run(load_archive_snapshots(SITE, BASE, BASE + timedelta(days=1), session=session))
 
 
+def test_archive_preflight_rejects_oversize_without_http() -> None:
+    session = StubSession(lambda _params, _n: (_hour_payload("2023-01-01"), 200))
+    with pytest.raises(ValueError, match="point"):
+        asyncio.run(
+            load_archive_snapshots(
+                SITE,
+                datetime(2023, 1, 1, tzinfo=UTC),
+                datetime(2026, 1, 1, tzinfo=UTC),
+                session=session,
+            )
+        )
+    assert session.calls == []
+
+
 # --- Engine-level policy -----------------------------------------------------
 
 

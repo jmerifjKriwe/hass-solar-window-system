@@ -350,11 +350,13 @@ def test_recorder_loader_full_resolution_day_chunks_and_extraction() -> None:
     assert (BASE - timedelta(seconds=1), True) in starts
     assert (BASE + timedelta(days=1, seconds=-1), True) in starts
 
-    # Read-only: only read methods logged, recorder executor used, hass
-    # executor untouched, no unknown/write attribute access on the stub.
+    # Read-only: only read methods logged, recorder executor used for
+    # fetches, hass executor used exactly once for the grid build (I1),
+    # no unknown/write attribute access on the stub.
     assert {c[0] for c in recorder.calls} == {"state_changes"}
     assert recorder.executor_calls
-    assert hass.executor_calls == []
+    assert len(hass.executor_calls) == 1
+    assert "build_grid_snapshots" in hass.executor_calls[0]
     assert recorder.other_accesses == []
 
     by_at = {s.at: s.snapshot.readings for s in result.snapshots}
@@ -596,6 +598,47 @@ def test_recorder_loader_preflight_rejects_oversized_without_fetches() -> None:
         )
     assert recorder2.calls == []
     assert recorder2.executor_calls == []
+
+
+def test_recorder_loader_grid_build_falls_back_inline_without_hass_executor() -> None:
+    class NoExecHass:
+        data: dict = {}
+
+    recorder = StubRecorder({"sensor.ghi": [FakeState("100", BASE)]})
+    result = asyncio.run(
+        load_history_snapshots(
+            NoExecHass(),
+            make_snapshot_config(),
+            BASE,
+            BASE + timedelta(hours=1),
+            recorder_instance=recorder,
+        )
+    )
+    assert result.source is LoadOrigin.RECORDER
+    assert len(result.snapshots) == 5
+
+
+def test_recorder_loader_cancel_during_grid_build() -> None:
+    cancel_event = threading.Event()
+
+    class CancellingGridHass(FakeHass):
+        async def async_add_executor_job(self, target, *args):
+            if "build_grid_snapshots" in repr(target):
+                cancel_event.set()
+            return await super().async_add_executor_job(target, *args)
+
+    recorder = StubRecorder({"sensor.ghi": [FakeState("100", BASE)]})
+    with pytest.raises(CancelledLoad):
+        asyncio.run(
+            load_history_snapshots(
+                CancellingGridHass(),
+                make_snapshot_config(),
+                BASE,
+                BASE + timedelta(hours=1),
+                cancel_event=cancel_event,
+                recorder_instance=recorder,
+            )
+        )
 
 
 def test_statistics_chunks_cancel_between_chunks() -> None:

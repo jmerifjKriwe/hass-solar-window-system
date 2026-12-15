@@ -122,6 +122,8 @@ class SolarWindowSystemPanel extends HTMLElement {
     this._simulation = {
       source: "recorder",
       configSource: "active",
+      // Naive LOCAL picker values for the datetime-local inputs;
+      // buildSimulationRequest converts them to aware UTC ISO (I4).
       start: `${todayLocal()}T00:00`,
       end: `${todayLocal()}T23:59`,
       manualText: "[]",

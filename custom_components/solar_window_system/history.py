@@ -74,6 +74,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from functools import partial
 from typing import Any
 
 from .engine.model import (
@@ -491,6 +492,34 @@ async def _run_executor(recorder_instance: Any, hass: Any, target, *args):
     return await hass.async_add_executor_job(target, *args)
 
 
+async def _build_grid(
+    hass: Any,
+    series: Mapping[str, Sequence[tuple[datetime, float]]],
+    start: datetime,
+    end: datetime,
+    step: timedelta,
+    origin: LoadOrigin,
+    cancel_event: threading.Event | None,
+) -> tuple[TimedSnapshot, ...]:
+    """Build grid snapshots off the event loop when hass offers an executor.
+
+    Falls back to an inline build when hass has no callable
+    ``async_add_executor_job`` (stub-hass test compatibility).
+    ``cancel_event`` is checked before and after the build.
+    """
+    _check_cancel(cancel_event)
+    runner: Any = getattr(hass, "async_add_executor_job", None) if hass is not None else None
+    if callable(runner):
+        awaitable_result: Any = runner(
+            partial(build_grid_snapshots, series, start, end, step=step, origin=origin)
+        )
+        snapshots = await awaitable_result
+    else:
+        snapshots = build_grid_snapshots(series, start, end, step=step, origin=origin)
+    _check_cancel(cancel_event)
+    return snapshots
+
+
 def _fetch_state_changes(
     fn, hass, chunk_start, chunk_end, entity_id, key_attrs, include_start, limit
 ):
@@ -633,7 +662,9 @@ async def _load_statistics(
         else:
             warnings.append(f"no_statistics:{key}")
 
-    snapshots = build_grid_snapshots(series, start, end, step=step, origin=LoadOrigin.STATISTICS)
+    snapshots = await _build_grid(
+        hass, series, start, end, step, LoadOrigin.STATISTICS, cancel_event
+    )
     return LoadResult(
         snapshots=snapshots,
         warnings=tuple(warnings),
@@ -732,7 +763,9 @@ async def load_history_snapshots(
                 _append_series_point(series, bound_key, observed_at, value)
             _check_cancel(cancel_event)
 
-    snapshots = build_grid_snapshots(series, start_utc, end_utc, step=step)
+    snapshots = await _build_grid(
+        hass, series, start_utc, end_utc, step, LoadOrigin.RECORDER, cancel_event
+    )
     return LoadResult(
         snapshots=snapshots,
         warnings=(),
