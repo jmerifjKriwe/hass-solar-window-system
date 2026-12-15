@@ -61,6 +61,7 @@ async def async_setup_entry(
         for kind in RuleKind
     ]
     entities.append(DataProblemEntity(coordinator, runtime, entry.entry_id))
+    runtime.register_window_ids(window.window_id for window in config.windows)
     async_add_entities(entities)
 
 

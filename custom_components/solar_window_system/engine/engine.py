@@ -216,6 +216,16 @@ class RuleResult:
 
 @dataclass(frozen=True, slots=True)
 class WindowResult:
+    """Per-window result.
+
+    modes are the pre-night-gate daytime mode evaluations. At night
+    the night master rule overrides every raw decision to OFF with a
+    night trace; the retained modes document the underlying daytime
+    evaluation and must not be read as the published decisions.
+    Consumers that count modes (e.g. the acceptance report) rely on
+    this retained evaluation, so it is kept rather than suppressed.
+    """
+
     window_id: str
     rules: Mapping[RuleKind, RuleResult]
     modes: tuple[ModeResult, ...]
@@ -607,6 +617,7 @@ def evaluate(
         window_results[window.window_id] = WindowResult(
             window_id=window.window_id,
             rules=rule_results,
+            # Pre-night-gate daytime evaluations (see WindowResult).
             modes=raw_eval.modes,
             load=load,
         )

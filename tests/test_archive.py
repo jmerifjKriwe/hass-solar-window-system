@@ -209,8 +209,124 @@ def test_archive_fetch_cancel_between_chunks_raises() -> None:
 
 def test_archive_fetch_http_error_raises_typed_error() -> None:
     session = StubSession(lambda _params, _n: ({"error": True, "reason": "bad"}, 400))
-    with pytest.raises(ArchiveLoadError):
+    with pytest.raises(ArchiveLoadError, match="400"):
         asyncio.run(load_archive_snapshots(SITE, BASE, BASE + timedelta(days=1), session=session))
+
+
+class _AwaitableResponse:
+    """Response returned by awaiting session.get() (no async context manager)."""
+
+    def __init__(self, payload, status: int = 200) -> None:
+        self._payload = payload
+        self.status = status
+
+    async def json(self):
+        return self._payload
+
+
+class AwaitableStubSession:
+    def __init__(self, payload, status: int = 200) -> None:
+        self._payload = payload
+        self._status = status
+        self.calls: list[tuple[str, dict]] = []
+
+    def get(self, url, params=None, **kwargs):
+        self.calls.append((url, dict(params or {})))
+        response = _AwaitableResponse(self._payload, self._status)
+
+        async def _coro():
+            return response
+
+        return _coro()
+
+
+class _InvalidJsonResponse:
+    status = 200
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc) -> bool:
+        return False
+
+    async def json(self):
+        raise json.JSONDecodeError("Expecting value", "not-json", 0)
+
+
+class InvalidJsonSession:
+    def get(self, url, params=None, **kwargs):
+        return _InvalidJsonResponse()
+
+
+class _ExplodingJsonResponse:
+    status = 503
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc) -> bool:
+        return False
+
+    async def json(self):
+        raise AssertionError("json() must not be called on HTTP error status")
+
+
+class ExplodingJsonSession:
+    def get(self, url, params=None, **kwargs):
+        return _ExplodingJsonResponse()
+
+
+class TransportErrorSession:
+    def get(self, url, params=None, **kwargs):
+        import aiohttp
+
+        raise aiohttp.ClientError("transport boom")
+
+
+def test_archive_fetch_awaitable_response_parses() -> None:
+    session = AwaitableStubSession(_hour_payload("2026-06-21"))
+    start = datetime(2026, 6, 21, 0, 0, tzinfo=UTC)
+    end = datetime(2026, 6, 21, 23, 0, tzinfo=UTC)
+    result = asyncio.run(load_archive_snapshots(SITE, start, end, session=session))
+    assert [s.at for s in result.snapshots] == [datetime(2026, 6, 21, 10, 30, tzinfo=UTC)]
+
+
+def test_archive_fetch_context_manager_response_parses() -> None:
+    # Existing StubSession returns an async context manager; ensure the
+    # production (aiohttp _RequestContextManager) protocol is preferred.
+    session = StubSession(lambda params, _n: (_hour_payload(params["start_date"]), 200))
+    start = datetime(2026, 6, 21, 0, 0, tzinfo=UTC)
+    end = datetime(2026, 6, 21, 23, 0, tzinfo=UTC)
+    result = asyncio.run(load_archive_snapshots(SITE, start, end, session=session))
+    assert [s.at for s in result.snapshots] == [datetime(2026, 6, 21, 10, 30, tzinfo=UTC)]
+
+
+def test_archive_fetch_http_error_checked_before_json_parsing() -> None:
+    with pytest.raises(ArchiveLoadError, match="503"):
+        asyncio.run(
+            load_archive_snapshots(
+                SITE, BASE, BASE + timedelta(days=1), session=ExplodingJsonSession()
+            )
+        )
+
+
+def test_archive_fetch_invalid_json_wrapped_as_archive_error() -> None:
+    with pytest.raises(ArchiveLoadError):
+        asyncio.run(
+            load_archive_snapshots(
+                SITE, BASE, BASE + timedelta(days=1), session=InvalidJsonSession()
+            )
+        )
+
+
+def test_archive_fetch_transport_client_error_wrapped_as_archive_error() -> None:
+    pytest.importorskip("aiohttp")
+    with pytest.raises(ArchiveLoadError, match="transport boom"):
+        asyncio.run(
+            load_archive_snapshots(
+                SITE, BASE, BASE + timedelta(days=1), session=TransportErrorSession()
+            )
+        )
 
 
 def test_archive_preflight_rejects_oversize_without_http() -> None:

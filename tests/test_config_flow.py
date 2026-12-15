@@ -94,3 +94,27 @@ async def test_flow_singleton_aborts_when_entry_exists(hass) -> None:
     result = await _init_flow(hass)
     assert result["type"] == FlowResultType.ABORT
     assert result["reason"] == "already_configured"
+
+
+def test_translations_cover_config_flow_fields_without_key_refs() -> None:
+    import json
+    from pathlib import Path
+
+    root = (
+        Path(__file__).parent.parent / "custom_components" / "solar_window_system" / "translations"
+    )
+    for lang in ("en", "de"):
+        raw = (root / f"{lang}.json").read_text(encoding="utf-8")
+        assert "[%key:" not in raw
+        data = json.loads(raw)
+        fields = data["config"]["step"]["user"]["data"]
+        assert set(fields) == {
+            "name",
+            "latitude_deg",
+            "longitude_deg",
+            "elevation_m",
+            "timezone_name",
+        }
+        assert all(isinstance(v, str) and v for v in fields.values())
+        assert data["config"]["error"]["invalid_config"]
+        assert data["config"]["abort"]["already_configured"]

@@ -1,0 +1,22 @@
+{
+  "config": {
+    "abort": {
+      "already_configured": "Solar Window System ist bereits konfiguriert"
+    },
+    "error": {
+      "invalid_config": "Ungültige Konfiguration. Bitte die Werte prüfen und erneut versuchen."
+    },
+    "step": {
+      "user": {
+        "title": "Solar Window System",
+        "data": {
+          "name": "Name",
+          "latitude_deg": "Breitengrad (°)",
+          "longitude_deg": "Längengrad (°)",
+          "elevation_m": "Höhe (m)",
+          "timezone_name": "Zeitzone"
+        }
+      }
+    }
+  }
+}

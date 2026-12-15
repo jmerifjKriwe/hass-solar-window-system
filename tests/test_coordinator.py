@@ -211,6 +211,29 @@ async def test_coordinator_step_proceeds_after_restore_timeout(hass) -> None:
     assert coordinator.last_result is result
 
 
+async def test_coordinator_step_logs_warning_on_restore_timeout(hass, caplog) -> None:
+    import logging
+
+    waiting_runtime = DecisionRuntime(make_engine_config())
+    coordinator = SolarCoordinator(
+        hass,
+        make_engine_config(),
+        make_snapshot_config(),
+        runtime=waiting_runtime,
+        restore_timeout_s=0.0,
+    )
+    await set_all_states(hass)
+    with caplog.at_level(
+        logging.WARNING, logger="custom_components.solar_window_system.coordinator"
+    ):
+        result = await coordinator.async_step()
+    assert coordinator.last_result is result
+    assert any(
+        "restore" in record.getMessage().lower() and "timed out" in record.getMessage().lower()
+        for record in caplog.records
+    )
+
+
 async def test_coordinator_accepts_config_entry(hass) -> None:
     from pytest_homeassistant.common import MockConfigEntry
 

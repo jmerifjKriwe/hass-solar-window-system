@@ -30,7 +30,7 @@ let depsPromise = null;
 
 function loadDeps() {
   if (!depsPromise) {
-    depsPromise = Promise.all([
+    const promise = Promise.all([
       import(versioned("api.js")),
       import(versioned("window-view.js")),
       import(versioned("debug-view.js")),
@@ -54,6 +54,7 @@ function loadDeps() {
         resolveEntryId: api.resolveEntryId,
         mergeImportDraft: api.mergeImportDraft,
         buildWindowRows: windowView.buildWindowRows,
+        buildReloadRequiredBanner: windowView.buildReloadRequiredBanner,
         qualityLabel: windowView.qualityLabel,
         escapeHtml: windowView.escapeHtml,
         EDITABLE_WINDOW_FIELDS: windowView.EDITABLE_WINDOW_FIELDS,
@@ -78,6 +79,14 @@ function loadDeps() {
         PANEL_CSS: styles.PANEL_CSS,
       }),
     );
+    depsPromise = promise;
+    // Clear the cached promise on rejection so a later retry can
+    // reload the deps instead of reusing a permanently rejected one.
+    promise.catch(() => {
+      if (depsPromise === promise) {
+        depsPromise = null;
+      }
+    });
   }
   return depsPromise;
 }
@@ -1270,6 +1279,8 @@ class SolarWindowSystemPanel extends HTMLElement {
       `</select></label>`;
     if (!hasDraft) {
       html += `<div class="edit-hint">Kein Entwurf vorhanden – nur die aktive Konfiguration läuft.</div>`;
+    } else if (sim.configSource !== "draft") {
+      html += `<div class="edit-hint">Entwurf vorhanden – für einen Vergleich aktiv ↔ Entwurf „Entwurf“ als Konfiguration wählen. Mit „Aktiv“ läuft nur die aktive Konfiguration (kein Entwurf-Lauf, kein Diff).</div>`;
     }
     html += `</div>`;
     if (isManual) {
@@ -1322,6 +1333,19 @@ class SolarWindowSystemPanel extends HTMLElement {
       ` · Revision ${esc(state?.revision ?? "–")} · Stand ${esc(takenAt)}</div>`;
     if (this._error) {
       html += `<div class="banner banner-error">Aktualisierung fehlgeschlagen: ${esc(this._error?.message ?? this._error)} (erneuter Versuch in 5 Sekunden)</div>`;
+    }
+
+    const reloadBanner =
+      typeof deps.buildReloadRequiredBanner === "function"
+        ? deps.buildReloadRequiredBanner(state)
+        : { show: state?.reload_required === true };
+    if (reloadBanner.show) {
+      const bannerMessage =
+        reloadBanner.message ??
+        "Strukturelle Änderung übernommen: Die Integration muss neu geladen werden, damit sie aktiv wird.";
+      const bannerButton = reloadBanner.buttonLabel ?? "Integration neu laden";
+      html += `<div class="banner banner-problem">${esc(bannerMessage)}</div>`;
+      html += `<button type="button" class="action-btn" data-reload-integration>${esc(bannerButton)}</button>`;
     }
 
     if (rows.length === 0) {

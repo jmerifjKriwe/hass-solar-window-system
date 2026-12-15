@@ -89,7 +89,13 @@ class SolarCoordinator(DataUpdateCoordinator[StepResult]):
     async def async_step(self, now: datetime | None = None) -> StepResult:
         """Build a snapshot, evaluate it LIVE and store the new state."""
         if not self.runtime.restore_complete:
-            await self.runtime.wait_restored(self.restore_timeout_s)
+            restored = await self.runtime.wait_restored(self.restore_timeout_s)
+            if not restored:
+                _LOGGER.warning(
+                    "Solar Window restore barrier timed out after %s s; "
+                    "proceeding with evaluation without restored state",
+                    self.restore_timeout_s,
+                )
         effective_now = now if now is not None else datetime.now(UTC)
         snapshot = self.snapshot_builder.build(effective_now)
         result = evaluate(

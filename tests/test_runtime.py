@@ -442,6 +442,34 @@ def test_replace_config_drops_removed_last_written() -> None:
     assert OutputChange("w2", RuleKind.SHADING, ON) in changes
 
 
+def test_reload_required_tracks_registered_window_ids() -> None:
+    config = make_config("w1")
+    runtime = DecisionRuntime(config)
+    # Before platform registration the registered set is empty.
+    assert runtime.reload_required is True
+    assert runtime.registered_window_ids == frozenset()
+
+    runtime.register_window_ids(("w1",))
+    assert runtime.reload_required is False
+    assert runtime.registered_window_ids == frozenset({"w1"})
+
+    # Structural add via replace_config without re-registration: required.
+    runtime.replace_config(make_config("w1", "w2"))
+    assert runtime.reload_required is True
+
+    # Simulating reload / re-registration of the new platform set clears it.
+    runtime.register_window_ids(("w1", "w2"))
+    assert runtime.reload_required is False
+
+    # Removal is structural too.
+    runtime.replace_config(make_config("w1"))
+    assert runtime.reload_required is True
+    runtime.register_window("w2")  # adding a stale id also mismatches
+    assert runtime.reload_required is True
+    runtime.register_window_ids(("w1",))
+    assert runtime.reload_required is False
+
+
 def test_replace_config_barrier_complete_is_awaitable() -> None:
     # Sync wrapper with asyncio.run so this pure test also runs under a bare
     # interpreter without pytest-asyncio (same pattern as the barrier test).

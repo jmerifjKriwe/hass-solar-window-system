@@ -939,6 +939,119 @@ async def test_run_simulation_recorder_no_draft_when_requested(
     assert result["cancelled"] is False
 
 
+async def test_run_simulation_manual_active_with_stored_draft_no_draft_run_or_diff(
+    hass, hass_ws_client
+) -> None:
+    await setup_entry(hass)
+    await _save_high_threshold_draft(hass_ws_client)
+    client = await hass_ws_client()
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "manual",
+            "job_id": "job_manual_active",
+            "snapshots": _manual_snapshots(),
+            "config_source": "active",
+        },
+    )
+    assert result["cancelled"] is False
+    assert result["runs"]["draft"] is None
+    assert result["diff"] is None
+    assert result["runs"]["active"]["w1"]["shading"]["on_hours"] == pytest.approx(1.0)
+
+
+async def test_run_simulation_manual_draft_runs_both_and_diff(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    await _save_high_threshold_draft(hass_ws_client)
+    client = await hass_ws_client()
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "manual",
+            "job_id": "job_manual_draft",
+            "snapshots": _manual_snapshots(),
+            "config_source": "draft",
+        },
+    )
+    assert result["cancelled"] is False
+    assert result["runs"]["active"]["w1"]["shading"]["on_hours"] == pytest.approx(1.0)
+    assert result["runs"]["draft"]["w1"]["shading"]["on_hours"] == pytest.approx(0.0)
+    assert result["diff"]["w1"]["shading"]["on_seconds_before"] == pytest.approx(3600.0)
+    assert result["diff"]["w1"]["shading"]["on_seconds_after"] == pytest.approx(0.0)
+
+
+async def test_run_simulation_recorder_active_with_stored_draft_no_draft_run_or_diff(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    import custom_components.solar_window_system.websocket_api as ws_api
+    from custom_components.solar_window_system.history import LoadOrigin, LoadResult
+
+    await setup_entry(hass)
+    await _save_high_threshold_draft(hass_ws_client)
+
+    async def fake_load(hass_arg, snapshot_config, start, end, **kwargs):
+        return LoadResult(
+            snapshots=_timed_manual_snapshots("recorder"),
+            warnings=(),
+            source=LoadOrigin.RECORDER,
+        )
+
+    monkeypatch.setattr(ws_api, "load_history_snapshots", fake_load)
+    client = await hass_ws_client()
+    start = datetime(2026, 6, 21, 11, 30, tzinfo=UTC)
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "recorder",
+            "job_id": "job_recorder_active_draftstored",
+            "config_source": "active",
+            "start": start.isoformat(),
+            "end": (start + timedelta(hours=3)).isoformat(),
+        },
+    )
+    assert result["cancelled"] is False
+    assert result["runs"]["draft"] is None
+    assert result["diff"] is None
+    assert result["runs"]["active"]["w1"]["shading"]["on_hours"] == pytest.approx(1.0)
+
+
+async def test_get_state_reload_required_flag(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+    state_result = await ws_result(client, {"type": f"{DOMAIN}/get_state", "entry_id": ENTRY_ID})
+    assert state_result["reload_required"] is False
+
+    # Structural apply in the websocket/API sense is covered by the
+    # existing apply tests; here simulate the runtime-side structural
+    # swap (config ids diverge from platform-registered ids) and check
+    # get_state surfaces it persistently. Re-registering (reload
+    # simulation) clears it again.
+    runtime = store_of(hass)["runtime"]
+    from custom_components.solar_window_system.config import parse_entry_data
+
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    draft = draft_from_config(config_result["config"])
+    extra = copy.deepcopy(draft["windows"][0])
+    extra["window_id"] = "w2"
+    extra["geometry"]["window_id"] = "w2"
+    draft["windows"].append(extra)
+    parsed = parse_entry_data(draft)
+    runtime.replace_config(parsed.engine_config)
+
+    state_result2 = await ws_result(client, {"type": f"{DOMAIN}/get_state", "entry_id": ENTRY_ID})
+    assert state_result2["reload_required"] is True
+
+    runtime.register_window_ids(tuple(w.window_id for w in parsed.engine_config.windows))
+    state_result3 = await ws_result(client, {"type": f"{DOMAIN}/get_state", "entry_id": ENTRY_ID})
+    assert state_result3["reload_required"] is False
+
+
 async def test_run_simulation_post_processing_failure_is_run_failed(
     hass, hass_ws_client, monkeypatch
 ) -> None:
@@ -952,6 +1065,7 @@ async def test_run_simulation_post_processing_failure_is_run_failed(
         raise RuntimeError("diff boom")
 
     monkeypatch.setattr(ws_api, "diff_runs", failing_diff)
+    await _save_high_threshold_draft(hass_ws_client)
     client = await hass_ws_client()
     result = await ws_result(
         client,
@@ -961,7 +1075,7 @@ async def test_run_simulation_post_processing_failure_is_run_failed(
             "source": "manual",
             "job_id": "job_run_failed",
             "snapshots": _manual_snapshots(),
-            "config": "active",
+            "config_source": "draft",
         },
     )
     assert result["error"] == "run_failed"

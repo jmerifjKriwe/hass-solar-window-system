@@ -65,7 +65,7 @@ ist für die Integration nicht nötig und nicht vorgesehen.
 
 1. HACS öffnen → **Integrationen**.
 2. Menü (⋮ oben rechts) → **Benutzerdefinierte Repositories**.
-3. Repository-URL eintragen: `https://github.com/jmerifjKriwe/solar-window-system`
+3. Repository-URL eintragen: `https://github.com/jmerifjKriwe/hass-solar-window-system`
    (die `documentation`-URL aus `manifest.json`), Kategorie **Integration**,
    **Hinzufügen**.
 4. Nach „Solar Window System“ suchen und installieren (HACS liefert das

@@ -451,4 +451,33 @@ describe("fix round 1 regressions (I3/I4)", () => {
     assert.match(html, /— → off/);
     assert.match(html, /unknown → off/);
   });
+
+  test("single-sided interval escapes the when timestamp", () => {
+    const result = recorderResult();
+    result.diff = null;
+    result.runs = {
+      active: {
+        w1: {
+          shading: {
+            on_hours: 1,
+            unknown_share: 0,
+            intervals: [
+              {
+                start: "<script>alert(1)</script>",
+                end: "<script>alert(1)</script>",
+                decision: "on",
+                mode: null,
+                reason: null,
+                reason_text_key: null,
+              },
+            ],
+          },
+        },
+      },
+      draft: null,
+    };
+    const html = renderSimulationResultHtml(summarizeSimulationResult(result));
+    assert.equal(html.includes("<script>alert(1)</script>"), false);
+    assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  });
 });

@@ -586,7 +586,7 @@ export function renderSimulationResultHtml(model) {
         let line;
         if (interval.singleSided) {
           const decisionLabel = interval.decision ?? interval.before ?? "—";
-          line = when ? `${when}: ${escapeText(decisionLabel)}` : escapeText(decisionLabel);
+          line = when ? `${escapeText(when)}: ${escapeText(decisionLabel)}` : escapeText(decisionLabel);
         } else {
           line = when
             ? `${escapeText(when)}: ${escapeText(interval.before)} → ${escapeText(interval.after)}`

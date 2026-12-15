@@ -67,6 +67,24 @@ export function qualityLabel(state) {
   return { key: "unknown", label: "Unbekannt", isProblem: true };
 }
 
+/**
+ * Persistent reload banner model from the get_state flag: shown in
+ * the live view whenever the backend reports reload_required, so the
+ * hint survives closing/discarding the editor after a structural apply.
+ */
+export function buildReloadRequiredBanner(state) {
+  const reloadRequired =
+    state !== null && typeof state === "object" && state.reload_required === true;
+  return {
+    reloadRequired,
+    show: reloadRequired,
+    message: reloadRequired
+      ? "Strukturelle Änderung übernommen: Die Integration muss neu geladen werden, damit sie aktiv wird."
+      : null,
+    buttonLabel: reloadRequired ? "Integration neu laden" : null,
+  };
+}
+
 /** Escape a value for safe interpolation into HTML text/attributes. */
 export function escapeHtml(value) {
   if (value === null || value === undefined) {

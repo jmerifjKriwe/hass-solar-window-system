@@ -277,7 +277,8 @@ def build_report() -> str:
         "`scripts/generate_acceptance_fixtures.py` (stdlib urllib) mit denselben Parametern wie "
         "`archive.py` (Open-Meteo Archive API, 50.29/8.87, `timezone=UTC`, Wind km/h, "
         "stündliche `shortwave_radiation`, `diffuse_radiation`, `direct_radiation`, "
-        "`temperature_2m`, `wind_speed_10m`, `wind_gusts_10m`). Stempel sind UTC-Stundenintervalle; "
+        "`temperature_2m`, `wind_speed_10m`, `wind_gusts_10m`). Stempel "
+        "sind UTC-Stundenintervalle; "
         "`parse_archive_response` bildet daraus Midpoint-Snapshots (Stempel + 30 min)."
     )
     lines.append(
@@ -324,7 +325,8 @@ def build_report() -> str:
     lines.append(
         "- Indoor-Temperaturen, 1 h-/2 h-Prognosen, Daily-High/Peak-Zeit, "
         "Weather-Warning und Maintenance fehlen im Archiv vollständig: Modi 2/3/5/6/7 "
-        "bleiben roh UNKNOWN, Ventilate ist roh UNKNOWN (bestätigt wird der Nacht-OFF-Stand gehalten), "
+        "bleiben roh UNKNOWN, Ventilate ist roh UNKNOWN (bestätigt wird der "
+        "Nacht-OFF-Stand gehalten), "
         "und die Beschattung wird von Modus 4 getrieben. UNKNOWN-Einträge halten die "
         "zuletzt bestätigte Entscheidung (Held-Semantik) - lange Ost-Beschattungszeiten "
         "am Abend sind genau dieser Halte-Effekt und beim Owner-Review zu prüfen."
@@ -342,7 +344,8 @@ def build_report() -> str:
     header = (
         "| Datum | Max-Temp (°C) | Max-GHI (W/m²) | "
         + " | ".join(window_ids)
-        + " | UNKNOWN-Anteil (Shading) | Entwurf neu (h) | Entwurf entfallend (h) | Modus-4-TRUE-Einträge |"
+        + " | UNKNOWN-Anteil (Shading) | Entwurf neu (h) | "
+        + "Entwurf entfallend (h) | Modus-4-TRUE-Einträge |"
     )
     lines.append(header)
     lines.append("| --- | --- | --- |" + " --- |" * len(window_ids) + " --- | --- | --- | --- |")
@@ -382,7 +385,8 @@ def build_report() -> str:
     lines.append(
         f"- {cool}: Auswahl aus Apr-Sep 2026 (UTC-Tage) mit "
         f"max `temperature_2m` <= {cool_selection['criteria']['max_temperature_2m_c_lte']} °C und "
-        f"max `shortwave_radiation` >= {cool_selection['criteria']['max_shortwave_radiation_wm2_gte']} W/m² "
+        f"max `shortwave_radiation` >= "
+        f"{cool_selection['criteria']['max_shortwave_radiation_wm2_gte']} W/m² "
         f"({cool_selection['qualifying_days_count']} qualifizierende Tage; Regel: "
         f"{cool_selection['selection_rule']}; Grenzen erweitert: "
         f"{str(cool_selection['bounds_widened']).lower()})."
@@ -402,13 +406,15 @@ def build_report() -> str:
         f"{hottest_hot} ({_fmt(per_day[hottest_hot]['max_temp'], 1)} °C). Segment in "
         "Europe/Berlin. Ventilate ist tagsüber im Segment roh UNKNOWN, weil "
         "Indoor-Temperatur und Prognose im Archiv fehlen (Modi 2/3 UNKNOWN); die bestätigte "
-        "Entscheidung bleibt OFF (aus der Nacht gehalten); nachts ist auch der rohe Wert OFF (Masterregel). "
+        "Entscheidung bleibt OFF (aus der Nacht gehalten); nachts ist auch "
+        "der rohe Wert OFF (Masterregel). "
         "Die Temperaturen fallen im Segment stetig; ohne Forecast/Indoor bleibt der "
         "Lüftungs-Outcome UNKNOWN."
     )
     lines.append("")
     lines.append(
-        "| Zeit (Europe/Berlin) | Außen (°C) | GHI (W/m²) | Ventilate bestätigt (roh) | Shading (alle Fenster) |"
+        "| Zeit (Europe/Berlin) | Außen (°C) | GHI (W/m²) | "
+        "Ventilate bestätigt (roh) | Shading (alle Fenster) |"
     )
     lines.append("| --- | --- | --- | --- | --- |")
     hottest_run = per_day[hottest_hot]["baseline_run"]
@@ -448,16 +454,20 @@ def build_report() -> str:
     )
     lines.append("")
     lines.append(
-        "- [ ] Bericht geprüft (Beschattungsstunden je Tag/Fenster plausibel, Ost-Abend-Haltezeiten angesehen)"
+        "- [ ] Bericht geprüft (Beschattungsstunden je Tag/Fenster plausibel, "
+        "Ost-Abend-Haltezeiten angesehen)"
     )
     lines.append(
-        "- [ ] Gate-Annahme akzeptiert (EXTERNAL maintenance/weather-warning=False im Replay) oder als Lücke vermerkt"
+        "- [ ] Gate-Annahme akzeptiert (EXTERNAL maintenance/weather-warning=False im "
+        "Replay) oder als Lücke vermerkt"
     )
     lines.append(
-        "- [ ] Entwurf (alle POA-Schwellen x 0,85) freigegeben oder mit Änderungswerten zurückgegeben"
+        "- [ ] Entwurf (alle POA-Schwellen x 0,85) freigegeben oder mit "
+        "Änderungswerten zurückgegeben"
     )
     lines.append(
-        "- [ ] Datenlücken akzeptiert (Indoor/Prognose/Daily-High fehlen im Archiv; Modi 2/3/5/6/7 UNKNOWN) und nächste Schritte vermerkt"
+        "- [ ] Datenlücken akzeptiert (Indoor/Prognose/Daily-High fehlen im Archiv; "
+        "Modi 2/3/5/6/7 UNKNOWN) und nächste Schritte vermerkt"
     )
     lines.append("- [ ] Freigabe im Panel dokumentiert (Datum/Name im Panel vermerken)")
     lines.append("")

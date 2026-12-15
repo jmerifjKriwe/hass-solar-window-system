@@ -277,3 +277,17 @@ def test_parse_timedelta_seconds_and_fractional() -> None:
     data["engine"]["debounce_shading_on"] = 90.5
     parsed = parse_entry_data(data)
     assert parsed.engine_config.debounce_shading_on == timedelta(seconds=90.5)
+
+
+def test_parse_entry_data_caps_windows_at_512() -> None:
+    data = make_entry_data()
+    data["windows"] = [make_window_dict(f"w{i}") for i in range(513)]
+    with pytest.raises(ConfigError, match="windows.*512"):
+        parse_entry_data(data)
+
+
+def test_parse_entry_data_caps_entity_bindings() -> None:
+    data = make_entry_data()
+    data["entity_ids"] = {f"key_{i}": "sensor.x" for i in range(513)}
+    with pytest.raises(ConfigError, match="entity_ids.*512"):
+        parse_entry_data(data)

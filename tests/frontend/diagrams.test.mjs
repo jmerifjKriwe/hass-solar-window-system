@@ -277,6 +277,38 @@ describe("fix round 1 regressions", () => {
     assert.match(svg, />UND</);
   });
 
+  test("close_window trace does not claim pure UND connector", () => {
+    const trace = {
+      decision: "on",
+      raw_decision: "on",
+      mode: 7,
+      reason: "close_window",
+      reason_text_key: "reason.close_window",
+      conditions: [
+        { key: "not_maintenance", state: "TRUE", value: null, threshold: null },
+        { key: "not_ventilation_recommended", state: "TRUE", value: null, threshold: null },
+        { key: "thermal_barrier_protection", state: "TRUE", value: null, threshold: null },
+        { key: "side_protections", state: "FALSE", value: null, threshold: null },
+        { key: "close_window_formula", state: "TRUE", value: null, threshold: null },
+      ],
+    };
+    // Single-trace form (panel debug view loses the kind key).
+    const model = buildRuleDiagram(trace, WINDOW);
+    assert.notEqual(model.connector, "UND");
+    assert.equal(model.rules[0].connector, null);
+    const svg = renderRuleDiagram(model);
+    assert.equal(svg.includes(">UND<"), false);
+    assert.match(svg, /UND\/ODER|Formel/);
+    // Window-level form carries the kind explicitly.
+    const windowModel = buildRuleDiagram(
+      { window_id: "w1", rules: { close_window: trace } },
+      WINDOW,
+    );
+    assert.equal(windowModel.rules[0].kind, "close_window");
+    assert.notEqual(windowModel.rules[0].connector, "UND");
+    assert.equal(renderRuleDiagram(windowModel).includes(">UND<"), false);
+  });
+
   test("I3: non-consecutive changed points stay separate intervals", () => {
     const model = buildComparisonModel({
       points: [

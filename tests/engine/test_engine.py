@@ -1448,6 +1448,21 @@ def test_night_still_computes_load_when_ghi_is_usable() -> None:
         assert rule.trace.code == "night"
 
 
+def test_night_modes_are_documented_pre_gate_evaluations() -> None:
+    night = datetime(2026, 12, 15, 22, 0, tzinfo=UTC)
+    config = make_config(_active_solar_window())
+    snapshot = Snapshot(taken_at=night, readings={})
+    result = step(snapshot, config, now=night)
+    # Documented semantics: modes are the retained pre-night-gate
+    # daytime evaluations (consumers such as the acceptance report
+    # count them); decisions/traces are the published night verdict.
+    assert len(result.windows[WINDOW_ID].modes) == 8
+    for kind in RuleKind:
+        assert result.windows[WINDOW_ID].rules[kind].raw_decision is OFF
+        assert result.windows[WINDOW_ID].rules[kind].trace.code == "night"
+        assert result.windows[WINDOW_ID].rules[kind].trace.mode is None
+
+
 def test_live_rejects_archive_radiation_and_replay_accepts_it() -> None:
     config = make_config(_active_solar_window())
     archive_values = {

@@ -53,7 +53,12 @@ from .engine.thermal import ThermalCalibration
 from .engine.window import WindowGeometry
 from .snapshot import SnapshotConfig
 
+MAX_WINDOWS = 512
+MAX_ENTITY_BINDINGS = 512
+
 __all__ = [
+    "MAX_ENTITY_BINDINGS",
+    "MAX_WINDOWS",
     "ConfigError",
     "ParsedConfig",
     "entry_data",
@@ -394,6 +399,8 @@ def _parse_windows(raw: Any) -> tuple[WindowConfig, ...]:
         return ()
     if not isinstance(raw, (list, tuple)):
         _fail("windows", f"must be a list, got {type(raw).__name__}")
+    if len(raw) > MAX_WINDOWS:
+        _fail("windows", f"must contain at most {MAX_WINDOWS} windows, got {len(raw)}")
     windows: list[WindowConfig] = []
     seen: set[str] = set()
     for index, item in enumerate(raw):
@@ -409,6 +416,11 @@ def _parse_entity_ids(raw: Any) -> dict[str, str | tuple[str, str | None]]:
     if raw is None:
         return dict(DEFAULT_ENTITY_IDS)
     entity_ids = _ensure_mapping(raw, "entity_ids")
+    if len(entity_ids) > MAX_ENTITY_BINDINGS:
+        _fail(
+            "entity_ids",
+            f"must contain at most {MAX_ENTITY_BINDINGS} bindings, got {len(entity_ids)}",
+        )
     parsed: dict[str, str | tuple[str, str | None]] = {}
     for key, value in entity_ids.items():
         if not isinstance(key, str) or not key:
@@ -433,6 +445,11 @@ def _parse_indoor_entity_ids(raw: Any, window_ids: frozenset[str]) -> dict[str, 
     if raw is None:
         return {}
     indoor = _ensure_mapping(raw, "indoor_entity_ids")
+    if len(indoor) > MAX_ENTITY_BINDINGS:
+        _fail(
+            "indoor_entity_ids",
+            f"must contain at most {MAX_ENTITY_BINDINGS} bindings, got {len(indoor)}",
+        )
     parsed: dict[str, str] = {}
     for key, value in indoor.items():
         if not isinstance(key, str) or not key:

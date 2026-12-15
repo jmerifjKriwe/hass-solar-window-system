@@ -171,7 +171,12 @@ def _serialize_sun(site: Any, at: datetime) -> dict[str, Any]:
 
 
 def serialize_step_result(result: StepResult) -> dict[str, Any]:
-    """Bounded JSON-safe StepResult (no raw traces beyond reason/conditions)."""
+    """Bounded JSON-safe StepResult (no raw traces beyond reason/conditions).
+
+    The serialized modes are the pre-night-gate daytime evaluations
+    (see WindowResult): at night the rule traces/decisions carry the
+    night OFF verdict while modes retain the underlying evaluation.
+    """
     windows: dict[str, Any] = {}
     for window_id, window_result in result.windows.items():
         rules: dict[str, Any] = {}
@@ -240,6 +245,7 @@ async def handle_get_state(
             "revision": runtime.config_revision,
             "last_raw_unknown": runtime.last_raw_unknown,
             "restore_complete": runtime.restore_complete,
+            "reload_required": runtime.reload_required,
             "windows": windows,
             "sun": _serialize_sun(runtime.config.site, sun_at),
             "last_result": serialize_step_result(last_result) if last_result else None,
@@ -797,8 +803,6 @@ def _run_and_summarize(
     active_engine,
     after_engine,
     cancel_event: threading.Event,
-    *,
-    draft_summary: bool,
 ) -> tuple[str, Any]:
     """Executor job: run the series and compute every payload piece.
 
@@ -809,9 +813,8 @@ def _run_and_summarize(
     other exception (logged server-side). Running diff/summaries here
     keeps all long post-processing off the event loop; the handler
     re-checks cancel_event after the await before sending success.
-    after_engine None means active-only (no draft run, no diff).
-    draft_summary controls runs.draft (manual legacy active runs still
-    compute a zero diff against themselves without a draft summary).
+    after_engine None means active-only (no draft run, no diff): the
+    unified contract runs a draft only when the caller selected it.
     """
     try:
         before_run = _run_chunked(snapshots, active_engine, cancel_event)
@@ -833,9 +836,7 @@ def _run_and_summarize(
             "source_mix": _source_mix(snapshots),
             "runs": {
                 "active": _run_summary(before_run),
-                "draft": _run_summary(after_run)
-                if (draft_summary and after_run is not None)
-                else None,
+                "draft": _run_summary(after_run) if after_run is not None else None,
             },
             "diff": diff_dict,
         }
@@ -874,10 +875,11 @@ async def handle_run_simulation(
     (config_source "active" (default) or "draft", the stored draft),
     with the per-job cancel Event handed to the loader; the loader
     itself offloads its DB/HTTP work, and the engine series run in the
-    executor in chunks of 200. When a draft exists both the active and
-    the draft engine run from fresh states and diff compares them;
-    without a draft only the active run happens (runs.draft and diff
-    are null). Snapshot loads above 20_000 points (recorder/archive)
+    executor in chunks of 200. Unified contract for every source:
+    config_source selects which config runs as after (and which
+    bindings load); a draft run happens only when config_source is
+    draft and a draft exists, otherwise runs.draft and diff are null
+    everywhere. Snapshot loads above 20_000 points (recorder/archive)
     return a too_large result; loader failures (grid guard, archive
     HTTP, ...) return load_failed results -- no exception escapes.
 
@@ -944,11 +946,10 @@ async def handle_run_simulation(
             if inline_draft is not None
             else (stored_draft if isinstance(stored_draft, Mapping) else None)
         )
-        need_candidate = (
-            inline_draft is not None
-            or config_source == "draft"
-            or (source in ("recorder", "archive") and candidate_raw is not None)
-        )
+        # Unified contract: the draft candidate is only consulted when
+        # the caller selected it (config_source draft; an inline legacy
+        # draft dict without explicit config_source implies draft above).
+        need_candidate = config_source == "draft"
         candidate_parsed: ParsedConfig | None = None
         if need_candidate and candidate_raw is not None:
             try:
@@ -991,11 +992,10 @@ async def handle_run_simulation(
             if cancel_event.is_set():
                 connection.send_result(msg["id"], {"job_id": job_id, "cancelled": True})
                 return
-            run_draft = inline_draft is not None or config_source == "draft"
             after_engine = (
                 candidate_parsed.engine_config
-                if run_draft and candidate_parsed is not None
-                else runtime.config
+                if config_source == "draft" and candidate_parsed is not None
+                else None
             )
 
             kind, pieces = await hass.async_add_executor_job(
@@ -1005,7 +1005,6 @@ async def handle_run_simulation(
                     runtime.config,
                     after_engine,
                     cancel_event,
-                    draft_summary=run_draft,
                 )
             )
             if kind == "cancelled" or cancel_event.is_set():
@@ -1149,8 +1148,11 @@ async def handle_run_simulation(
             )
             return
 
-        run_draft = candidate_parsed is not None
-        draft_engine = candidate_parsed.engine_config if candidate_parsed is not None else None
+        draft_engine = (
+            candidate_parsed.engine_config
+            if config_source == "draft" and candidate_parsed is not None
+            else None
+        )
 
         kind, pieces = await hass.async_add_executor_job(
             partial(
@@ -1159,7 +1161,6 @@ async def handle_run_simulation(
                 runtime.config,
                 draft_engine,
                 cancel_event,
-                draft_summary=draft_engine is not None,
             )
         )
         if kind == "cancelled" or cancel_event.is_set():

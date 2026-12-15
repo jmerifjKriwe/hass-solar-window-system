@@ -36,17 +36,17 @@ run_check() {
 
 # 1. Ruff format (code formatting - replaces Black)
 run_check "Ruff format (code formatting)" \
-    "python -m ruff format --check custom_components/solar_window_system/ tests/"
+    "python -m ruff format --check custom_components/solar_window_system/ tests/ scripts/"
 
 # 2. Ruff (fast Python linter)
 run_check "Ruff (linting)" \
-    "python -m ruff check custom_components/solar_window_system/ tests/"
+    "python -m ruff check custom_components/solar_window_system/ tests/ scripts/"
 
-# 3. Pyright (type checking)
-# Note: Pyright will have import errors (HA not installed), but we check for real issues
+# 3. Pyright (type checking, enforced: no || true)
+# Requires the .venv on PATH (see QUALITY_GATE.md) so the HA 2026.12.2
+# imports resolve; a pyright failure fails the gate.
 run_check "Pyright (type checking)" \
-    "python -m pyright custom_components/solar_window_system/" \
-    || true  # Don't fail on import errors
+    "python -m pyright custom_components/solar_window_system/"
 
 # 4. Pytest (test suite)
 run_check "Pytest (test suite)" \

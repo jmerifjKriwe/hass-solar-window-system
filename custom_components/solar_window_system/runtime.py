@@ -19,6 +19,7 @@ restore barrier and wait use only ``asyncio``.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -51,6 +52,7 @@ class DecisionRuntime:
             (window.window_id, kind) for window in config.windows for kind in RuleKind
         )
         self._restored: set[tuple[str, RuleKind]] = set()
+        self._registered_window_ids: set[str] = set()
         self._restore_event = asyncio.Event()
         if not self._expected:
             self._restore_event.set()
@@ -59,6 +61,21 @@ class DecisionRuntime:
     @property
     def config(self) -> SystemConfig:
         return self._config
+
+    @property
+    def registered_window_ids(self) -> frozenset[str]:
+        return frozenset(self._registered_window_ids)
+
+    @property
+    def reload_required(self) -> bool:
+        config_ids = {window.window_id for window in self._config.windows}
+        return config_ids != self._registered_window_ids
+
+    def register_window(self, window_id: str) -> None:
+        self._registered_window_ids.add(window_id)
+
+    def register_window_ids(self, window_ids: Iterable[str]) -> None:
+        self._registered_window_ids = set(window_ids)
 
     def replace_config(self, new_config: SystemConfig, revision: int | None = None) -> None:
         """Swap the engine config live, preserving surviving channel state.

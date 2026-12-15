@@ -89,16 +89,26 @@ function formatStepValue(value) {
 function buildSingleRule(kind, trace) {
   const entry = isPlainObject(trace) ? trace : {};
   const mode = entry.mode ?? null;
+  const resolvedKind = kind ?? entry.kind ?? entry.rule ?? null;
+  const reasonTextKey = entry.reason_text_key ?? entry.reasonTextKey ?? null;
+  const isCloseWindowFormula =
+    resolvedKind === "close_window" ||
+    entry.reason === "close_window" ||
+    reasonTextKey === "reason.close_window";
   return {
-    kind: kind ?? entry.kind ?? entry.rule ?? null,
+    kind: resolvedKind,
     decision: normalizeDecision(entry.decision),
     rawDecision: normalizeDecision(entry.raw_decision ?? entry.rawDecision),
     mode,
     reason: entry.reason ?? null,
-    reasonTextKey: entry.reason_text_key ?? entry.reasonTextKey ?? null,
+    reasonTextKey,
+    isCloseWindowFormula,
+    composite: isCloseWindowFormula,
     // UND is only claimed for a backend mode trace (single-mode
     // conjunction, I2); mode-less traces list alternatives neutrally.
-    connector: mode !== null ? "UND" : null,
+    // close_window is a composite AND/OR formula (its winner mode is
+    // only one branch), so it must never claim a pure UND connector.
+    connector: isCloseWindowFormula ? null : mode !== null ? "UND" : null,
     steps: Array.isArray(entry.conditions) ? entry.conditions.map(conditionStep) : [],
   };
 }
@@ -131,6 +141,8 @@ export function buildRuleDiagram(windowResult, config) {
     reason: first.reason,
     reasonTextKey: first.reasonTextKey,
     connector: first.connector,
+    isCloseWindowFormula: first.isCloseWindowFormula === true,
+    composite: first.composite === true,
     steps: first.steps,
     rules,
   };
@@ -139,9 +151,11 @@ export function buildRuleDiagram(windowResult, config) {
 function renderSingleRule(rule, top) {
   const heading = [
     rule.kind ? String(rule.kind) : null,
-    rule.mode !== null && rule.mode !== undefined
-      ? `Modus ${rule.mode}`
-      : "Kein Modus erfüllt — Alternativen",
+    rule.isCloseWindowFormula === true
+      ? "Formel (UND/ODER)"
+      : rule.mode !== null && rule.mode !== undefined
+        ? `Modus ${rule.mode}`
+        : "Kein Modus erfüllt — Alternativen",
     rule.reason,
     `Entscheidung: ${decisionLabel(rule.decision)}`,
     `Roh: ${decisionLabel(rule.rawDecision)}`,

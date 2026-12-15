@@ -15,9 +15,9 @@ checks passed; non-zero = at least one check failed (the summary names it).
 
 ## Checks (in order)
 
-1. **Ruff format** — `ruff format --check custom_components/solar_window_system/ tests/`
-2. **Ruff lint** — `ruff check custom_components/solar_window_system/ tests/` (config in `pyproject.toml`, line length 100, target py314)
-3. **Pyright** — `pyright custom_components/solar_window_system/` (type checking; with the venv, HA 2026.12.2 imports resolve)
+1. **Ruff format** — `ruff format --check custom_components/solar_window_system/ tests/ scripts/`
+2. **Ruff lint** — `ruff check custom_components/solar_window_system/ tests/ scripts/` (config in `pyproject.toml`, line length 100, target py314; `scripts/` is in scope so helper scripts such as `generate_acceptance_report.py` stay lint-clean)
+3. **Pyright** — `pyright custom_components/solar_window_system/` (type checking, enforced — there is no `|| true` bypass; with the venv on `PATH`, HA 2026.12.2 imports resolve, and any pyright error fails the gate)
 4. **Pytest** — `python -m pytest tests/ -v --tb=short` (full suite, HA tests included)
 5. **Node frontend tests** — `node --test tests/frontend/*.test.mjs` (panel view-models, no npm dependencies)
 
@@ -26,8 +26,8 @@ Run checks individually during development, e.g.:
 ```bash
 .venv/bin/python3 -m pytest tests/engine -q    # engine only, also works bare without HA
 node --test tests/frontend/*.test.mjs
-.venv/bin/ruff format custom_components/solar_window_system/ tests/
-.venv/bin/ruff check --fix custom_components/solar_window_system/ tests/
+.venv/bin/ruff format custom_components/solar_window_system/ tests/ scripts/
+.venv/bin/ruff check --fix custom_components/solar_window_system/ tests/ scripts/
 ```
 
 ## CI parity

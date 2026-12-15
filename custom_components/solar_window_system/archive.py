@@ -188,19 +188,58 @@ def _date_chunks(start: datetime, end: datetime) -> list[tuple[str, str]]:
     return chunks
 
 
+def _client_error_types() -> tuple[type[BaseException], ...]:
+    """aiohttp.ClientError types when aiohttp is importable (bare-safe)."""
+    try:
+        import aiohttp
+    except Exception:  # noqa: BLE001 - bare interpreter without aiohttp
+        return ()
+    return (aiohttp.ClientError,)
+
+
+async def _parse_response_json(response: Any) -> Any:
+    status = getattr(response, "status", 200)
+    try:
+        status_code = int(status)
+    except TypeError, ValueError:
+        status_code = 200
+    # Check status BEFORE parsing the body: an error body must not be
+    # fed to the JSON parser (and its text is not needed to report it).
+    if status_code >= 400:
+        raise ArchiveLoadError(f"archive request failed with status {status_code}")
+    try:
+        return await response.json()
+    except ArchiveLoadError:
+        raise
+    except (*_client_error_types(), ValueError, UnicodeDecodeError) as err:
+        raise ArchiveLoadError(
+            f"archive response with status {status_code} is not valid JSON: {err}"
+        ) from err
+
+
 async def _fetch_json(session: Any, params: dict[str, Any]) -> Any:
-    get_result = session.get(ARCHIVE_URL, params=params)
-    if inspect.isawaitable(get_result):
-        response = await get_result
-        status = getattr(response, "status", 200)
-        payload = await response.json()
-    else:
-        async with get_result as response:
-            status = getattr(response, "status", 200)
-            payload = await response.json()
-    if status >= 400:
-        raise ArchiveLoadError(f"archive request failed with status {status}: {payload!r}")
-    return payload
+    try:
+        get_result = session.get(ARCHIVE_URL, params=params)
+    except (*_client_error_types(),) as err:
+        raise ArchiveLoadError(f"archive request failed: {err}") from err
+    # Real aiohttp session.get() returns an object that is BOTH awaitable
+    # and an async context manager; the context-manager protocol must win
+    # so the response is entered/released properly. Awaitable-only stubs
+    # (no __aenter__) fall back to awaiting.
+    try:
+        if hasattr(get_result, "__aenter__"):
+            async with get_result as response:
+                return await _parse_response_json(response)
+        if inspect.isawaitable(get_result):
+            response = await get_result
+            return await _parse_response_json(response)
+    except ArchiveLoadError:
+        raise
+    except (*_client_error_types(),) as err:
+        raise ArchiveLoadError(f"archive request failed: {err}") from err
+    raise ArchiveLoadError(
+        f"archive session.get returned unsupported result {type(get_result).__name__!r}"
+    )
 
 
 def _resolve_session(hass: Any) -> Any:

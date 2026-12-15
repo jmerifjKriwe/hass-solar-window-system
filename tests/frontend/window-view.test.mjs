@@ -13,6 +13,7 @@ import {
   ruleStateLabel,
   selectionRangeForRestore,
   setWindowFieldValue,
+  buildReloadRequiredBanner,
   shouldShowImportSection,
 } from "../../custom_components/solar_window_system/frontend/window-view.js";
 
@@ -266,6 +267,23 @@ describe("focus restore helpers (pure)", () => {
     assert.deepEqual(selectionRangeForRestore(20, null, null), [20, 20]);
     assert.deepEqual(selectionRangeForRestore(20, undefined, 3), [20, 20]);
     assert.deepEqual(selectionRangeForRestore(20, NaN, NaN), [20, 20]);
+  });
+});
+
+describe("reload-required banner model (pure)", () => {
+  test("reload_required true from state -> banner shown", () => {
+    const banner = buildReloadRequiredBanner({ reload_required: true });
+    assert.equal(banner.reloadRequired, true);
+    assert.equal(banner.show, true);
+    assert.match(banner.message, /neu geladen werden/);
+    assert.equal(banner.buttonLabel, "Integration neu laden");
+  });
+  test("reload_required false/absent/non-boolean -> no banner", () => {
+    for (const state of [{ reload_required: false }, {}, null, undefined, { reload_required: "true" }]) {
+      const banner = buildReloadRequiredBanner(state);
+      assert.equal(banner.reloadRequired, false);
+      assert.equal(banner.show, false);
+    }
   });
 });
 
