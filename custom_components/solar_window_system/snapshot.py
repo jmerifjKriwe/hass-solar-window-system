@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from .engine.model import (
@@ -284,6 +284,37 @@ class SnapshotBuilder:
     @property
     def started_at(self) -> datetime:
         return self._started_at
+
+    @property
+    def config(self) -> SnapshotConfig:
+        """The builder's current bindings/specs/site configuration."""
+        return self._config
+
+    def update_bindings(
+        self,
+        entity_ids: Mapping[str, str | tuple[str, str | None]],
+        indoor_entity_ids: Mapping[str, str],
+        specs: Mapping[str, SensorSpec] | None = None,
+        *,
+        site: SiteConfig | None = None,
+    ) -> None:
+        """Swap entity bindings (and optionally specs/site) in place.
+
+        ``specs=None`` keeps the current custom specs; pass ``{}`` to fall
+        back to the default specs. Passing ``site`` replaces the site used
+        for the clear-sky check. Start freshness is untouched:
+        ``started_at`` and the seen-set are preserved, so a key resolved
+        before the swap stays seen for its new entity.
+        """
+        updates: dict[str, object] = {
+            "entity_ids": dict(entity_ids),
+            "indoor_entity_ids": dict(indoor_entity_ids),
+        }
+        if specs is not None:
+            updates["specs"] = dict(specs)
+        if site is not None:
+            updates["site"] = site
+        self._config = replace(self._config, **updates)
 
     def build(self, now: datetime) -> Snapshot:
         """Resolve all configured readings at ``now`` into a Snapshot."""

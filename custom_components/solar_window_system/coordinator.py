@@ -33,12 +33,13 @@ class SolarCoordinator(DataUpdateCoordinator[StepResult]):
         runtime: DecisionRuntime | None = None,
         update_interval: timedelta = timedelta(seconds=DEFAULT_EVAL_INTERVAL_S),
         restore_timeout_s: float = 10.0,
+        config_entry=None,
     ) -> None:
         super().__init__(
             hass,
             _LOGGER,
             name=DOMAIN,
-            config_entry=None,
+            config_entry=config_entry,
             update_interval=update_interval,
         )
         self.engine_config = engine_config
@@ -46,6 +47,31 @@ class SolarCoordinator(DataUpdateCoordinator[StepResult]):
         self.runtime = runtime if runtime is not None else DecisionRuntime(engine_config)
         self.restore_timeout_s = restore_timeout_s
         self.last_result: StepResult | None = None
+
+    @property
+    def builder(self) -> SnapshotBuilder:
+        """Alias for ``snapshot_builder``."""
+        return self.snapshot_builder
+
+    def replace_configs(self, engine_config: SystemConfig, snapshot_config: SnapshotConfig) -> None:
+        """Swap engine config and snapshot bindings live (no reload).
+
+        Also follows the new ``eval_interval`` for the poll interval. The
+        builder binding swap preserves its start freshness (started_at and
+        seen-set); a ``snapshot_config`` without custom specs resets the
+        builder specs to the defaults. The runtime is *not* touched here -
+        the apply path calls ``runtime.replace_config`` separately so
+        surviving RuleState/last-written tracking is preserved there.
+        """
+        self.engine_config = engine_config
+        self.update_interval = engine_config.eval_interval
+        new_specs = snapshot_config.specs if snapshot_config.specs is not None else {}
+        self.snapshot_builder.update_bindings(
+            snapshot_config.entity_ids,
+            snapshot_config.indoor_entity_ids,
+            specs=new_specs,
+            site=snapshot_config.site,
+        )
 
     @property
     def engine_state(self) -> EngineState:

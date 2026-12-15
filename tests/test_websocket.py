@@ -1,0 +1,582 @@
+"""WebSocket API, integration setup and diagnostics tests (hass fixture)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import threading
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
+
+import pytest
+
+pytest.importorskip("homeassistant")
+
+from pytest_homeassistant.common import MockConfigEntry  # noqa: E402
+
+from custom_components.solar_window_system.config import initial_entry_data  # noqa: E402
+from custom_components.solar_window_system.const import DOMAIN  # noqa: E402
+from custom_components.solar_window_system.engine.rules import Decision, RuleKind  # noqa: E402
+
+ENTRY_ID = "ws_entry_1"
+
+
+@pytest.fixture(autouse=True)
+def auto_enable_custom_integrations(enable_custom_integrations):
+    return enable_custom_integrations
+
+
+def make_window_dict(window_id: str = "w1", **overrides) -> dict:
+    window = {
+        "window_id": window_id,
+        "name": f"Window {window_id}",
+        "geometry": {
+            "window_id": window_id,
+            "azimuth_deg": 180.0,
+            "tilt_deg": 90.0,
+            "width_m": 1.2,
+            "height_m": 1.0,
+            "frame_width_m": 0.125,
+            "shade_depth_m": 0.0,
+            "shade_offset_m": 0.0,
+        },
+        "schwelle_poa_an": 300.0,
+        "schwelle_poa_diffus": 1000.0,
+        "schwelle_poa_c": 1000.0,
+        "temp_innen_a": 22.0,
+        "temp_innen_b": 26.0,
+        "temp_innen_c": 26.0,
+        "temp_aussen_a": 30.0,
+        "temp_aussen_b": 35.0,
+        "temp_aussen_c": 35.0,
+        "temp_prognose_c": 35.0,
+        "schutzraum": False,
+        "start_hour": None,
+    }
+    window.update(overrides)
+    return window
+
+
+def make_data(window_ids=("w1",)) -> dict:
+    data = initial_entry_data(
+        "Solar Window System",
+        latitude_deg=50.29123,
+        longitude_deg=8.87123,
+        elevation_m=123.0,
+        timezone_name="Europe/Berlin",
+    )
+    data["windows"] = [make_window_dict(wid) for wid in window_ids]
+    data["indoor_entity_ids"] = {wid: f"sensor.indoor_{wid}" for wid in window_ids}
+    data["thermal"] = {
+        "w1": {
+            "h_w_per_k": 70.0,
+            "c_kwh_per_k": 4.0,
+            "rmse_c": 0.5,
+            "valid": True,
+            "n_samples": 40,
+        }
+    }
+    return data
+
+
+async def setup_entry(hass, data: dict | None = None):
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=DOMAIN,
+        entry_id=ENTRY_ID,
+        title="Solar Window System",
+        data=make_data() if data is None else data,
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry
+
+
+def store_of(hass) -> dict:
+    return hass.data[DOMAIN][ENTRY_ID]
+
+
+async def ws_call(client, payload: dict) -> dict:
+    await client.send_json_auto_id(payload)
+    return await client.receive_json()
+
+
+async def ws_result(client, payload: dict) -> dict:
+    msg = await ws_call(client, payload)
+    assert msg["type"] == "result", msg
+    assert msg["success"] is True, msg
+    return msg["result"]
+
+
+def draft_from_config(config: dict) -> dict:
+    draft = copy.deepcopy(config)
+    draft.pop("revision", None)
+    return draft
+
+
+async def test_setup_entry_contract_first_refresh_and_ws_registration(hass) -> None:
+    entry = await setup_entry(hass)
+    store = store_of(hass)
+    for key in ("runtime", "coordinator", "config", "snapshot_config"):
+        assert key in store
+    assert store["runtime"].config_revision == 0
+    # First refresh ran a step and stored coordinator data.
+    assert store["coordinator"].data is not None
+    assert store["coordinator"].last_result is not None
+    # Platforms forwarded: recommendation + quality entities exist.
+    assert hass.states.get("binary_sensor.solar_w1_shading") is not None
+    assert hass.states.get("binary_sensor.solar_data_problem") is not None
+    assert hass.states.get("sensor.solar_data_status") is not None
+    # WebSocket commands registered.
+    handlers = hass.data.get("websocket_api", {})
+    assert f"{DOMAIN}/get_state" in handlers
+    assert f"{DOMAIN}/apply_draft" in handlers
+    assert entry.state is not None
+
+
+async def test_get_config_and_get_state(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    assert config_result["revision"] == 0
+    assert config_result["config"]["windows"][0]["window_id"] == "w1"
+    assert config_result["config"]["site"]["latitude_deg"] == pytest.approx(50.29123)
+    assert config_result["draft"] is None
+
+    state_result = await ws_result(client, {"type": f"{DOMAIN}/get_state", "entry_id": ENTRY_ID})
+    assert state_result["revision"] == 0
+    # Setup ran one step; with all inputs missing the raw decisions are
+    # UNKNOWN by day, but the night master rule can make them known OFF -
+    # either way a step ran, so the flag is no longer None.
+    assert state_result["last_raw_unknown"] is not None
+    assert state_result["windows"]["w1"]["shading"] is None
+    assert set(state_result["windows"]["w1"]) == {kind.value for kind in RuleKind}
+
+
+async def test_get_config_unknown_entry(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+    result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": "missing_entry"})
+    assert result["error"] == "entry_not_found"
+
+
+async def test_save_and_discard_draft(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    draft = draft_from_config(config_result["config"])
+    draft["windows"][0]["schwelle_poa_an"] = 500.0
+
+    saved = await ws_result(
+        client, {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": draft}
+    )
+    assert saved["saved"] is True
+
+    after = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    assert after["draft"]["windows"][0]["schwelle_poa_an"] == pytest.approx(500.0)
+    assert "revision" not in after["draft"]
+
+    discarded = await ws_result(client, {"type": f"{DOMAIN}/discard_draft", "entry_id": ENTRY_ID})
+    assert discarded["discarded"] is True
+    after2 = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    assert after2["draft"] is None
+
+
+async def test_save_draft_invalid_is_error_result(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    draft = draft_from_config(config_result["config"])
+    draft["windows"][0]["geometry"]["width_m"] = 0.2
+
+    result = await ws_result(
+        client, {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": draft}
+    )
+    assert result["saved"] is False
+    assert result["error"] == "invalid_config"
+    assert "width_m" in result["message"]
+
+
+async def _set_zero_states(hass) -> None:
+    values = {
+        "sensor.weather_station_solar_radiation": ("0.0", {"unit_of_measurement": "W/m\u00b2"}),
+        "sensor.weather_station_outdoor_temperature": ("21.5", {"unit_of_measurement": "\u00b0C"}),
+        "sensor.weather_station_wind_speed": ("10", {"unit_of_measurement": "km/h"}),
+        "sensor.weather_station_wind_gust_speed": ("15", {"unit_of_measurement": "km/h"}),
+        "sensor.pirateweather_daytime_high_temperature_0d": (
+            "26",
+            {"unit_of_measurement": "\u00b0C"},
+        ),
+        "sensor.pirateweather_daytime_high_temperature_time_0d": ("2026-06-21T13:00:00+00:00", {}),
+        "sensor.temperature_forecast_next_hour": (
+            "22",
+            {"unit_of_measurement": "\u00b0C", "in_2h": 23.5},
+        ),
+        "binary_sensor.wetter_schlechtes_wetter": ("off", {}),
+        "input_boolean.solar_maintenance_mode": ("off", {}),
+        "sensor.indoor_w1": ("22.0", {"unit_of_measurement": "\u00b0C"}),
+    }
+    for entity_id, (state, attributes) in values.items():
+        hass.states.async_set(entity_id, state, attributes)
+    await hass.async_block_till_done()
+
+
+async def test_preview_current_is_pure_and_matches_live(hass, hass_ws_client) -> None:
+    from copy import deepcopy as _deepcopy
+
+    from custom_components.solar_window_system.engine.engine import Policy, evaluate
+
+    await setup_entry(hass)
+    await _set_zero_states(hass)
+    store = store_of(hass)
+    runtime = store["runtime"]
+    coordinator = store["coordinator"]
+
+    client = await hass_ws_client()
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    draft = draft_from_config(config_result["config"])
+
+    before = _deepcopy(runtime.state)
+    now = datetime.now(UTC)
+    expected = evaluate(
+        coordinator.builder.build(now),
+        store["config"],
+        _deepcopy(runtime.state),
+        now,
+        Policy.LIVE,
+    )
+    expected_decision = expected.windows["w1"].rules[RuleKind.SHADING].decision.value
+
+    preview = await ws_result(
+        client, {"type": f"{DOMAIN}/preview_current", "entry_id": ENTRY_ID, "draft": draft}
+    )
+    assert "error" not in preview
+    assert runtime.state == before
+    assert runtime.confirmed("w1", RuleKind.SHADING) is None
+    serialized = preview["result"]
+    assert serialized["windows"]["w1"]["rules"]["shading"]["decision"] == expected_decision
+
+
+async def test_apply_happy_path_no_reload_preserves_surviving_state(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    await setup_entry(hass)
+    store = store_of(hass)
+    runtime = store["runtime"]
+    runtime.restore("w1", RuleKind.SHADING, Decision.ON, datetime.now(UTC))
+    reload_spy = AsyncMock(return_value=True)
+    monkeypatch.setattr(hass.config_entries, "async_reload", reload_spy)
+
+    client = await hass_ws_client()
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    draft = draft_from_config(config_result["config"])
+    draft["windows"][0]["schwelle_poa_an"] = 500.0
+    await ws_result(client, {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": draft})
+
+    applied = await ws_result(
+        client,
+        {"type": f"{DOMAIN}/apply_draft", "entry_id": ENTRY_ID, "expected_revision": 0},
+    )
+    await hass.async_block_till_done()
+    assert applied == {"applied": True, "revision": 1, "reload_required": False}
+    reload_spy.assert_not_called()
+    assert store_of(hass)["runtime"] is runtime
+    assert runtime.config_revision == 1
+    assert runtime.config.windows[0].schwelle_poa_an == pytest.approx(500.0)
+    assert runtime.confirmed("w1", RuleKind.SHADING) is Decision.ON
+    entry = hass.config_entries.async_get_entry(ENTRY_ID)
+    assert entry.data["revision"] == 1
+    assert entry.data["windows"][0]["schwelle_poa_an"] == pytest.approx(500.0)
+    # Entities were not torn down by a reload.
+    assert hass.states.get("binary_sensor.solar_w1_shading") is not None
+
+
+async def test_apply_cas_conflict_second_apply_fails(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    draft = draft_from_config(config_result["config"])
+    draft["windows"][0]["schwelle_poa_an"] = 500.0
+
+    first = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/apply_draft",
+            "entry_id": ENTRY_ID,
+            "expected_revision": 0,
+            "draft": draft,
+        },
+    )
+    assert first["applied"] is True
+    assert first["revision"] == 1
+
+    second = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/apply_draft",
+            "entry_id": ENTRY_ID,
+            "expected_revision": 0,
+            "draft": draft,
+        },
+    )
+    assert second["applied"] is False
+    assert second["error"] == "revision_conflict"
+    assert second["current_revision"] == 1
+
+
+async def test_apply_structural_change_requires_reload(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    draft = draft_from_config(config_result["config"])
+    draft["windows"].append(make_window_dict("w2"))
+    draft["indoor_entity_ids"]["w2"] = "sensor.indoor_w2"
+
+    applied = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/apply_draft",
+            "entry_id": ENTRY_ID,
+            "expected_revision": 0,
+            "draft": draft,
+        },
+    )
+    assert applied["applied"] is True
+    assert applied["reload_required"] is True
+    assert store_of(hass)["runtime"].config_revision == 1
+
+
+async def test_update_listener_ignores_own_apply_and_reloads_external_edit(
+    hass, hass_ws_client
+) -> None:
+    entry = await setup_entry(hass)
+    runtime_before = store_of(hass)["runtime"]
+    client = await hass_ws_client()
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    draft = draft_from_config(config_result["config"])
+    draft["windows"][0]["schwelle_poa_an"] = 500.0
+    applied = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/apply_draft",
+            "entry_id": ENTRY_ID,
+            "expected_revision": 0,
+            "draft": draft,
+        },
+    )
+    assert applied["applied"] is True
+    await hass.async_block_till_done()
+    assert store_of(hass)["runtime"] is runtime_before
+
+    # External edit (revision ahead of the runtime) triggers a reload.
+    hass.config_entries.async_update_entry(entry, data={**dict(entry.data), "revision": 5})
+    await hass.async_block_till_done()
+    runtime_after = store_of(hass)["runtime"]
+    assert runtime_after is not runtime_before
+    assert runtime_after.config_revision == 5
+
+
+async def test_admin_required_for_reads_and_writes(
+    hass, hass_ws_client, hass_read_only_access_token
+) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client(access_token=hass_read_only_access_token)
+
+    # require_admin failures surface as result/success=False/unauthorized.
+    msg = await ws_call(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    assert msg["type"] == "result"
+    assert msg["success"] is False
+    assert msg["error"]["code"] == "unauthorized"
+
+    msg2 = await ws_call(
+        client,
+        {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": {}},
+    )
+    assert msg2["success"] is False
+    assert msg2["error"]["code"] == "unauthorized"
+
+    msg3 = await ws_call(
+        client,
+        {"type": f"{DOMAIN}/apply_draft", "entry_id": ENTRY_ID, "expected_revision": 0},
+    )
+    assert msg3["success"] is False
+    assert msg3["error"]["code"] == "unauthorized"
+
+    # Every remaining command is admin-gated too (reads and writes alike).
+    other_payloads = [
+        {"type": f"{DOMAIN}/get_state", "entry_id": ENTRY_ID},
+        {"type": f"{DOMAIN}/discard_draft", "entry_id": ENTRY_ID},
+        {"type": f"{DOMAIN}/preview_current", "entry_id": ENTRY_ID},
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "manual",
+            "job_id": "job_admin",
+            "snapshots": [],
+            "config": "active",
+        },
+        {"type": f"{DOMAIN}/cancel_simulation", "entry_id": ENTRY_ID, "job_id": "job_admin"},
+        {"type": f"{DOMAIN}/reload_integration", "entry_id": ENTRY_ID},
+    ]
+    for payload in other_payloads:
+        denied = await ws_call(client, payload)
+        assert denied["success"] is False, payload
+        assert denied["error"]["code"] == "unauthorized", payload
+
+
+def _manual_snapshots() -> list[dict]:
+    base = datetime(2026, 6, 21, 11, 30, tzinfo=UTC)
+    snapshots = []
+    for offset_hours in (0, 1, 2):
+        taken = base + timedelta(hours=offset_hours)
+
+        def reading(value, source, at=taken):
+            return {"value": value, "source": source, "observed_at": at.isoformat()}
+
+        snapshots.append(
+            {
+                "taken_at": taken.isoformat(),
+                "readings": {
+                    "ghi": reading(800.0, "measured"),
+                    "dhi": reading(100.0, "measured"),
+                    "temp_outdoor": reading(20.0, "measured"),
+                    "wind_kmh": reading(5.0, "measured"),
+                    "gust_kmh": reading(10.0, "measured"),
+                    "forecast_1h": reading(22.0, "forecast"),
+                    "forecast_2h": reading(23.0, "forecast"),
+                    "daily_high": reading(25.0, "forecast"),
+                    "daily_high_peak_at": reading(taken.timestamp() + 3600.0, "forecast"),
+                    "weather_warning": reading(0.0, "external"),
+                    "maintenance": reading(0.0, "external"),
+                    "indoor_temp:w1": reading(24.0, "measured"),
+                },
+            }
+        )
+    return snapshots
+
+
+async def test_run_simulation_manual_diff(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    draft = draft_from_config(config_result["config"])
+    for key in ("schwelle_poa_an", "schwelle_poa_diffus", "schwelle_poa_c"):
+        draft["windows"][0][key] = 10000.0
+    saved = await ws_result(
+        client, {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": draft}
+    )
+    assert saved["saved"] is True
+
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "manual",
+            "job_id": "job_diff_1",
+            "snapshots": _manual_snapshots(),
+            "config": "draft",
+        },
+    )
+    assert result["cancelled"] is False
+    assert result["not_live_equivalent"] is True
+    shading = result["diff"]["w1"]["shading"]
+    assert shading["on_seconds_before"] == pytest.approx(3600.0)
+    assert shading["on_seconds_after"] == pytest.approx(0.0)
+    assert len(shading["intervals"]) == 1
+    interval = shading["intervals"][0]
+    assert interval["before"] == "on"
+    assert interval["after"] == "off"
+    assert interval["start"] == "2026-06-21T12:30:00+00:00"
+    assert interval["end"] == "2026-06-21T13:30:00+00:00"
+
+
+async def test_run_simulation_unsupported_source_and_too_large(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+
+    unsupported = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "recorder",
+            "job_id": "job_rec",
+            "snapshots": [],
+            "config": "active",
+        },
+    )
+    assert unsupported["error"] == "unsupported_source"
+
+    too_large = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "manual",
+            "job_id": "job_big",
+            "snapshots": [{"taken_at": "2026-06-21T11:30:00+00:00", "readings": {}}] * 5001,
+            "config": "active",
+        },
+    )
+    assert too_large["error"] == "too_large"
+
+
+async def test_cancel_simulation_unknown_and_preset_job(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+
+    unknown = await ws_result(
+        client,
+        {"type": f"{DOMAIN}/cancel_simulation", "entry_id": ENTRY_ID, "job_id": "nope"},
+    )
+    assert unknown == {"cancelled": False}
+
+    preset = threading.Event()
+    preset.set()
+    store_of(hass).setdefault("simulation_jobs", {})["job_preset"] = preset
+    cancelled_run = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "manual",
+            "job_id": "job_preset",
+            "snapshots": _manual_snapshots(),
+            "config": "active",
+        },
+    )
+    assert cancelled_run["cancelled"] is True
+
+
+async def test_reload_integration_command(hass, hass_ws_client, monkeypatch) -> None:
+    await setup_entry(hass)
+    reload_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr(hass.config_entries, "async_reload", reload_mock)
+    client = await hass_ws_client()
+    result = await ws_result(client, {"type": f"{DOMAIN}/reload_integration", "entry_id": ENTRY_ID})
+    assert result["reloaded"] is True
+    reload_mock.assert_awaited_once_with(ENTRY_ID)
+
+
+async def test_diagnostics_shape_and_coordinate_rounding(hass) -> None:
+    from custom_components.solar_window_system.diagnostics import (
+        async_get_config_entry_diagnostics,
+    )
+
+    entry = await setup_entry(hass)
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+    assert diagnostics["domain"] == DOMAIN
+    assert diagnostics["revision"] == 0
+    assert diagnostics["window_ids"] == ["w1"]
+    assert diagnostics["site"]["latitude_deg"] == pytest.approx(50.29)
+    assert diagnostics["site"]["longitude_deg"] == pytest.approx(8.87)
+    assert diagnostics["site"]["timezone_name"] == "Europe/Berlin"
+    assert diagnostics["thermal"]["w1"]["valid"] is True
+    assert diagnostics["runtime"]["confirmed"]["w1"]["shading"] is None
+    assert "last_raw_unknown" in diagnostics["runtime"]
+    encoded = json.dumps(diagnostics)
+    assert len(encoded) < 8000
+    assert "trace" not in encoded

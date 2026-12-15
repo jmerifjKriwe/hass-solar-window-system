@@ -209,3 +209,44 @@ async def test_coordinator_step_proceeds_after_restore_timeout(hass) -> None:
     result = await coordinator.async_step()
     assert isinstance(result, StepResult)
     assert coordinator.last_result is result
+
+
+async def test_coordinator_accepts_config_entry(hass) -> None:
+    from pytest_homeassistant.common import MockConfigEntry
+
+    entry = MockConfigEntry(domain=DOMAIN, entry_id="coord_entry_1")
+    entry.add_to_hass(hass)
+    coordinator = SolarCoordinator(
+        hass,
+        make_engine_config(),
+        make_snapshot_config(),
+        config_entry=entry,
+    )
+    assert coordinator.config_entry is entry
+
+
+async def test_coordinator_builder_property_and_replace_configs(hass) -> None:
+    from dataclasses import replace as _dc_replace
+
+    coordinator = make_coordinator(hass)
+    assert coordinator.builder is coordinator.snapshot_builder
+    started_before = coordinator.builder.started_at
+
+    old_window = coordinator.engine_config.windows[0]
+    new_window = _dc_replace(old_window, schwelle_poa_an=500.0)
+    new_engine = _dc_replace(coordinator.engine_config, windows=(new_window,))
+    new_snapshot = SnapshotConfig(
+        entity_ids={"ghi": "sensor.changed_ghi"},
+        indoor_entity_ids={WINDOW_ID: "sensor.indoor_changed"},
+        site=SITE,
+        started_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    coordinator.replace_configs(new_engine, new_snapshot)
+
+    assert coordinator.engine_config is new_engine
+    # Builder bindings swapped without resetting start freshness.
+    assert coordinator.builder.config.entity_ids == {"ghi": "sensor.changed_ghi"}
+    assert coordinator.builder.config.indoor_entity_ids == {WINDOW_ID: "sensor.indoor_changed"}
+    assert coordinator.builder.started_at == started_before
+    # replace_configs alone does not touch the runtime (apply calls both).
+    assert coordinator.runtime.config is not new_engine

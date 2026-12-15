@@ -40,7 +40,10 @@ class OutputChange:
 class DecisionRuntime:
     """Owns EngineState, written-output tracking and the restore barrier."""
 
-    def __init__(self, config: SystemConfig) -> None:
+    def __init__(self, config: SystemConfig, revision: int = 0) -> None:
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+            raise ValueError(f"revision must be an integer >= 0, got {revision!r}")
+        self.config_revision: int = revision
         self._config = config
         self._state = EngineState()
         self._last_written: dict[tuple[str, RuleKind], Decision] = {}
@@ -56,6 +59,43 @@ class DecisionRuntime:
     @property
     def config(self) -> SystemConfig:
         return self._config
+
+    def replace_config(self, new_config: SystemConfig, revision: int | None = None) -> None:
+        """Swap the engine config live, preserving surviving channel state.
+
+        RuleState (confirmed/candidate) and last-written tracking are kept
+        for (window, kind) keys present in both configs and dropped for
+        removed windows; new windows start fresh. The restore barrier is
+        marked complete (live-apply semantics: restored state of surviving
+        channels is authoritative, new channels need no restore).
+        ``last_raw_unknown`` is kept. ``revision``, when given, becomes the
+        new ``config_revision``; otherwise the revision is unchanged.
+        """
+        if revision is not None and (
+            isinstance(revision, bool) or not isinstance(revision, int) or revision < 0
+        ):
+            raise ValueError(f"revision must be an integer >= 0, got {revision!r}")
+        new_expected = frozenset(
+            (window.window_id, kind) for window in new_config.windows for kind in RuleKind
+        )
+        surviving_rules = {
+            key: rule_state for key, rule_state in self._state.rules.items() if key in new_expected
+        }
+        self._state = EngineState(
+            rules=surviving_rules,
+            wind_stable_since=self._state.wind_stable_since,
+            wind_stable=self._state.wind_stable,
+            last_eval_at=self._state.last_eval_at,
+        )
+        self._last_written = {
+            key: decision for key, decision in self._last_written.items() if key in new_expected
+        }
+        self._config = new_config
+        self._expected = new_expected
+        self._restored = set(new_expected)
+        self._restore_event.set()
+        if revision is not None:
+            self.config_revision = revision
 
     @property
     def state(self) -> EngineState:

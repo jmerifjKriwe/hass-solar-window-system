@@ -383,3 +383,72 @@ def test_return_from_unknown_requires_new_stability() -> None:
     assert OutputChange("w1", RuleKind.SHADING, OFF) in changes
     assert runtime.confirmed("w1", RuleKind.SHADING) is OFF
     assert runtime.last_raw_unknown is False
+
+
+def test_replace_config_preserves_surviving_state_and_last_written() -> None:
+    config = make_config("w1", "w2")
+    runtime = DecisionRuntime(config)
+    assert runtime.config_revision == 0
+
+    # w1 SHADING confirmed ON (last_written ON), w2 VENTILATE raw UNKNOWN.
+    runtime.apply_result(
+        synthetic_result(
+            config,
+            {("w1", RuleKind.SHADING): ON, ("w2", RuleKind.VENTILATE): ON},
+            raw={("w2", RuleKind.WIND_COOLING): UNKNOWN},
+        )
+    )
+    assert runtime.last_raw_unknown is True
+    assert runtime.restore_complete is False
+
+    new_config = make_config("w1", "w3")
+    runtime.replace_config(new_config, revision=7)
+
+    assert runtime.config is new_config
+    assert runtime.config_revision == 7
+    # Surviving channel state preserved, removed dropped, new channel fresh.
+    assert runtime.confirmed("w1", RuleKind.SHADING) is ON
+    assert runtime.confirmed_since("w1", RuleKind.SHADING) == DAY
+    assert ("w2", RuleKind.SHADING) not in runtime.state.rules
+    assert runtime.confirmed("w3", RuleKind.SHADING) is None
+    # Live-apply semantics: barrier complete, last_raw_unknown kept.
+    assert runtime.restore_complete is True
+    assert runtime.last_raw_unknown is True
+
+    # last_written preserved for the surviving channel: re-applying ON for
+    # w1 SHADING emits no change, while fresh w3 channels do.
+    changes = runtime.apply_result(synthetic_result(new_config, {("w1", RuleKind.SHADING): ON}))
+    assert ("w1", RuleKind.SHADING) not in {(c.window_id, c.kind) for c in changes}
+    assert ("w3", RuleKind.SHADING) in {(c.window_id, c.kind) for c in changes}
+
+    # replace_config without a revision keeps the current revision.
+    runtime.replace_config(new_config)
+    assert runtime.config_revision == 7
+
+
+def test_replace_config_drops_removed_last_written() -> None:
+    config = make_config("w1", "w2")
+    runtime = DecisionRuntime(config, revision=3)
+    assert runtime.config_revision == 3
+    runtime.apply_result(synthetic_result(config, {("w2", RuleKind.SHADING): ON}))
+
+    runtime.replace_config(make_config("w1"))
+    assert ("w2", RuleKind.SHADING) not in runtime.state.rules
+
+    # Re-adding w2 starts fresh: its ON is emitted as a new change.
+    readded = make_config("w1", "w2")
+    runtime.replace_config(readded)
+    changes = runtime.apply_result(synthetic_result(readded, {("w2", RuleKind.SHADING): ON}))
+    assert OutputChange("w2", RuleKind.SHADING, ON) in changes
+
+
+def test_replace_config_barrier_complete_is_awaitable() -> None:
+    # Sync wrapper with asyncio.run so this pure test also runs under a bare
+    # interpreter without pytest-asyncio (same pattern as the barrier test).
+    async def _run() -> None:
+        runtime = DecisionRuntime(make_config("w1", "w2"))
+        assert await runtime.wait_restored(0.02) is False
+        runtime.replace_config(make_config("w1"))
+        assert await runtime.wait_restored(0.5) is True
+
+    asyncio.run(_run())

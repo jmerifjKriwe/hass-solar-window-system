@@ -659,3 +659,50 @@ def test_builder_imports_no_rules_or_evaluate() -> None:
         assert module != "rules", module
         assert not module.endswith(".engine.engine"), module
         assert "homeassistant" not in module.split("."), module
+
+
+def test_update_bindings_preserves_started_at_and_seen() -> None:
+    states = fresh_states()
+    states["sensor.other_ghi"] = fake_state(
+        "750", reported=STARTED - timedelta(minutes=1), unit="W/m\u00b2"
+    )
+    builder = make_builder(states)
+    first = builder.build(NOW)
+    assert first.readings[KEY_GHI].quality is Quality.OK
+
+    new_entity_ids = dict(DEFAULT_ENTITY_IDS)
+    new_entity_ids[KEY_GHI] = "sensor.other_ghi"
+    builder.update_bindings(new_entity_ids, {"w1": ENTITY_INDOOR_W1})
+
+    assert builder.started_at == STARTED
+    readings = builder.build(NOW).readings
+    # The ghi key stayed "seen" across the binding swap: the pre-start
+    # reading of the new entity resolves (STALE by age) instead of MISSING.
+    assert readings[KEY_GHI].value == pytest.approx(750.0)
+    assert readings[KEY_GHI].quality is Quality.STALE
+
+
+def test_update_bindings_swaps_indoor_and_specs_semantics() -> None:
+    reported = NOW - timedelta(minutes=10)
+    states = fresh_states(
+        **{ENTITY_TEMP_OUTDOOR: fake_state("21.5", reported=reported, unit="\u00b0C")}
+    )
+    custom = SensorSpec(
+        key=KEY_TEMP_OUTDOOR,
+        unit="\u00b0C",
+        source=Source.MEASURED,
+        max_age=timedelta(minutes=5),
+        min_value=-40.0,
+        max_value=70.0,
+    )
+    builder = make_builder(states, specs={KEY_TEMP_OUTDOOR: custom})
+    assert builder.build(NOW).readings[KEY_TEMP_OUTDOOR].quality is Quality.STALE
+
+    # specs=None keeps the current custom specs.
+    builder.update_bindings(dict(DEFAULT_ENTITY_IDS), {"w1": ENTITY_INDOOR_W1})
+    assert builder.build(NOW).readings[KEY_TEMP_OUTDOOR].quality is Quality.STALE
+    assert builder.config.specs == {KEY_TEMP_OUTDOOR: custom}
+
+    # Passing specs replaces them; {} falls back to the default specs.
+    builder.update_bindings(dict(DEFAULT_ENTITY_IDS), {"w1": ENTITY_INDOOR_W1}, specs={})
+    assert builder.build(NOW).readings[KEY_TEMP_OUTDOOR].quality is Quality.OK
