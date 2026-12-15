@@ -1,4 +1,11 @@
-"""Periodic coordinator: builds snapshots and evaluates the engine (LIVE)."""
+"""Periodic coordinator: builds snapshots and evaluates the engine (LIVE).
+
+The coordinator does not own engine state: a :class:`DecisionRuntime` is
+the sole owner. Entities restore their confirmed decisions into the
+runtime during platform setup; ``async_step`` waits for that restore
+barrier (bounded by ``restore_timeout_s``) before the first evaluation so
+a restored ON is never rewritten by a premature OFF.
+"""
 
 from __future__ import annotations
 
@@ -9,25 +16,23 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .const import DEFAULT_EVAL_INTERVAL_S, DOMAIN
 from .engine.engine import EngineState, Policy, StepResult, SystemConfig, evaluate
+from .runtime import DecisionRuntime
 from .snapshot import SnapshotBuilder, SnapshotConfig
 
 _LOGGER = logging.getLogger(__name__)
 
 
 class SolarCoordinator(DataUpdateCoordinator[StepResult]):
-    """Runs one engine step per refresh and owns the engine state for now.
-
-    Entity/runtime ownership moves to DecisionRuntime in a later task; this
-    coordinator only resolves inputs, evaluates with Policy.LIVE and stores
-    the newest StepResult as ``last_result``.
-    """
+    """Runs one engine step per refresh on top of the DecisionRuntime."""
 
     def __init__(
         self,
         hass,
         engine_config: SystemConfig,
         snapshot_config: SnapshotConfig,
+        runtime: DecisionRuntime | None = None,
         update_interval: timedelta = timedelta(seconds=DEFAULT_EVAL_INTERVAL_S),
+        restore_timeout_s: float = 10.0,
     ) -> None:
         super().__init__(
             hass,
@@ -38,25 +43,34 @@ class SolarCoordinator(DataUpdateCoordinator[StepResult]):
         )
         self.engine_config = engine_config
         self.snapshot_builder = SnapshotBuilder(hass, snapshot_config)
-        self._engine_state = EngineState()
+        self.runtime = runtime if runtime is not None else DecisionRuntime(engine_config)
+        self.restore_timeout_s = restore_timeout_s
         self.last_result: StepResult | None = None
 
     @property
     def engine_state(self) -> EngineState:
-        return self._engine_state
+        """Delegates to the runtime, the sole EngineState owner."""
+        return self.runtime.state
+
+    @property
+    def state(self) -> EngineState:
+        """Alias for :attr:`engine_state` (delegates to the runtime)."""
+        return self.runtime.state
 
     async def async_step(self, now: datetime | None = None) -> StepResult:
         """Build a snapshot, evaluate it LIVE and store the new state."""
+        if not self.runtime.restore_complete:
+            await self.runtime.wait_restored(self.restore_timeout_s)
         effective_now = now if now is not None else datetime.now(UTC)
         snapshot = self.snapshot_builder.build(effective_now)
         result = evaluate(
             snapshot,
             self.engine_config,
-            self._engine_state,
+            self.runtime.state,
             effective_now,
             Policy.LIVE,
         )
-        self._engine_state = result.engine_state
+        self.runtime.apply_result(result)
         self.last_result = result
         return result
 

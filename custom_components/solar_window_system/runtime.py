@@ -1,0 +1,137 @@
+"""DecisionRuntime: sole owner of EngineState and confirmed-output tracking.
+
+The runtime holds the current :class:`EngineState`, adopts the state of
+every applied :class:`StepResult`, tracks the last decision written per
+(window, rule) so only confirmed changes are emitted, and owns the restore
+barrier: an :class:`asyncio.Event` that completes only once every
+window x rule key has been restored or explicitly marked.
+
+Restore semantics: a restored ON/OFF becomes the confirmed decision with
+``confirmed_since`` set to the restore instant and any pending candidate
+discarded. UNKNOWN is never written and never emitted as an output change;
+a confirmed decision appearing for the first time counts as a change
+unless it equals an already restored (last-written) value.
+
+This module is pure with respect to Home Assistant: no HA imports. The
+restore barrier and wait use only ``asyncio``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from datetime import datetime
+
+from .engine.engine import EngineState, StepResult, SystemConfig
+from .engine.rules import Decision, RuleKind, RuleState
+
+__all__ = ["DecisionRuntime", "OutputChange"]
+
+
+@dataclass(frozen=True, slots=True)
+class OutputChange:
+    """One confirmed decision change for a (window, rule) channel."""
+
+    window_id: str
+    kind: RuleKind
+    decision: Decision
+
+
+class DecisionRuntime:
+    """Owns EngineState, written-output tracking and the restore barrier."""
+
+    def __init__(self, config: SystemConfig) -> None:
+        self._config = config
+        self._state = EngineState()
+        self._last_written: dict[tuple[str, RuleKind], Decision] = {}
+        self._expected: frozenset[tuple[str, RuleKind]] = frozenset(
+            (window.window_id, kind) for window in config.windows for kind in RuleKind
+        )
+        self._restored: set[tuple[str, RuleKind]] = set()
+        self._restore_event = asyncio.Event()
+        if not self._expected:
+            self._restore_event.set()
+        self.last_raw_unknown: bool | None = None
+
+    @property
+    def config(self) -> SystemConfig:
+        return self._config
+
+    @property
+    def state(self) -> EngineState:
+        """The current engine state, passed to ``evaluate`` by callers."""
+        return self._state
+
+    @property
+    def restore_complete(self) -> bool:
+        """Whether every expected key has been restored or marked."""
+        return self._restore_event.is_set()
+
+    def apply_result(self, result: StepResult) -> tuple[OutputChange, ...]:
+        """Adopt ``result.engine_state`` and emit confirmed changes only."""
+        self._state = result.engine_state
+        changes: list[OutputChange] = []
+        any_raw_unknown = False
+        for window_id, window_result in result.windows.items():
+            for kind, rule_result in window_result.rules.items():
+                if rule_result.raw_decision is Decision.UNKNOWN:
+                    any_raw_unknown = True
+                decision = rule_result.decision
+                if decision is Decision.UNKNOWN:
+                    continue
+                key = (window_id, kind)
+                if self._last_written.get(key) != decision:
+                    changes.append(OutputChange(window_id, kind, decision))
+                    self._last_written[key] = decision
+        self.last_raw_unknown = any_raw_unknown
+        return tuple(changes)
+
+    def restore(self, window_id: str, kind: RuleKind, decision: Decision, at: datetime) -> None:
+        """Set a restored confirmed decision and satisfy its barrier key."""
+        if decision not in (Decision.ON, Decision.OFF):
+            raise ValueError(f"restore decision must be ON or OFF, got {decision!r}")
+        key = (window_id, kind)
+        rules = dict(self._state.rules)
+        rules[key] = RuleState(
+            confirmed=decision,
+            confirmed_since=at,
+            candidate=None,
+            candidate_since=None,
+        )
+        self._state = EngineState(
+            rules=rules,
+            wind_stable_since=self._state.wind_stable_since,
+            wind_stable=self._state.wind_stable,
+            last_eval_at=self._state.last_eval_at,
+        )
+        self._last_written[key] = decision
+        self._mark_restored(key)
+
+    def mark_restored(self, window_id: str, kind: RuleKind) -> None:
+        """Satisfy one barrier key without setting a confirmed decision."""
+        self._mark_restored((window_id, kind))
+
+    def _mark_restored(self, key: tuple[str, RuleKind]) -> None:
+        self._restored.add(key)
+        if self._expected <= self._restored:
+            self._restore_event.set()
+
+    def confirmed(self, window_id: str, kind: RuleKind) -> Decision | None:
+        """The confirmed decision for one channel, or None if never set."""
+        return self._state.rule_state(window_id, kind).confirmed
+
+    def confirmed_since(self, window_id: str, kind: RuleKind) -> datetime | None:
+        """When the current confirmed decision became confirmed, if any."""
+        return self._state.rule_state(window_id, kind).confirmed_since
+
+    async def wait_restored(self, timeout_s: float = 10.0) -> bool:
+        """Wait for the restore barrier; True if it completed in time."""
+        if self._restore_event.is_set():
+            return True
+        if timeout_s <= 0:
+            return False
+        try:
+            await asyncio.wait_for(self._restore_event.wait(), timeout=timeout_s)
+        except TimeoutError:
+            return False
+        return True

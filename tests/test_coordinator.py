@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
@@ -28,6 +29,8 @@ from custom_components.solar_window_system.engine.engine import (  # noqa: E402
 )
 from custom_components.solar_window_system.engine.model import SiteConfig  # noqa: E402
 from custom_components.solar_window_system.engine.window import WindowGeometry  # noqa: E402
+from custom_components.solar_window_system.engine.rules import RuleKind  # noqa: E402
+from custom_components.solar_window_system.runtime import DecisionRuntime  # noqa: E402
 from custom_components.solar_window_system.snapshot import SnapshotConfig  # noqa: E402
 from homeassistant.helpers.update_coordinator import UpdateFailed  # noqa: E402
 
@@ -60,15 +63,35 @@ def make_engine_config() -> SystemConfig:
     return SystemConfig(site=SITE, windows=(window,))
 
 
-def make_coordinator(hass) -> SolarCoordinator:
+def mark_all_restored(runtime: DecisionRuntime) -> None:
+    for kind in RuleKind:
+        runtime.mark_restored(WINDOW_ID, kind)
+
+
+def make_snapshot_config() -> SnapshotConfig:
     started_at = datetime.now(UTC) - timedelta(minutes=5)
-    snapshot_config = SnapshotConfig(
+    return SnapshotConfig(
         entity_ids=dict(DEFAULT_ENTITY_IDS),
         indoor_entity_ids={WINDOW_ID: "sensor.indoor_w1"},
         site=SITE,
         started_at=started_at,
     )
-    return SolarCoordinator(hass, make_engine_config(), snapshot_config)
+
+
+def make_coordinator(
+    hass, *, runtime: DecisionRuntime | None = None, restore_timeout_s: float = 10.0
+) -> SolarCoordinator:
+    coordinator = SolarCoordinator(
+        hass,
+        make_engine_config(),
+        make_snapshot_config(),
+        runtime=runtime,
+        restore_timeout_s=restore_timeout_s,
+    )
+    # Entities normally complete the restore barrier during platform setup;
+    # these step tests mark it explicitly so steps do not wait for it.
+    mark_all_restored(coordinator.runtime)
+    return coordinator
 
 
 async def set_all_states(hass) -> None:
@@ -139,3 +162,50 @@ async def test_coordinator_update_data_raises_update_failed_on_error(hass, monke
 
     with pytest.raises(UpdateFailed):
         await coordinator._async_update_data()
+
+
+async def test_coordinator_creates_runtime_when_none(hass) -> None:
+    coordinator = make_coordinator(hass)
+    assert isinstance(coordinator.runtime, DecisionRuntime)
+    assert coordinator.engine_state is coordinator.runtime.state
+
+
+async def test_coordinator_uses_supplied_runtime(hass) -> None:
+    runtime = DecisionRuntime(make_engine_config())
+    coordinator = make_coordinator(hass, runtime=runtime)
+    assert coordinator.runtime is runtime
+
+
+async def test_coordinator_step_waits_for_restore_barrier(hass) -> None:
+    waiting_runtime = DecisionRuntime(make_engine_config())
+    waiting = SolarCoordinator(
+        hass,
+        make_engine_config(),
+        make_snapshot_config(),
+        runtime=waiting_runtime,
+        restore_timeout_s=5.0,
+    )
+    await set_all_states(hass)
+
+    task = asyncio.create_task(waiting.async_step())
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    mark_all_restored(waiting_runtime)
+    result = await asyncio.wait_for(task, timeout=2.0)
+    assert isinstance(result, StepResult)
+    assert waiting.last_result is result
+
+
+async def test_coordinator_step_proceeds_after_restore_timeout(hass) -> None:
+    waiting_runtime = DecisionRuntime(make_engine_config())
+    coordinator = SolarCoordinator(
+        hass,
+        make_engine_config(),
+        make_snapshot_config(),
+        runtime=waiting_runtime,
+        restore_timeout_s=0.0,
+    )
+    await set_all_states(hass)
+    result = await coordinator.async_step()
+    assert isinstance(result, StepResult)
+    assert coordinator.last_result is result
