@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import math
-
 import pytest
 
 from custom_components.solar_window_system.engine.irradiance import PoaIrradiance, poa_irradiance
@@ -117,8 +115,11 @@ def test_overhang_shades_high_sun_more_than_low_sun() -> None:
     high_load = window_load(geometry, high_sun, high_poa, g_value=0.6)
     low_load = window_load(geometry, low_sun, low_poa, g_value=0.6)
 
-    high_expected = 1.0 - (0.5 * math.tan(math.radians(60.0))) / 1.0
-    low_expected = 1.0 - (0.5 * math.tan(math.radians(30.0))) / 1.0
+    # Hand-computed glass fractions (glass height 0.8 m, frame 0.1 m):
+    # high sun: drop = 0.5*tan(60°) = 0.866025 m, glass shaded = 0.766025 m.
+    # low sun:  drop = 0.5*tan(30°) = 0.288675 m, glass shaded = 0.188675 m.
+    high_expected = 1.0 - (0.8660254037844386 - 0.1) / 0.8
+    low_expected = 1.0 - (0.28867513459481287 - 0.1) / 0.8
     assert high_load.visible is True
     assert low_load.visible is True
     assert high_load.shading_factor == pytest.approx(high_expected)
@@ -140,9 +141,46 @@ def test_overhang_offset_reduces_shading_and_clamps() -> None:
     offset_load = window_load(offset_geometry, sun, poa, g_value=0.6)
     full_load = window_load(full_geometry, sun, poa, g_value=0.6)
 
-    expected = 1.0 - max(0.0, 0.5 * math.tan(math.radians(60.0)) - 0.2) / 1.0
+    # Hand-computed: drop = 0.5*tan(60°) - 0.2 = 0.666025 m from the outer top
+    # edge; frame absorbs 0.1 m, leaving 0.566025 m of the 0.8 m glass shaded.
+    expected = 1.0 - (0.8660254037844386 - 0.2 - 0.1) / 0.8
     assert offset_load.shading_factor == pytest.approx(expected)
+    # The 1.0 m depth at 60° drops 1.732 m over a 0.5 m opening, so the entire
+    # 0.4 m glass height is shaded.
     assert full_load.shading_factor == 0.0
+
+
+def test_overhang_frame_absorbs_shadow_and_glass_height_is_reference() -> None:
+    surface = Surface(azimuth_deg=180.0, tilt_deg=90.0)
+    high_sun = SunPosition(elevation_deg=60.0, azimuth_deg=180.0, day_of_year=172)
+    low_sun = SunPosition(elevation_deg=20.0, azimuth_deg=180.0, day_of_year=172)
+    high_poa = make_poa(high_sun, surface)
+    low_poa = make_poa(low_sun, surface)
+
+    # Frame 0.2 m, height 1.0 m -> glass height 0.6 m. Sun at 20°:
+    # drop = 0.5*tan(20°) = 0.181985 m < 0.2 m frame -> no glass shade.
+    geometry = south_geometry(
+        height_m=1.0,
+        frame_width_m=0.2,
+        shade_depth_m=0.5,
+        shade_offset_m=0.0,
+    )
+    low_load = window_load(geometry, low_sun, low_poa, g_value=0.6)
+    assert low_load.shading_factor == 1.0
+    assert low_load.beam_wm2 == pytest.approx(low_poa.beam_wm2)
+
+    # Sun at 60° with a 0.25 m overhang: drop = 0.25*tan(60°) = 0.433013 m;
+    # frame absorbs 0.2 m, leaving 0.233013 m of the 0.6 m glass shaded.
+    partial_geometry = south_geometry(
+        height_m=1.0,
+        frame_width_m=0.2,
+        shade_depth_m=0.25,
+        shade_offset_m=0.0,
+    )
+    partial_load = window_load(partial_geometry, high_sun, high_poa, g_value=0.6)
+    expected_partial = 1.0 - (0.4330127018922193 - 0.2) / 0.6
+    assert partial_load.shading_factor == pytest.approx(expected_partial)
+    assert partial_load.beam_wm2 == pytest.approx(high_poa.beam_wm2 * expected_partial)
 
 
 def test_diffuse_passes_unscaled_through_overhang_shading() -> None:

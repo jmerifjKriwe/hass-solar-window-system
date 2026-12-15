@@ -215,17 +215,17 @@ def test_elevation_exactly_three_degrees_uses_normal_path() -> None:
     assert poa.total_wm2 is not None
 
 
-def test_night_with_zero_ghi_is_known_zero() -> None:
+def test_night_with_zero_ghi_uses_low_sun_guard() -> None:
     night_sun = SunPosition(elevation_deg=-20.0, azimuth_deg=0.0, day_of_year=355)
     south = Surface(azimuth_deg=180.0, tilt_deg=90.0)
 
     poa = poa_irradiance(ghi=0.0, dhi=None, sun=night_sun, surface=south)
 
-    assert poa.low_sun is False
-    assert poa.beam_wm2 == 0.0
+    assert poa.low_sun is True
+    assert poa.beam_wm2 is None
     assert poa.sky_diffuse_wm2 == 0.0
     assert poa.ground_reflected_wm2 == 0.0
-    assert poa.total_wm2 == 0.0
+    assert poa.total_wm2 is None
 
 
 def test_below_horizon_with_positive_ghi_uses_low_sun_guard() -> None:

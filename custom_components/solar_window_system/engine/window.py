@@ -5,11 +5,14 @@ and its incidence angle on the window plane is below 90 degrees. Legacy
 azimuth/elevation leeway factors are not part of this model.
 
 Overhang shading models a top overhang only, via the vertical profile angle:
-`tan(profile) = tan(elevation) / cos(sun_azimuth - window_azimuth)`. The
-overhang drops `shade_depth_m * tan(profile)` down the window; subtracting
-`shade_offset_m` gives the portion of the geometry height that is shaded.
-Shading scales only the beam component. Diffuse irradiation passes through
-unscaled (the legacy 0.7 + 0.3 factor is deliberately dropped).
+`tan(profile) = tan(elevation) / cos(sun_azimuth - window_azimuth)`. Shadow
+drop is measured from the outer top edge of the opening:
+`shadow_drop = shade_depth_m * tan(profile) - shade_offset_m`. The top frame
+absorbs the first `frame_width_m` of that drop; the remainder shades the glass
+over `glass_height = height_m - 2 * frame_width_m`. The shading factor is the
+unshaded fraction of the glass, so it applies consistently to the per-m² glass
+beam load. Shading scales only the beam component. Diffuse irradiation passes
+through unscaled (the legacy 0.7 + 0.3 factor is deliberately dropped).
 
 Limitations of v1: side reveals, balconies and external obstacles (neighbouring
 buildings, trees, terrain) are NOT modeled. An optional real horizon mask can
@@ -98,11 +101,13 @@ def _overhang_shading_factor(geometry: WindowGeometry, sun: SunPosition, visible
     if cos_relative <= 0.0:
         return 1.0
     tan_profile = math.tan(math.radians(sun.elevation_deg)) / cos_relative
+    # shadow_drop is measured from the outer top edge of the opening.
     shadow_drop = geometry.shade_depth_m * tan_profile - geometry.shade_offset_m
     if shadow_drop <= 0.0:
         return 1.0
-    shaded_fraction = min(1.0, shadow_drop / geometry.height_m)
-    return max(0.0, 1.0 - shaded_fraction)
+    glass_height = geometry.height_m - 2.0 * geometry.frame_width_m
+    shaded_glass = min(glass_height, max(0.0, shadow_drop - geometry.frame_width_m))
+    return 1.0 - shaded_glass / glass_height
 
 
 def window_load(

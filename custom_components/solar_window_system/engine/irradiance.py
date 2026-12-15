@@ -16,10 +16,11 @@ irradiance into the irradiance incident on a tilted surface:
   from a near-horizontal denominator. `low_sun` is set, beam and total are
   `None` (unknown, not zero), and sky diffuse falls back to the isotropic guard
   `dhi * (1 + cos(tilt)) / 2`.
-- Night is pinned as the known-zero case `sun.elevation_deg <= 0` with
-  `ghi == 0`: beam, sky and total are 0 W/m² and `low_sun` is False. A
-  below-horizon position with positive GHI is invalid data in spirit but still
-  follows the low-sun guard path rather than dividing by zero.
+- Night (`elevation_deg <= 0`) is still below 3 degrees and uses the same
+  low-sun guard: `low_sun` is True and beam/total stay `None`. With `ghi == 0`
+  the sky and ground diffuse terms are 0 W/m², but the direct component is
+  unknown rather than 0. A below-horizon position with positive GHI follows
+  the same guard path rather than dividing by zero.
 """
 
 from __future__ import annotations
@@ -139,17 +140,6 @@ def poa_irradiance(
     elevation_deg = sun.elevation_deg
     tilt_rad = math.radians(surface.tilt_deg)
     ground_reflected = ghi * albedo * (1.0 - math.cos(tilt_rad)) / 2.0
-
-    # Night: no solar source and zero measured GHI is a known zero, not an
-    # uncertain low-sun reconstruction. With ghi == 0, dhi is necessarily 0.
-    if elevation_deg <= 0.0 and ghi == 0.0:
-        return PoaIrradiance(
-            beam_wm2=0.0,
-            sky_diffuse_wm2=0.0,
-            ground_reflected_wm2=ground_reflected,
-            total_wm2=0.0,
-            low_sun=False,
-        )
 
     dni_extra = _extraterrestrial_normal_wm2(sun.day_of_year)
 
