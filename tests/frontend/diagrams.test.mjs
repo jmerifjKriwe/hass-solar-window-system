@@ -244,3 +244,64 @@ describe("simulation-view comparison", () => {
     assert.equal(model.intervals[0].before, "off");
   });
 });
+
+
+describe("fix round 1 regressions", () => {
+  test("I2: mode-less trace renders as alternatives with no UND connector", () => {
+    const trace = {
+      decision: "off",
+      raw_decision: "off",
+      mode: null,
+      reason: "heat_release",
+      conditions: [
+        { key: "poa_total", state: "FALSE", value: 90.0, threshold: 300.0 },
+        { key: "poa_diffuse", state: "FALSE", value: 80.0, threshold: 1000.0 },
+        { key: "indoor_ok", state: "TRUE", value: 22.0, threshold: null },
+      ],
+    };
+    const model = buildRuleDiagram(trace, WINDOW);
+    assert.equal(model.mode, null);
+    assert.notEqual(model.connector, "UND");
+    const svg = renderRuleDiagram(model);
+    assert.equal(svg.includes("UND"), false);
+    assert.match(svg, /Alternativen/);
+    // Steps are still shown as a neutral list.
+    assert.equal(model.steps.length, 3);
+    assert.match(svg, /poa_total/);
+  });
+
+  test("I2: mode trace keeps the UND connector", () => {
+    const model = buildRuleDiagram(RULE_TRACE, WINDOW);
+    assert.equal(model.connector, "UND");
+    const svg = renderRuleDiagram(model);
+    assert.match(svg, />UND</);
+  });
+
+  test("I3: non-consecutive changed points stay separate intervals", () => {
+    const model = buildComparisonModel({
+      points: [
+        { t: "2026-06-01T09:00:00+02:00", decision: "off", draft_decision: "on", draft_changed: true },
+        { t: "2026-06-01T10:00:00+02:00", decision: "off", draft_decision: "off", draft_changed: false },
+        { t: "2026-06-01T11:00:00+02:00", decision: "off", draft_decision: "on", draft_changed: true },
+      ],
+    });
+    assert.equal(model.intervals.length, 2);
+    assert.equal(model.intervals[0].start, "2026-06-01T09:00:00+02:00");
+    assert.equal(model.intervals[0].end, "2026-06-01T09:00:00+02:00");
+    assert.equal(model.intervals[1].start, "2026-06-01T11:00:00+02:00");
+    assert.equal(model.intervals[1].end, "2026-06-01T11:00:00+02:00");
+  });
+
+  test("I3: consecutive changed points still merge into one interval", () => {
+    const model = buildComparisonModel({
+      points: [
+        { t: "2026-06-01T09:00:00+02:00", decision: "off", draft_decision: "on", draft_changed: true },
+        { t: "2026-06-01T10:00:00+02:00", decision: "off", draft_decision: "on", draft_changed: true },
+        { t: "2026-06-01T11:00:00+02:00", decision: "on", draft_decision: "on", draft_changed: false },
+      ],
+    });
+    assert.equal(model.intervals.length, 1);
+    assert.equal(model.intervals[0].start, "2026-06-01T09:00:00+02:00");
+    assert.equal(model.intervals[0].end, "2026-06-01T10:00:00+02:00");
+  });
+});

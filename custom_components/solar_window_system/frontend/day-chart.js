@@ -55,8 +55,9 @@ function normalizePoint(raw, index) {
     index,
     t: typeof point.t === "string" ? point.t : "",
     tMs: Number.isFinite(tMs) ? tMs : null,
-    direct: firstNumber(point.beam_wm2, point.direct, point.ghi),
-    diffuse: firstNumber(point.diffuse_wm2, point.diffuse, point.dhi),
+    // POA only (I1): a null beam/diffuse is a gap even when ghi/dhi exist.
+    direct: firstNumber(point.beam_wm2, point.direct),
+    diffuse: firstNumber(point.diffuse_wm2, point.diffuse),
     ghi: numberOrNull(point.ghi),
     dhi: numberOrNull(point.dhi),
     tempOutdoor: numberOrNull(point.temp_outdoor),

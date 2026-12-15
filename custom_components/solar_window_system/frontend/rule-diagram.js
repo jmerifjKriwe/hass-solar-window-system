@@ -88,14 +88,17 @@ function formatStepValue(value) {
 
 function buildSingleRule(kind, trace) {
   const entry = isPlainObject(trace) ? trace : {};
+  const mode = entry.mode ?? null;
   return {
     kind: kind ?? entry.kind ?? entry.rule ?? null,
     decision: normalizeDecision(entry.decision),
     rawDecision: normalizeDecision(entry.raw_decision ?? entry.rawDecision),
-    mode: entry.mode ?? null,
+    mode,
     reason: entry.reason ?? null,
     reasonTextKey: entry.reason_text_key ?? entry.reasonTextKey ?? null,
-    connector: "UND",
+    // UND is only claimed for a backend mode trace (single-mode
+    // conjunction, I2); mode-less traces list alternatives neutrally.
+    connector: mode !== null ? "UND" : null,
     steps: Array.isArray(entry.conditions) ? entry.conditions.map(conditionStep) : [],
   };
 }
@@ -136,7 +139,9 @@ export function buildRuleDiagram(windowResult, config) {
 function renderSingleRule(rule, top) {
   const heading = [
     rule.kind ? String(rule.kind) : null,
-    rule.mode !== null && rule.mode !== undefined ? `Modus ${rule.mode}` : null,
+    rule.mode !== null && rule.mode !== undefined
+      ? `Modus ${rule.mode}`
+      : "Kein Modus erfüllt — Alternativen",
     rule.reason,
     `Entscheidung: ${decisionLabel(rule.decision)}`,
     `Roh: ${decisionLabel(rule.rawDecision)}`,
@@ -151,8 +156,12 @@ function renderSingleRule(rule, top) {
   let y = top + 30;
   rule.steps.forEach((step, index) => {
     if (index > 0) {
-      svg += `<text x="36" y="${y + 2}" font-size="11" font-weight="600" fill="#616161">${escapeText(rule.connector)}</text>`;
-      y += 16;
+      if (rule.connector) {
+        svg += `<text x="36" y="${y + 2}" font-size="11" font-weight="600" fill="#616161">${escapeText(rule.connector)}</text>`;
+        y += 16;
+      } else {
+        y += 8;
+      }
     }
     const fill =
       step.state === "true" ? "#e8f5e9" : step.state === "false" ? "#f5f5f5" : "#fff3e0";

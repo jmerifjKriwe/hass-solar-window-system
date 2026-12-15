@@ -210,7 +210,13 @@ class SolarWindowSystemPanel extends HTMLElement {
         ) {
           void this._loadConfig(entryId);
         }
-        this._render();
+        // I4: while editing, skip the full poll re-render so typed
+        // text/focus in the editor survive the 5s poll. The fresh
+        // state is kept in this._state; the editor refreshes via its
+        // own preview flow and renders on close/apply/discard.
+        if (!this._editing) {
+          this._render();
+        }
       },
       {
         onError: (err) => {
@@ -325,6 +331,13 @@ class SolarWindowSystemPanel extends HTMLElement {
   }
 
   _onInput(event) {
+    const textarea = event.target?.closest?.("textarea[data-import-text]");
+    if (textarea) {
+      if (this._editing) {
+        this._editing.importText = textarea.value;
+      }
+      return;
+    }
     const input = event.target?.closest?.("input[data-edit-field]");
     if (!input || !this._editing) {
       return;
@@ -678,6 +691,11 @@ class SolarWindowSystemPanel extends HTMLElement {
   }
 
   _renderError() {
+    // I4: a poll transport error must not wipe the editor either;
+    // this._error is shown in the banner once the editor closes.
+    if (this._editing) {
+      return;
+    }
     if (this._state) {
       this._render();
       return;
@@ -829,6 +847,7 @@ class SolarWindowSystemPanel extends HTMLElement {
   _render() {
     const deps = this._deps;
     const esc = deps.escapeHtml;
+    const preFocus = this._captureFocus();
     const state = this._state;
     let html = `<style>${deps.PANEL_CSS}</style>`;
 
@@ -856,6 +875,7 @@ class SolarWindowSystemPanel extends HTMLElement {
         html += this._editHtml(esc);
       }
       this.shadowRoot.innerHTML = html;
+      this._restoreFocus(preFocus);
       return;
     }
 
@@ -912,16 +932,40 @@ class SolarWindowSystemPanel extends HTMLElement {
       html += this._editHtml(esc);
     }
     this.shadowRoot.innerHTML = html;
-    this._restoreFocus();
+    this._restoreFocus(preFocus);
   }
 
-  _restoreFocus() {
-    const field = this._focusField;
-    if (!field) {
-      return;
+  _captureFocus() {
+    const active = this.shadowRoot.activeElement;
+    if (!active) {
+      return null;
     }
-    this._focusField = null;
+    if (active.matches?.("textarea[data-import-text]")) {
+      return { kind: "import" };
+    }
+    const field = active.getAttribute?.("data-edit-field");
+    return field ? { kind: "field", field } : null;
+  }
+
+  _restoreFocus(preFocus) {
+    // I4: whatever editor element was focused before the re-render
+    // (numeric field or import textarea) gets focus back afterwards,
+    // so neither a poll nor a preview refresh steals text focus.
     try {
+      if (preFocus?.kind === "import") {
+        const textarea = this.shadowRoot.querySelector("textarea[data-import-text]");
+        if (textarea) {
+          textarea.focus();
+          const len = textarea.value.length;
+          textarea.setSelectionRange?.(len, len);
+          return;
+        }
+      }
+      const field = preFocus?.kind === "field" ? preFocus.field : this._focusField;
+      if (!field) {
+        return;
+      }
+      this._focusField = null;
       const input = this.shadowRoot.querySelector(
         `input[data-edit-field="${CSS.escape(field)}"]`,
       );

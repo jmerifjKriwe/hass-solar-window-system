@@ -81,33 +81,29 @@ function intervalsFromSeries(payload) {
   if (!Array.isArray(payload?.points)) {
     return [];
   }
-  const changed = payload.points.filter((point) => {
-    if (!isPlainObject(point)) {
-      return false;
-    }
-    if (typeof point.draft_changed === "boolean") {
-      return point.draft_changed;
-    }
-    return (
-      point.draft_decision !== null &&
-      point.draft_decision !== undefined &&
-      point.draft_decision !== point.decision
-    );
-  });
   const intervals = [];
-  for (const point of changed) {
-    const last = intervals[intervals.length - 1];
+  payload.points.forEach((point, index) => {
+    if (!isPlainObject(point)) {
+      return;
+    }
+    const changed =
+      typeof point.draft_changed === "boolean"
+        ? point.draft_changed
+        : point.draft_decision !== null &&
+          point.draft_decision !== undefined &&
+          point.draft_decision !== point.decision;
+    if (!changed) {
+      return;
+    }
     const before = typeof point.decision === "string" ? point.decision : "unknown";
     const after =
       typeof point.draft_decision === "string" ? point.draft_decision : "unknown";
-    if (
-      last &&
-      last.before === before &&
-      last.after === after &&
-      last.endIndex === changed.indexOf(point) - 1
-    ) {
+    const last = intervals[intervals.length - 1];
+    // Merge only truly consecutive original points (I3): index must be
+    // the immediate successor of the interval's last point.
+    if (last && last.before === before && last.after === after && index === last.endIndex + 1) {
       last.end = String(point.t ?? "");
-      last.endIndex = changed.indexOf(point);
+      last.endIndex = index;
       last.count += 1;
     } else {
       intervals.push({
@@ -115,12 +111,12 @@ function intervalsFromSeries(payload) {
         end: String(point.t ?? ""),
         before,
         after,
-        startIndex: changed.indexOf(point),
-        endIndex: changed.indexOf(point),
+        startIndex: index,
+        endIndex: index,
         count: 1,
       });
     }
-  }
+  });
   return intervals.map(({ start, end, before, after }) => ({ start, end, before, after }));
 }
 

@@ -123,3 +123,28 @@ describe("draft preview in day chart", () => {
     assert.match(svg, re);
   });
 });
+
+
+describe("POA lines never fall back to GHI/DHI (I1)", () => {
+  test("beam_wm2 null with ghi present breaks the direct segment", () => {
+    const series = makeSeries();
+    series.points = [
+      pt(9, { beam_wm2: 100.0, diffuse_wm2: 20.0, ghi: 500.0, dhi: 50.0 }),
+      pt(10, { beam_wm2: null, diffuse_wm2: 30.0, ghi: 500.0, dhi: 50.0 }),
+      pt(11, { beam_wm2: 300.0, diffuse_wm2: null, ghi: 700.0, dhi: 60.0 }),
+      pt(12, { beam_wm2: 400.0, diffuse_wm2: 40.0, ghi: 800.0, dhi: 60.0 }),
+    ];
+    const model = buildDayChart(series, WINDOW);
+    // The null POA point is a gap: no direct segment spans index 1,
+    // even though ghi=500 is present there.
+    assert.equal(model.points[1].direct, null);
+    assert.equal(model.points[1].ghi, 500.0);
+    assert.deepEqual(model.segments.direct, [[0], [2, 3]]);
+    // Same for diffuse: dhi present but diffuse_wm2 null at index 2.
+    assert.equal(model.points[2].diffuse, null);
+    assert.equal(model.points[2].dhi, 60.0);
+    assert.deepEqual(model.segments.diffuse, [[0, 1], [3]]);
+    const svg = renderDayChart(model);
+    assert.equal((svg.match(/data-line="direct"/g) || []).length, 2);
+  });
+});
