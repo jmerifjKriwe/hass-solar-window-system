@@ -10,6 +10,16 @@ from pathlib import Path
 import pytest
 
 from custom_components.solar_window_system.engine.model import (
+    KEY_DAILY_HIGH,
+    KEY_DHI,
+    KEY_FORECAST_1H,
+    KEY_FORECAST_2H,
+    KEY_GHI,
+    KEY_GUST_KMH,
+    KEY_MAINTENANCE,
+    KEY_TEMP_OUTDOOR,
+    KEY_WEATHER_WARNING,
+    KEY_WIND_KMH,
     Quality,
     Reading,
     ResolvedReading,
@@ -17,6 +27,7 @@ from custom_components.solar_window_system.engine.model import (
     Snapshot,
     Source,
     Surface,
+    indoor_temp_key,
     resolve,
 )
 
@@ -162,6 +173,47 @@ def test_resolved_reading_preserves_source_and_timestamp() -> None:
     assert resolved.quality is Quality.OK
     assert resolved.source is Source.FORECAST
     assert resolved.observed_at == observed_at
+
+
+def test_stale_precedes_nan_and_over_clear_sky() -> None:
+    stale_at = NOW - timedelta(minutes=11)
+    spec = make_spec(clear_sky_max_factor=1.2)
+
+    stale_nan = resolve(
+        make_reading(value=math.nan, observed_at=stale_at), spec, NOW, clear_sky=900.0
+    )
+    assert stale_nan.quality is Quality.STALE
+    assert math.isnan(stale_nan.value)
+
+    stale_too_high = resolve(
+        make_reading(value=1300.0, observed_at=stale_at), spec, NOW, clear_sky=900.0
+    )
+    assert stale_too_high.quality is Quality.STALE
+    assert stale_too_high.value == 1300.0
+
+
+@pytest.mark.parametrize(
+    ("constant", "expected"),
+    [
+        (KEY_GHI, "ghi"),
+        (KEY_DHI, "dhi"),
+        (KEY_TEMP_OUTDOOR, "temp_outdoor"),
+        (KEY_WIND_KMH, "wind_kmh"),
+        (KEY_GUST_KMH, "gust_kmh"),
+        (KEY_FORECAST_1H, "forecast_1h"),
+        (KEY_FORECAST_2H, "forecast_2h"),
+        (KEY_DAILY_HIGH, "daily_high"),
+        (KEY_WEATHER_WARNING, "weather_warning"),
+        (KEY_MAINTENANCE, "maintenance"),
+    ],
+)
+def test_canonical_reading_keys(constant: str, expected: str) -> None:
+    assert constant == expected
+
+
+def test_indoor_temp_key_is_per_window() -> None:
+    assert indoor_temp_key("eg_wz_sued1") == "indoor_temp:eg_wz_sued1"
+    assert indoor_temp_key("a") != indoor_temp_key("b")
 
 
 def test_snapshot_holds_taken_at_and_readings() -> None:

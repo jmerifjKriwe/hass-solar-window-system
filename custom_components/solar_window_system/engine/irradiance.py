@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from .model import Surface
 from .solar import SunPosition, incidence_deg
 
-__all__ = ["PoaIrradiance", "poa_irradiance"]
+__all__ = ["PoaIrradiance", "clearness_index", "poa_irradiance"]
 
 SOLAR_CONSTANT_WM2 = 1366.1
 LOW_SUN_ELEVATION_DEG = 3.0
@@ -106,6 +106,32 @@ def _erbs_diffuse_horizontal_wm2(
     else:
         diffuse_fraction = 0.165
     return diffuse_fraction * ghi
+
+
+def clearness_index(ghi: float, elevation_deg: float) -> float | None:
+    """Compute the clearness index kt from GHI and sun elevation.
+
+    Spec formula (elevation >= 3 degrees):
+      kt = min(ghi / ghi_clear, 1.0)
+      ghi_clear = 1353 * 0.7 ** (am ** 0.678) * sin(el)
+      am = 1 / (sin(el) + 0.50572 * (6.07995 + el_deg) ** -1.6364)
+
+    Decisions: below 3 degrees elevation there is no kt (None, never a silent
+    default 1). GHI of exactly 0 W/m2 is a valid dark measurement and yields
+    kt 0.0 when the sun is at/above 3 degrees. Negative or non-finite GHI and
+    non-finite elevation raise ValueError; GHI above clear sky is capped at 1.0
+    per the spec formula.
+    """
+    _require_finite("ghi", ghi)
+    _require_finite("elevation_deg", elevation_deg)
+    if ghi < 0.0:
+        raise ValueError(f"ghi must be non-negative, got {ghi!r}")
+    if elevation_deg < LOW_SUN_ELEVATION_DEG:
+        return None
+    sin_el = math.sin(math.radians(elevation_deg))
+    air_mass = 1.0 / (sin_el + 0.50572 * (6.07995 + elevation_deg) ** -1.6364)
+    ghi_clear = 1353.0 * 0.7 ** (air_mass**0.678) * sin_el
+    return min(ghi / ghi_clear, 1.0)
 
 
 def poa_irradiance(

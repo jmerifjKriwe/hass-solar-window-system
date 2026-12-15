@@ -8,6 +8,26 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 
+# Canonical reading keys used by the rule engine. A mandatory input is usable
+# only when its ResolvedReading exists, quality is OK and value is not None.
+KEY_GHI = "ghi"
+KEY_DHI = "dhi"
+KEY_TEMP_OUTDOOR = "temp_outdoor"
+KEY_WIND_KMH = "wind_kmh"
+KEY_GUST_KMH = "gust_kmh"
+KEY_FORECAST_1H = "forecast_1h"
+KEY_FORECAST_2H = "forecast_2h"
+KEY_DAILY_HIGH = "daily_high"
+KEY_DAILY_HIGH_PEAK_AT = "daily_high_peak_at"
+KEY_WEATHER_WARNING = "weather_warning"
+KEY_MAINTENANCE = "maintenance"
+INDOOR_TEMP_KEY_PREFIX = "indoor_temp:"
+
+
+def indoor_temp_key(window_id: str) -> str:
+    """Return the canonical reading key for one window's indoor temperature."""
+    return f"{INDOOR_TEMP_KEY_PREFIX}{window_id}"
+
 
 class Source(StrEnum):
     """Origin of a reading."""

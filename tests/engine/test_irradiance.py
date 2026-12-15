@@ -11,6 +11,7 @@ import pytest
 
 from custom_components.solar_window_system.engine.irradiance import (
     PoaIrradiance,
+    clearness_index,
     poa_irradiance,
 )
 from custom_components.solar_window_system.engine.model import SiteConfig, Surface
@@ -268,6 +269,47 @@ def test_invalid_numeric_inputs_raise(ghi: float, dhi: float | None, albedo: flo
 
     with pytest.raises(ValueError):
         poa_irradiance(ghi=ghi, dhi=dhi, sun=sun, surface=south, albedo=albedo)
+
+
+def test_clearness_index_matches_spec_formula() -> None:
+    ghi = 800.0
+    elevation = 63.13859077041805
+    sin_el = math.sin(math.radians(elevation))
+    air_mass = 1.0 / (sin_el + 0.50572 * (6.07995 + elevation) ** -1.6364)
+    ghi_clear = 1353.0 * 0.7 ** (air_mass**0.678) * sin_el
+    expected = min(ghi / ghi_clear, 1.0)
+
+    assert clearness_index(ghi, elevation) == pytest.approx(expected)
+    assert expected < 1.0
+    assert clearness_index(2000.0, elevation) == 1.0
+
+
+def test_clearness_index_below_three_degrees_is_none() -> None:
+    assert clearness_index(500.0, 2.999) is None
+    assert clearness_index(500.0, 0.0) is None
+    assert clearness_index(500.0, -10.0) is None
+
+
+def test_clearness_index_at_three_degrees_and_zero_ghi_are_defined() -> None:
+    at_three = clearness_index(20.0, 3.0)
+    assert at_three is not None
+    assert 0.0 < at_three <= 1.0
+    assert clearness_index(0.0, 45.0) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("ghi", "elevation"),
+    [
+        (-1.0, 45.0),
+        (float("nan"), 45.0),
+        (float("inf"), 45.0),
+        (100.0, float("nan")),
+        (100.0, float("inf")),
+    ],
+)
+def test_clearness_index_rejects_non_finite_or_negative(ghi: float, elevation: float) -> None:
+    with pytest.raises(ValueError):
+        clearness_index(ghi, elevation)
 
 
 def test_non_finite_angles_raise() -> None:
