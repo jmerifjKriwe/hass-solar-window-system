@@ -14,6 +14,16 @@ flow; nothing is activated automatically and the input file is never
 modified. Old ``azimuth_leeway_*`` / ``elevation_*`` values steer nothing in
 the new engine and are carried only in ``legacy_reference``.
 
+Save-draft merge contract (required): the subset above is NOT a complete
+``save_draft`` draft and must not be pasted verbatim -- ``parse_entry_data``
+(called directly by ``handle_save_draft``) rejects it fail-closed (unknown
+fields ``legacy_reference``/``source``; also ``name``, ``site`` and
+``engine`` are absent, and an importer cannot invent the real site). Before
+``save_draft``, the panel merge path (future panel task) must: strip
+``legacy_reference`` and ``source``, and inject ``name``/``site``/``engine``
+(plus default ``entity_ids``/``thermal``) from the current config. Only
+after that merge does ``parse_entry_data`` accept the draft.
+
 CLI: ``python scripts/import_legacy_sun.py <path> [--output FILE]``
 Exit 0 on success, 2 with a message on stderr for parse/validation errors
 or a missing file.
@@ -331,7 +341,18 @@ def parse_legacy_windows(
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point: ``import_legacy_sun.py <path> [--output FILE]``."""
     parser = argparse.ArgumentParser(
-        description="Import legacy FENSTER windows from a sun.yaml file as a JSON draft."
+        description=(
+            "Import legacy FENSTER windows from a sun.yaml file as a JSON draft "
+            "(subset: windows/indoor_entity_ids/legacy_reference/source)."
+        ),
+        epilog=(
+            "Output is a subset draft, not a complete save_draft payload: "
+            "verbatim output is rejected fail-closed (unknown fields "
+            "legacy_reference/source, missing name/site/engine). Before "
+            "save_draft, merge it into the current config (panel task): "
+            "strip legacy_reference/source and inject name/site/engine plus "
+            "default entity_ids/thermal from the current config."
+        ),
     )
     parser.add_argument("path", help="legacy sun.yaml file to read (UTF-8, read-only)")
     parser.add_argument("--output", help="write JSON here instead of stdout")

@@ -12,7 +12,11 @@ from pathlib import Path
 
 import pytest
 
-from custom_components.solar_window_system.config import parse_entry_data
+from custom_components.solar_window_system.config import (
+    ConfigError,
+    initial_entry_data,
+    parse_entry_data,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "import_legacy_sun.py"
@@ -227,6 +231,60 @@ def test_output_windows_pass_config_validation() -> None:
     by_id = {w.window_id: w for w in parsed.engine_config.windows}
     assert by_id["og_kind1_sued"].schutzraum is True
     assert by_id["eg_atelier_sued"].schutzraum is False
+
+
+def _run_cli_json(capsys, monkeypatch) -> dict:
+    """Run the real CLI on the fixture and return its parsed JSON output."""
+    monkeypatch.setattr(imp, "EXPECTED_WINDOW_IDS", FIXTURE_IDS)
+    assert imp.main([str(FIXTURE)]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def _merge_for_save_draft(cli_json: dict) -> dict:
+    """Simulate the documented panel merge path before save_draft.
+
+    Starts from the FULL CLI JSON, strips legacy_reference/source, and
+    injects name/site/engine plus default entity_ids/thermal from a
+    minimal valid entry stub (initial_entry_data defaults).
+    """
+    stub = initial_entry_data(
+        "Solar Window System",
+        latitude_deg=50.29123,
+        longitude_deg=8.87123,
+        elevation_m=123.0,
+        timezone_name="Europe/Berlin",
+    )
+    merged = {
+        key: value for key, value in cli_json.items() if key not in ("legacy_reference", "source")
+    }
+    for key in ("name", "site", "engine", "entity_ids", "thermal"):
+        merged[key] = stub[key]
+    return merged
+
+
+def test_cli_json_merged_for_save_draft_accepted(capsys, monkeypatch) -> None:
+    cli_json = _run_cli_json(capsys, monkeypatch)
+    # Full CLI subset, incl. the fields the merge must strip.
+    assert set(cli_json) == {"windows", "indoor_entity_ids", "legacy_reference", "source"}
+    merged = _merge_for_save_draft(cli_json)
+    assert "legacy_reference" not in merged
+    assert "source" not in merged
+    # handle_save_draft calls parse_entry_data(msg["draft"]) directly.
+    parsed = parse_entry_data(merged)
+    assert set(parsed.window_ids) == set(FIXTURE_IDS)
+    by_id = {w.window_id: w for w in parsed.engine_config.windows}
+    assert by_id["og_kind1_sued"].schutzraum is True
+    assert parsed.snapshot_config.indoor_entity_ids["eg_flur_ost"] == (
+        "sensor.innentemperatur_erdgeschoss_durchschnitt"
+    )
+
+
+def test_cli_json_verbatim_rejected_fail_closed(capsys, monkeypatch) -> None:
+    cli_json = _run_cli_json(capsys, monkeypatch)
+    with pytest.raises(ConfigError) as exc:
+        parse_entry_data(cli_json)
+    assert "unknown field" in str(exc.value)
+    assert "legacy_reference" in str(exc.value)
 
 
 def test_no_bare_eval_in_script() -> None:
