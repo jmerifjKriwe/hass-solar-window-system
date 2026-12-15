@@ -490,6 +490,13 @@ async def test_run_simulation_manual_diff(hass, hass_ws_client) -> None:
     )
     assert result["cancelled"] is False
     assert result["not_live_equivalent"] is True
+    assert result["artificial"] is True
+    assert result["source"] == "manual"
+    assert result["points"] == 3
+    assert result["runs"]["active"]["w1"]["shading"]["on_hours"] == pytest.approx(1.0)
+    assert result["runs"]["draft"]["w1"]["shading"]["on_hours"] == pytest.approx(0.0)
+    assert result["source_mix"]["MEASURED"] == 18
+    assert result["warnings"] == []
     shading = result["diff"]["w1"]["shading"]
     assert shading["on_seconds_before"] == pytest.approx(3600.0)
     assert shading["on_seconds_after"] == pytest.approx(0.0)
@@ -510,7 +517,7 @@ async def test_run_simulation_unsupported_source_and_too_large(hass, hass_ws_cli
         {
             "type": f"{DOMAIN}/run_simulation",
             "entry_id": ENTRY_ID,
-            "source": "recorder",
+            "source": "bogus",
             "job_id": "job_rec",
             "snapshots": [],
             "config": "active",
@@ -557,6 +564,379 @@ async def test_cancel_simulation_unknown_and_preset_job(hass, hass_ws_client) ->
         },
     )
     assert cancelled_run["cancelled"] is True
+
+
+def _timed_manual_snapshots(origin_name: str = "recorder", source_override: str | None = None):
+    """Wrap _manual_snapshots() Snapshot objects as TimedSnapshots."""
+    from custom_components.solar_window_system.history import LoadOrigin, TimedSnapshot
+    from custom_components.solar_window_system.websocket_api import _build_snapshots
+
+    raw = _manual_snapshots()
+    if source_override is not None:
+        raw = copy.deepcopy(raw)
+        for snap in raw:
+            for reading in snap["readings"].values():
+                reading["source"] = source_override
+    snapshots = _build_snapshots(raw)
+    origin = LoadOrigin(origin_name)
+    return tuple(
+        TimedSnapshot(at=snap.taken_at, snapshot=snap, origin=origin) for snap in snapshots
+    )
+
+
+async def _save_high_threshold_draft(hass_ws_client) -> None:
+    client = await hass_ws_client()
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    draft = draft_from_config(config_result["config"])
+    for key in ("schwelle_poa_an", "schwelle_poa_diffus", "schwelle_poa_c"):
+        draft["windows"][0][key] = 10000.0
+    saved = await ws_result(
+        client, {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": draft}
+    )
+    assert saved["saved"] is True
+
+
+async def test_run_simulation_recorder_runs_active_and_draft(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    import custom_components.solar_window_system.websocket_api as ws_api
+    from custom_components.solar_window_system.history import LoadOrigin, LoadResult
+
+    await setup_entry(hass)
+    await _save_high_threshold_draft(hass_ws_client)
+    revision_before = store_of(hass)["runtime"].config_revision
+
+    calls = {}
+
+    async def fake_load(hass_arg, snapshot_config, start, end, **kwargs):
+        calls["snapshot_config"] = snapshot_config
+        calls["start"] = start
+        calls["end"] = end
+        calls["kwargs"] = kwargs
+        return LoadResult(
+            snapshots=_timed_manual_snapshots("recorder"),
+            warnings=("test_warning",),
+            source=LoadOrigin.RECORDER,
+        )
+
+    monkeypatch.setattr(ws_api, "load_history_snapshots", fake_load)
+    client = await hass_ws_client()
+    start = datetime(2026, 6, 21, 11, 30, tzinfo=UTC)
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "recorder",
+            "job_id": "job_recorder_1",
+            "config_source": "draft",
+            "start": start.isoformat(),
+            "end": (start + timedelta(hours=3)).isoformat(),
+        },
+    )
+    assert result["cancelled"] is False
+    assert result["source"] == "recorder"
+    assert result["artificial"] is False
+    assert result["not_live_equivalent"] is True
+    assert result["warnings"] == ["test_warning"]
+    assert result["points"] == 3
+    assert result["source_mix"]["MEASURED"] == 18
+    assert result["source_mix"]["FORECAST"] == 12
+    assert result["source_mix"]["EXTERNAL"] == 6
+    assert calls["start"] == start
+    assert calls["end"] == start + timedelta(hours=3)
+    assert isinstance(calls["kwargs"].get("cancel_event"), threading.Event)
+    active_summary = result["runs"]["active"]["w1"]["shading"]
+    draft_summary = result["runs"]["draft"]["w1"]["shading"]
+    assert active_summary["on_hours"] == pytest.approx(1.0)
+    assert draft_summary["on_hours"] == pytest.approx(0.0)
+    assert 0.0 <= active_summary["unknown_share"] <= 1.0
+    shading_diff = result["diff"]["w1"]["shading"]
+    assert shading_diff["on_seconds_before"] == pytest.approx(3600.0)
+    assert shading_diff["on_seconds_after"] == pytest.approx(0.0)
+    assert len(shading_diff["intervals"]) == 1
+    interval = shading_diff["intervals"][0]
+    assert interval["before"] == "on"
+    assert interval["after"] == "off"
+    assert interval["after_reason_text_key"] is not None
+    assert str(interval["after_reason_text_key"]).startswith("reason.")
+    # Simulation must never apply the draft or bump the revision.
+    assert store_of(hass)["runtime"].config_revision == revision_before
+    after = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    assert after["draft"] is not None
+    assert after["draft"]["windows"][0]["schwelle_poa_an"] == pytest.approx(10000.0)
+    assert after["revision"] == revision_before
+
+
+async def test_run_simulation_archive_source_active_only(hass, hass_ws_client, monkeypatch) -> None:
+    import custom_components.solar_window_system.websocket_api as ws_api
+    from custom_components.solar_window_system.history import LoadOrigin, LoadResult
+
+    await setup_entry(hass)
+    calls = {}
+
+    async def fake_load(site, start, end, **kwargs):
+        from custom_components.solar_window_system.archive import parse_archive_response
+
+        calls["site"] = site
+        calls["start"] = start
+        calls["end"] = end
+        calls["kwargs"] = kwargs
+        payload = {
+            "timezone": "UTC",
+            "hourly": {
+                "time": [
+                    "2026-06-21T11:00:00+00:00",
+                    "2026-06-21T12:00:00+00:00",
+                    "2026-06-21T13:00:00+00:00",
+                ],
+                "shortwave_radiation": [800.0, 800.0, 800.0],
+                "diffuse_radiation": [100.0, 100.0, 100.0],
+                "direct_radiation": [700.0, 700.0, 700.0],
+                "temperature_2m": [20.0, 20.0, 20.0],
+                "wind_speed_10m": [5.0, 5.0, 5.0],
+                "wind_gusts_10m": [10.0, 10.0, 10.0],
+            },
+        }
+        return LoadResult(
+            snapshots=parse_archive_response(payload),
+            warnings=(),
+            source=LoadOrigin.ARCHIVE,
+        )
+
+    monkeypatch.setattr(ws_api, "load_archive_snapshots", fake_load)
+    client = await hass_ws_client()
+    start = datetime(2026, 6, 21, 11, 30, tzinfo=UTC)
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "archive",
+            "job_id": "job_archive_1",
+            "start": start.isoformat(),
+            "end": (start + timedelta(hours=3)).isoformat(),
+        },
+    )
+    assert result["cancelled"] is False
+    assert result["source"] == "archive"
+    assert result["not_live_equivalent"] is True
+    assert result["points"] == 3
+    assert result["source_mix"]["ARCHIVE"] == 15
+    assert result["runs"]["draft"] is None
+    assert result["diff"] is None
+    # Archive provides no indoor/forecast readings, so shading stays
+    # UNKNOWN (never invented): zero ON hours, full UNKNOWN share.
+    assert result["runs"]["active"]["w1"]["shading"]["on_hours"] == pytest.approx(0.0)
+    assert result["runs"]["active"]["w1"]["shading"]["unknown_share"] == pytest.approx(1.0)
+    assert calls["site"].latitude_deg == pytest.approx(50.29123)
+    assert isinstance(calls["kwargs"].get("cancel_event"), threading.Event)
+
+
+async def test_run_simulation_recorder_over_48h_carries_statistics_warning(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    import custom_components.solar_window_system.websocket_api as ws_api
+    from custom_components.solar_window_system.history import LoadOrigin, LoadResult
+
+    await setup_entry(hass)
+    calls = {}
+
+    async def fake_load(hass_arg, snapshot_config, start, end, **kwargs):
+        calls["start"] = start
+        calls["end"] = end
+        return LoadResult(
+            snapshots=_timed_manual_snapshots("statistics"),
+            warnings=("use_statistics",),
+            source=LoadOrigin.STATISTICS,
+            truncated=True,
+        )
+
+    monkeypatch.setattr(ws_api, "load_history_snapshots", fake_load)
+    client = await hass_ws_client()
+    start = datetime(2026, 6, 1, 0, 0, tzinfo=UTC)
+    end = start + timedelta(days=30)
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "recorder",
+            "job_id": "job_stats_1",
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+        },
+    )
+    assert calls["start"] == start
+    assert calls["end"] == end
+    assert "use_statistics" in result["warnings"]
+    assert result["load_source"] == "statistics"
+    assert result["resolution_limited"] is True
+    assert result["cancelled"] is False
+
+
+async def test_run_simulation_recorder_too_large_cap(hass, hass_ws_client, monkeypatch) -> None:
+    import custom_components.solar_window_system.websocket_api as ws_api
+    from custom_components.solar_window_system.history import LoadOrigin, LoadResult
+
+    await setup_entry(hass)
+    timed = _timed_manual_snapshots("recorder")
+
+    async def fake_load(hass_arg, snapshot_config, start, end, **kwargs):
+        return LoadResult(
+            snapshots=tuple([timed[0]] * 20_001),
+            warnings=(),
+            source=LoadOrigin.RECORDER,
+        )
+
+    monkeypatch.setattr(ws_api, "load_history_snapshots", fake_load)
+    client = await hass_ws_client()
+    start = datetime(2026, 6, 21, 11, 30, tzinfo=UTC)
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "recorder",
+            "job_id": "job_big_rec",
+            "start": start.isoformat(),
+            "end": (start + timedelta(hours=3)).isoformat(),
+        },
+    )
+    assert result["error"] == "too_large"
+    assert result["cancelled"] is False
+
+
+async def test_run_simulation_loader_value_error_is_result(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    import custom_components.solar_window_system.websocket_api as ws_api
+
+    await setup_entry(hass)
+
+    async def fake_load(hass_arg, snapshot_config, start, end, **kwargs):
+        raise ValueError("grid too large")
+
+    monkeypatch.setattr(ws_api, "load_history_snapshots", fake_load)
+    client = await hass_ws_client()
+    start = datetime(2026, 6, 21, 11, 30, tzinfo=UTC)
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "recorder",
+            "job_id": "job_load_err",
+            "start": start.isoformat(),
+            "end": (start + timedelta(hours=3)).isoformat(),
+        },
+    )
+    assert result["error"] == "load_failed"
+    assert "grid too large" in result["message"]
+    assert result["cancelled"] is False
+
+
+async def test_run_simulation_invalid_range_is_result(hass, hass_ws_client, monkeypatch) -> None:
+    import custom_components.solar_window_system.websocket_api as ws_api
+
+    await setup_entry(hass)
+    called = {}
+
+    async def fake_load(hass_arg, snapshot_config, start, end, **kwargs):
+        called["yes"] = True
+        raise AssertionError("loader must not be called for an inverted range")
+
+    monkeypatch.setattr(ws_api, "load_history_snapshots", fake_load)
+    client = await hass_ws_client()
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "recorder",
+            "job_id": "job_bad_range",
+            "start": "2026-06-22T00:00:00+00:00",
+            "end": "2026-06-21T00:00:00+00:00",
+        },
+    )
+    assert result["error"] == "invalid_range"
+    assert result["cancelled"] is False
+    assert called == {}
+
+
+async def test_run_simulation_cancel_during_load(hass, hass_ws_client, monkeypatch) -> None:
+    import asyncio
+
+    import custom_components.solar_window_system.websocket_api as ws_api
+    from custom_components.solar_window_system.history import CancelledLoad
+
+    await setup_entry(hass)
+    started = asyncio.Event()
+    seen = {}
+
+    async def fake_load(hass_arg, snapshot_config, start, end, **kwargs):
+        seen["cancel_event"] = kwargs.get("cancel_event")
+        started.set()
+        event = kwargs.get("cancel_event")
+        while event is None or not event.is_set():
+            await asyncio.sleep(0.01)
+        raise CancelledLoad("cancelled in loader stub")
+
+    monkeypatch.setattr(ws_api, "load_history_snapshots", fake_load)
+    client = await hass_ws_client()
+    cancel_client = await hass_ws_client()
+    start = datetime(2026, 6, 21, 11, 30, tzinfo=UTC)
+    run_task = asyncio.create_task(
+        ws_result(
+            client,
+            {
+                "type": f"{DOMAIN}/run_simulation",
+                "entry_id": ENTRY_ID,
+                "source": "recorder",
+                "job_id": "job_cancel_load",
+                "start": start.isoformat(),
+                "end": (start + timedelta(hours=3)).isoformat(),
+            },
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    cancelled = await ws_result(
+        cancel_client,
+        {"type": f"{DOMAIN}/cancel_simulation", "entry_id": ENTRY_ID, "job_id": "job_cancel_load"},
+    )
+    assert cancelled == {"cancelled": True}
+    result = await asyncio.wait_for(run_task, timeout=5)
+    assert result["cancelled"] is True
+    assert isinstance(seen.get("cancel_event"), threading.Event)
+
+
+async def test_run_simulation_recorder_no_draft_when_requested(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    import custom_components.solar_window_system.websocket_api as ws_api
+
+    await setup_entry(hass)
+
+    async def fake_load(hass_arg, snapshot_config, start, end, **kwargs):
+        raise AssertionError("loader must not be called without a draft")
+
+    monkeypatch.setattr(ws_api, "load_history_snapshots", fake_load)
+    client = await hass_ws_client()
+    start = datetime(2026, 6, 21, 11, 30, tzinfo=UTC)
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "recorder",
+            "job_id": "job_no_draft",
+            "config_source": "draft",
+            "start": start.isoformat(),
+            "end": (start + timedelta(hours=3)).isoformat(),
+        },
+    )
+    assert result["error"] == "no_draft"
+    assert result["cancelled"] is False
 
 
 async def test_reload_integration_command(hass, hass_ws_client, monkeypatch) -> None:

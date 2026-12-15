@@ -14,6 +14,7 @@ too_large, no_draft) rather than raised, so the panel can render them.
 
 from __future__ import annotations
 
+import bisect
 import copy
 import logging
 import math
@@ -52,8 +53,9 @@ from .engine.model import (
     indoor_temp_key,
     resolve,
 )
-from .engine.rules import RuleKind
+from .engine.rules import Decision, RuleKind
 from .engine.simulation import (
+    MAX_INTERVALS_PER_KEY,
     SimulationRun,
     adapted_config,
     diff_runs,
@@ -62,7 +64,7 @@ from .engine.simulation import (
     smallest_debounce_delay,
 )
 from .engine.solar import sun_position
-from .history import load_history_snapshots
+from .history import CancelledLoad, load_history_snapshots
 from .runtime import DecisionRuntime
 from .snapshot import DEFAULT_SPECS, INDOOR_TEMP_TEMPLATE_KEY
 
@@ -70,6 +72,7 @@ _LOGGER = logging.getLogger(__name__)
 
 _REGISTERED_KEY = "_websocket_registered"
 MAX_SNAPSHOTS = 5000
+MAX_RECORDER_SNAPSHOTS = 20_000
 _CHUNK_SIZE = 200
 
 
@@ -631,6 +634,163 @@ def _run_chunked(snapshots, config, cancel_event: threading.Event) -> Simulation
     )
 
 
+def _source_mix(snapshots) -> dict[str, int]:
+    """Count OK-quality readings actually consumable by the engine, per source.
+
+    Keys are the upper-case Source names (MEASURED/ARCHIVE/FORECAST/
+    EXTERNAL/MODEL), always present. STALE/MISSING/INVALID/SUSPICIOUS
+    readings and readings without a value are not consumed, so they are
+    not counted.
+    """
+    counts = {"MEASURED": 0, "ARCHIVE": 0, "FORECAST": 0, "EXTERNAL": 0, "MODEL": 0}
+    for snapshot in snapshots:
+        for reading in snapshot.readings.values():
+            if reading.quality is Quality.OK and reading.value is not None:
+                key = str(getattr(reading.source, "value", reading.source)).upper()
+                counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def _run_trace_index(run: SimulationRun) -> dict[tuple[str, str], tuple[tuple, tuple, tuple]]:
+    """Per (window, rule-value): (times, decisions, traces) parallel tuples."""
+    collected: dict[tuple[str, str], tuple[list, list, list]] = {}
+    for taken_at, result in run.entries:
+        for window_id, window_result in result.windows.items():
+            for kind, rule_result in window_result.rules.items():
+                times, decisions, traces = collected.setdefault(
+                    (window_id, kind.value), ([], [], [])
+                )
+                trace = rule_result.trace
+                times.append(taken_at)
+                decisions.append(rule_result.decision)
+                traces.append((trace.mode, trace.code, trace.text_key))
+    return {
+        key: (tuple(times), tuple(decisions), tuple(traces))
+        for key, (times, decisions, traces) in collected.items()
+    }
+
+
+def _trace_at(index, window_id: str, rule_value: str, at):
+    """(mode, code, text_key) from the last entry at or before at, else Nones."""
+    series = index.get((window_id, rule_value))
+    if series is None:
+        return None, None, None
+    times, _decisions, traces = series
+    position = bisect.bisect_right(times, at) - 1
+    if position < 0:
+        return None, None, None
+    return traces[position]
+
+
+def _run_summary(run: SimulationRun) -> dict[str, dict[str, dict[str, Any]]]:
+    """Bounded per-(window, rule) summary computed by the backend.
+
+    on_hours sums the held durations of ON decisions (entry i holds until
+    entry i+1; the last entry contributes no duration) divided by 3600.
+    unknown_share is the duration-weighted share of UNKNOWN decisions
+    over the same held durations (count-based for a single entry, whose
+    held duration is zero). Intervals are maximal constant-decision
+    stretches capped at MAX_INTERVALS_PER_KEY, each carrying the mode /
+    reason code / reason text key of the trace at the stretch start.
+    """
+    index = _run_trace_index(run)
+    summary: dict[str, dict[str, dict[str, Any]]] = {}
+    for (window_id, rule_value), (times, decisions, traces) in sorted(index.items()):
+        on_seconds = 0.0
+        unknown_seconds = 0.0
+        total_seconds = 0.0
+        for position, decision in enumerate(decisions):
+            if position + 1 < len(times):
+                duration = (times[position + 1] - times[position]).total_seconds()
+            else:
+                duration = 0.0
+            total_seconds += duration
+            if decision is Decision.ON:
+                on_seconds += duration
+            if decision is Decision.UNKNOWN:
+                unknown_seconds += duration
+        if total_seconds > 0:
+            unknown_share = unknown_seconds / total_seconds
+        elif decisions:
+            unknown_share = sum(1 for d in decisions if d is Decision.UNKNOWN) / len(decisions)
+        else:
+            unknown_share = 0.0
+
+        intervals: list[dict[str, Any]] = []
+        stretch_start: int | None = None
+        for position, decision in enumerate(decisions):
+            if stretch_start is None:
+                stretch_start = position
+            elif decision is not decisions[stretch_start]:
+                start_pos = stretch_start
+                mode, code, text_key = traces[start_pos]
+                intervals.append(
+                    {
+                        "start": times[start_pos].isoformat(),
+                        "end": times[position].isoformat(),
+                        "decision": decisions[start_pos].value,
+                        "mode": mode,
+                        "reason": code,
+                        "reason_text_key": text_key,
+                    }
+                )
+                stretch_start = position
+        if stretch_start is not None and decisions:
+            mode, code, text_key = traces[stretch_start]
+            intervals.append(
+                {
+                    "start": times[stretch_start].isoformat(),
+                    "end": times[-1].isoformat(),
+                    "decision": decisions[stretch_start].value,
+                    "mode": mode,
+                    "reason": code,
+                    "reason_text_key": text_key,
+                }
+            )
+        summary.setdefault(window_id, {})[rule_value] = {
+            "on_hours": on_seconds / 3600.0,
+            "on_seconds": on_seconds,
+            "unknown_share": unknown_share,
+            "intervals": intervals[:MAX_INTERVALS_PER_KEY],
+            "truncated": len(intervals) > MAX_INTERVALS_PER_KEY,
+        }
+    return summary
+
+
+def _enrich_diff_intervals(diff_dict: Any, after_run: SimulationRun | None) -> Any:
+    """Add the after-run trace (mode/reason/text_key) to diff intervals."""
+    if after_run is None or not isinstance(diff_dict, dict):
+        return diff_dict
+    index = _run_trace_index(after_run)
+    for window_id, rules in diff_dict.items():
+        if not isinstance(rules, dict):
+            continue
+        for rule_value, entry in rules.items():
+            if not isinstance(entry, dict):
+                continue
+            for interval in entry.get("intervals") or []:
+                if not isinstance(interval, dict):
+                    continue
+                start_raw = interval.get("start")
+                try:
+                    start_at = _parse_dt(start_raw) if start_raw else None
+                except TypeError, ValueError:
+                    start_at = None
+                if start_at is None:
+                    mode, code, text_key = None, None, None
+                else:
+                    mode, code, text_key = _trace_at(
+                        index, str(window_id), str(rule_value), start_at
+                    )
+                interval["after_mode"] = mode
+                interval["after_reason"] = code
+                interval["after_reason_text_key"] = text_key
+                interval["mode"] = mode
+                interval["reason"] = code
+                interval["reason_text_key"] = text_key
+    return diff_dict
+
+
 @require_admin
 @websocket_command(
     {
@@ -638,20 +798,32 @@ def _run_chunked(snapshots, config, cancel_event: threading.Event) -> Simulation
         probatio.Required("entry_id"): str,
         probatio.Required("source"): str,
         probatio.Required("job_id"): str,
-        probatio.Required("snapshots"): list,
+        probatio.Optional("snapshots"): list,
         probatio.Optional("config"): probatio.Any(str, dict),
+        probatio.Optional("config_source"): str,
+        probatio.Optional("start"): str,
+        probatio.Optional("end"): str,
     }
 )
 @async_response
 async def handle_run_simulation(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
-    """Manual-source simulation: active vs draft, both from a fresh state.
+    """Run a simulation from a fresh state; never touches the live config.
 
-    config is "active", "draft" (the caller stored draft) or an inline
-    draft dict. Runs in the executor in chunks of 200 with cancellation
-    checked between chunks via the per-entry simulation_jobs registry.
-    Recorder/archive sources follow in a later task.
+    source "manual" keeps the Task 7 behaviour (snapshots list, legacy
+    config "active"/"draft"/inline dict, artificial=True). Sources
+    "recorder"/"archive" load snapshots for [start, end] through the
+    Task 8 loaders using the bindings/site of the chosen config
+    (config_source "active" (default) or "draft", the stored draft),
+    with the per-job cancel Event handed to the loader; the loader
+    itself offloads its DB/HTTP work, and the engine series run in the
+    executor in chunks of 200. When a draft exists both the active and
+    the draft engine run from fresh states and diff compares them;
+    without a draft only the active run happens (runs.draft and diff
+    are null). Snapshot loads above 20_000 points (recorder/archive)
+    return a too_large result; loader failures (grid guard, archive
+    HTTP, ...) return load_failed results -- no exception escapes.
     """
     entry_id = msg["entry_id"]
     job_id = str(msg.get("job_id", ""))
@@ -661,78 +833,278 @@ async def handle_run_simulation(
         return
 
     source = msg.get("source")
-    if source != "manual":
+    if source not in ("manual", "recorder", "archive"):
         connection.send_result(
             msg["id"],
             {"error": "unsupported_source", "source": source, "job_id": job_id, "cancelled": False},
         )
         return
 
-    raw_snapshots = msg.get("snapshots")
-    if not isinstance(raw_snapshots, list):
-        connection.send_result(msg["id"], {"error": "invalid_snapshots", "job_id": job_id})
-        return
-    if len(raw_snapshots) > MAX_SNAPSHOTS:
-        connection.send_result(msg["id"], {"error": "too_large", "job_id": job_id})
-        return
-
     jobs = store.setdefault("simulation_jobs", {})
     cancel_event = jobs.setdefault(job_id, threading.Event())
     try:
-        try:
-            snapshots = _build_snapshots(raw_snapshots)
-        except (TypeError, ValueError) as err:
+        runtime: DecisionRuntime = store["runtime"]
+        active_parsed = _current_parsed(store)
+
+        config_source_raw = msg.get("config_source")
+        legacy_config = msg.get("config")
+        inline_draft = legacy_config if isinstance(legacy_config, Mapping) else None
+        if config_source_raw is not None:
+            if config_source_raw not in ("active", "draft"):
+                connection.send_result(
+                    msg["id"],
+                    {
+                        "error": "invalid_config_source",
+                        "config_source": config_source_raw,
+                        "job_id": job_id,
+                        "cancelled": False,
+                    },
+                )
+                return
+            config_source = str(config_source_raw)
+        elif inline_draft is not None or legacy_config == "draft":
+            config_source = "draft"
+        elif legacy_config is None or legacy_config == "active":
+            config_source = "active"
+        else:
             connection.send_result(
-                msg["id"], {"error": "invalid_snapshots", "message": str(err), "job_id": job_id}
+                msg["id"], {"error": "no_draft", "job_id": job_id, "cancelled": False}
             )
             return
 
-        runtime: DecisionRuntime = store["runtime"]
-        config_choice = msg.get("config", "active")
-        if config_choice == "active":
-            draft_engine = runtime.config
-        else:
-            if isinstance(config_choice, Mapping):
-                draft_raw: Mapping[str, Any] | None = config_choice
-            elif config_choice == "draft":
-                draft_raw = _drafts(store).get(_user_id(connection))
-            else:
-                draft_raw = None
-            if not isinstance(draft_raw, Mapping):
-                connection.send_result(msg["id"], {"error": "no_draft", "job_id": job_id})
-                return
+        stored_draft = _drafts(store).get(_user_id(connection))
+        candidate_raw: Mapping[str, Any] | None = (
+            inline_draft
+            if inline_draft is not None
+            else (stored_draft if isinstance(stored_draft, Mapping) else None)
+        )
+        need_candidate = (
+            inline_draft is not None
+            or config_source == "draft"
+            or (source in ("recorder", "archive") and candidate_raw is not None)
+        )
+        candidate_parsed: ParsedConfig | None = None
+        if need_candidate and candidate_raw is not None:
             try:
-                draft_engine = parse_entry_data(draft_raw).engine_config
+                candidate_parsed = parse_entry_data(candidate_raw)
             except ConfigError as err:
                 connection.send_result(
-                    msg["id"], {"error": "invalid_config", "message": str(err), "job_id": job_id}
+                    msg["id"],
+                    {
+                        "error": "invalid_config",
+                        "message": str(err),
+                        "job_id": job_id,
+                        "cancelled": False,
+                    },
                 )
                 return
+        if config_source == "draft" and candidate_parsed is None:
+            connection.send_result(
+                msg["id"], {"error": "no_draft", "job_id": job_id, "cancelled": False}
+            )
+            return
 
-        active_engine = runtime.config
+        selected_parsed = candidate_parsed if config_source == "draft" else active_parsed
+        assert selected_parsed is not None
+
+        if source == "manual":
+            raw_snapshots = msg.get("snapshots")
+            if not isinstance(raw_snapshots, list):
+                connection.send_result(msg["id"], {"error": "invalid_snapshots", "job_id": job_id})
+                return
+            if len(raw_snapshots) > MAX_SNAPSHOTS:
+                connection.send_result(msg["id"], {"error": "too_large", "job_id": job_id})
+                return
+            try:
+                snapshots = _build_snapshots(raw_snapshots)
+            except (TypeError, ValueError) as err:
+                connection.send_result(
+                    msg["id"], {"error": "invalid_snapshots", "message": str(err), "job_id": job_id}
+                )
+                return
+            if cancel_event.is_set():
+                connection.send_result(msg["id"], {"job_id": job_id, "cancelled": True})
+                return
+            run_draft = inline_draft is not None or config_source == "draft"
+            after_engine = (
+                candidate_parsed.engine_config
+                if run_draft and candidate_parsed is not None
+                else runtime.config
+            )
+
+            def _run_both_manual():
+                before = _run_chunked(snapshots, runtime.config, cancel_event)
+                after = _run_chunked(snapshots, after_engine, cancel_event)
+                return before, after
+
+            try:
+                before_run, after_run = await hass.async_add_executor_job(_run_both_manual)
+            except _SimulationCancelledError:
+                connection.send_result(msg["id"], {"job_id": job_id, "cancelled": True})
+                return
+
+            diff_dict = _enrich_diff_intervals(
+                diff_runs(before_run, after_run).to_dict(), after_run
+            )
+            connection.send_result(
+                msg["id"],
+                {
+                    "job_id": job_id,
+                    "cancelled": False,
+                    "source": "manual",
+                    "artificial": True,
+                    "load_source": "manual",
+                    "not_live_equivalent": True,
+                    "resolution_limited": bool(
+                        before_run.resolution_limited or after_run.resolution_limited
+                    ),
+                    "warnings": [],
+                    "source_mix": _source_mix(snapshots),
+                    "points": len(snapshots),
+                    "runs": {
+                        "active": _run_summary(before_run),
+                        "draft": _run_summary(after_run) if run_draft else None,
+                    },
+                    "diff": diff_dict,
+                },
+            )
+            return
+
+        start_raw = msg.get("start")
+        end_raw = msg.get("end")
+        if not start_raw or not end_raw:
+            connection.send_result(
+                msg["id"],
+                {
+                    "error": "invalid_range",
+                    "message": "start and end are required for recorder/archive simulations",
+                    "job_id": job_id,
+                    "cancelled": False,
+                },
+            )
+            return
+        try:
+            start_dt = _parse_dt(start_raw)
+            end_dt = _parse_dt(end_raw)
+        except (TypeError, ValueError) as err:
+            connection.send_result(
+                msg["id"],
+                {
+                    "error": "invalid_range",
+                    "message": str(err),
+                    "job_id": job_id,
+                    "cancelled": False,
+                },
+            )
+            return
+        if end_dt < start_dt:
+            connection.send_result(
+                msg["id"],
+                {
+                    "error": "invalid_range",
+                    "message": "end must not be before start",
+                    "job_id": job_id,
+                    "cancelled": False,
+                },
+            )
+            return
+        if cancel_event.is_set():
+            connection.send_result(msg["id"], {"job_id": job_id, "cancelled": True})
+            return
+
+        try:
+            if source == "recorder":
+                load_result = await load_history_snapshots(
+                    hass,
+                    selected_parsed.snapshot_config,
+                    start_dt,
+                    end_dt,
+                    cancel_event=cancel_event,
+                )
+            else:
+                load_result = await load_archive_snapshots(
+                    selected_parsed.engine_config.site,
+                    start_dt,
+                    end_dt,
+                    hass=hass,
+                    cancel_event=cancel_event,
+                )
+        except CancelledLoad:
+            connection.send_result(msg["id"], {"job_id": job_id, "cancelled": True})
+            return
+        except Exception as err:  # noqa: BLE001 - domain failure becomes a result
+            _LOGGER.warning("Solar Window simulation load failed for %s: %s", entry_id, err)
+            connection.send_result(
+                msg["id"],
+                {"error": "load_failed", "message": str(err), "job_id": job_id, "cancelled": False},
+            )
+            return
+
+        if cancel_event.is_set():
+            connection.send_result(msg["id"], {"job_id": job_id, "cancelled": True})
+            return
+
+        snapshots = sorted(
+            (timed.snapshot for timed in load_result.snapshots), key=lambda snap: snap.taken_at
+        )
+        if len(snapshots) > MAX_RECORDER_SNAPSHOTS:
+            connection.send_result(
+                msg["id"],
+                {
+                    "error": "too_large",
+                    "job_id": job_id,
+                    "cancelled": False,
+                    "points": len(snapshots),
+                },
+            )
+            return
+
+        run_draft = candidate_parsed is not None
+        draft_engine = candidate_parsed.engine_config if candidate_parsed is not None else None
 
         def _run_both():
-            before = _run_chunked(snapshots, active_engine, cancel_event)
-            after = _run_chunked(snapshots, draft_engine, cancel_event)
+            before = _run_chunked(snapshots, runtime.config, cancel_event)
+            after = (
+                _run_chunked(snapshots, draft_engine, cancel_event)
+                if draft_engine is not None
+                else None
+            )
             return before, after
 
         try:
-            before_run, after_run = await hass.async_add_executor_job(_run_both)
+            active_run, draft_run = await hass.async_add_executor_job(_run_both)
         except _SimulationCancelledError:
             connection.send_result(msg["id"], {"job_id": job_id, "cancelled": True})
             return
 
-        diff = diff_runs(before_run, after_run)
+        diff_dict = (
+            _enrich_diff_intervals(diff_runs(active_run, draft_run).to_dict(), draft_run)
+            if draft_run is not None
+            else None
+        )
+        load_source = getattr(load_result.source, "value", load_result.source)
         connection.send_result(
             msg["id"],
             {
                 "job_id": job_id,
                 "cancelled": False,
+                "source": source,
+                "artificial": False,
+                "load_source": str(load_source),
                 "not_live_equivalent": True,
                 "resolution_limited": bool(
-                    before_run.resolution_limited or after_run.resolution_limited
+                    active_run.resolution_limited
+                    or (draft_run.resolution_limited if draft_run is not None else False)
+                    or getattr(load_result, "truncated", False)
                 ),
-                "diff": diff.to_dict(),
+                "warnings": list(load_result.warnings),
+                "source_mix": _source_mix(snapshots),
+                "points": len(snapshots),
+                "runs": {
+                    "active": _run_summary(active_run),
+                    "draft": _run_summary(draft_run) if draft_run is not None else None,
+                },
+                "diff": diff_dict,
             },
         )
     finally:

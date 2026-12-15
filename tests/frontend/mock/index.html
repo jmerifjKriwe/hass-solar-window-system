@@ -31,7 +31,7 @@
 <div id="panel-host"></div>
 
 <script type="module">
-import "../../../custom_components/solar_window_system/frontend/panel.js?v=mock-4";
+import "../../../custom_components/solar_window_system/frontend/panel.js?v=mock-5";
 
 const LOAD_W1 = { beam_wm2: 640.0, diffuse_wm2: 90.0, total_wm2: 730.0, total_w: 876.0, visible: true, shading_factor: 0.0, effective_area_m2: 1.2 };
 
@@ -135,6 +135,7 @@ const backend = {
   draft: null,
   revision: 7,
   errorState: false,
+  cancelledJobs: new Set(),
 };
 
 function resetBackend(scene) {
@@ -142,6 +143,7 @@ function resetBackend(scene) {
   backend.draft = null;
   backend.revision = 7;
   backend.errorState = false;
+  backend.cancelledJobs = new Set();
   if (scene === "draft") {
     const draft = structuredClone(backend.active);
     draft.windows[0].schwelle_poa_an = 150.0;
@@ -246,6 +248,120 @@ function previewCurrent(msg) {
   };
 }
 
+function simulationResult(msg) {
+  const source = msg.source;
+  let warnings = [];
+  if (source !== "manual" && msg.start && msg.end) {
+    const hours = (new Date(msg.end).getTime() - new Date(msg.start).getTime()) / 3600000;
+    if (hours > 48) {
+      warnings = ["use_statistics"];
+    }
+  }
+  const mixBySource = {
+    recorder: { MEASURED: 120, ARCHIVE: 0, FORECAST: 40, EXTERNAL: 10, MODEL: 0 },
+    archive: { MEASURED: 0, ARCHIVE: 48, FORECAST: 0, EXTERNAL: 0, MODEL: 0 },
+    manual: { MEASURED: 18, ARCHIVE: 0, FORECAST: 12, EXTERNAL: 6, MODEL: 0 },
+  };
+  const points =
+    source === "manual"
+      ? Array.isArray(msg.snapshots)
+        ? msg.snapshots.length
+        : 0
+      : source === "archive"
+        ? 48
+        : 96;
+  const activeRun = {
+    w1: {
+      shading: {
+        on_hours: 5.5,
+        on_seconds: 19800,
+        unknown_share: 0.12,
+        intervals: [
+          {
+            start: "2026-06-01T10:00:00+02:00",
+            end: "2026-06-01T12:00:00+02:00",
+            decision: "on",
+            mode: 4,
+            reason: "solar_direct",
+            reason_text_key: "reason.solar_direct",
+          },
+        ],
+        truncated: false,
+      },
+    },
+  };
+  const hasDraft = backend.draft !== null;
+  const draftRun = hasDraft
+    ? {
+        w1: {
+          shading: {
+            on_hours: 4,
+            on_seconds: 14400,
+            unknown_share: 0.2,
+            intervals: [],
+            truncated: false,
+          },
+        },
+      }
+    : null;
+  const diff = hasDraft
+    ? {
+        w1: {
+          shading: {
+            window_id: "w1",
+            rule: "shading",
+            on_seconds_before: 19800,
+            on_seconds_after: 14400,
+            truncated: false,
+            intervals: [
+              {
+                start: "2026-06-01T11:00:00+02:00",
+                end: "2026-06-01T13:00:00+02:00",
+                before: "on",
+                after: "off",
+                after_mode: 5,
+                after_reason: "heat_release",
+                after_reason_text_key: "reason.heat_release",
+                mode: 5,
+                reason: "heat_release",
+                reason_text_key: "reason.heat_release",
+              },
+            ],
+          },
+        },
+      }
+    : null;
+  return {
+    job_id: msg.job_id,
+    cancelled: false,
+    source,
+    artificial: source === "manual",
+    load_source:
+      warnings.length > 0 ? "statistics" : source === "manual" ? "manual" : source,
+    not_live_equivalent: true,
+    resolution_limited: source === "archive" || warnings.length > 0,
+    warnings,
+    source_mix: mixBySource[source] ?? mixBySource.recorder,
+    points,
+    runs: { active: activeRun, draft: draftRun },
+    diff,
+  };
+}
+
+async function runSimulationFixture(msg) {
+  const delayMs = msg.source === "manual" ? 300 : 1200;
+  const started = Date.now();
+  while (Date.now() - started < delayMs) {
+    if (backend.cancelledJobs.has(msg.job_id)) {
+      return { job_id: msg.job_id, cancelled: true };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  if (backend.cancelledJobs.has(msg.job_id)) {
+    return { job_id: msg.job_id, cancelled: true };
+  }
+  return simulationResult(msg);
+}
 let currentScene = "normal";
 const lastMsgEl = document.getElementById("last-msg");
 
@@ -314,6 +430,11 @@ const fakeHass = {
           return Promise.resolve({ reloaded: true });
         case "solar_window_system/get_day_chart":
           return Promise.resolve(dayChart(msg));
+        case "solar_window_system/run_simulation":
+          return runSimulationFixture(msg);
+        case "solar_window_system/cancel_simulation":
+          backend.cancelledJobs.add(msg.job_id);
+          return Promise.resolve({ cancelled: true });
         default:
           console.error("[mock] unexpected message shape", msg);
           return Promise.resolve({ error: "unsupported_command" });

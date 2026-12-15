@@ -13,6 +13,8 @@ export const PREVIEW_CURRENT_TYPE = "solar_window_system/preview_current";
 export const APPLY_DRAFT_TYPE = "solar_window_system/apply_draft";
 export const GET_DAY_CHART_TYPE = "solar_window_system/get_day_chart";
 export const RELOAD_INTEGRATION_TYPE = "solar_window_system/reload_integration";
+export const RUN_SIMULATION_TYPE = "solar_window_system/run_simulation";
+export const CANCEL_SIMULATION_TYPE = "solar_window_system/cancel_simulation";
 export const DEFAULT_POLL_INTERVAL_MS = 5000;
 
 /**
@@ -166,6 +168,14 @@ export function createApi(transport) {
     return send({ type: RELOAD_INTEGRATION_TYPE, entry_id: entryId });
   }
 
+  function runSimulation(requestMsg) {
+    return send(requestMsg);
+  }
+
+  function cancelSimulation(entryId, jobId) {
+    return send({ type: CANCEL_SIMULATION_TYPE, entry_id: entryId, job_id: jobId });
+  }
+
   /**
    * Poll getState every intervalMs (default 5s) while started.
    * Fetches immediately, skips ticks while a fetch is in flight, and
@@ -216,6 +226,8 @@ export function createApi(transport) {
     applyDraft,
     getDayChart,
     reloadIntegration,
+    runSimulation,
+    cancelSimulation,
     startPolling,
     stopPolling,
   };

@@ -71,6 +71,9 @@ function loadDeps() {
         renderDayChart: dayChart.renderDayChart,
         buildComparisonModel: simulationView.buildComparisonModel,
         renderComparisonHtml: simulationView.renderComparisonHtml,
+        buildSimulationRequest: simulationView.buildSimulationRequest,
+        summarizeSimulationResult: simulationView.summarizeSimulationResult,
+        renderSimulationResultHtml: simulationView.renderSimulationResultHtml,
         PANEL_CSS: styles.PANEL_CSS,
       }),
     );
@@ -116,8 +119,21 @@ class SolarWindowSystemPanel extends HTMLElement {
     this._focusField = null;
     this._debounceTimer = null;
     this._editSeq = 0;
+    this._simulation = {
+      source: "recorder",
+      configSource: "active",
+      start: `${todayLocal()}T00:00`,
+      end: `${todayLocal()}T23:59`,
+      manualText: "[]",
+      status: "idle",
+      result: null,
+      fieldErrors: {},
+      jobId: null,
+      running: false,
+    };
     this.shadowRoot.addEventListener("click", (event) => this._onClick(event));
     this.shadowRoot.addEventListener("input", (event) => this._onInput(event));
+    this.shadowRoot.addEventListener("change", (event) => this._onChange(event));
     this.shadowRoot.addEventListener("focusin", (event) => this._onFocusIn(event));
   }
 
@@ -317,6 +333,14 @@ class SolarWindowSystemPanel extends HTMLElement {
       this._applyImport();
       return;
     }
+    if (target.hasAttribute("data-sim-run")) {
+      void this._runSimulation();
+      return;
+    }
+    if (target.hasAttribute("data-sim-cancel")) {
+      void this._cancelSimulation();
+      return;
+    }
     const button = target.closest?.("button[data-window-index]");
     if (!button) {
       return;
@@ -337,6 +361,19 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (textarea) {
       if (this._editing) {
         this._editing.importText = textarea.value;
+      }
+      return;
+    }
+    const simManual = event.target?.closest?.("textarea[data-sim-manual]");
+    if (simManual && this._simulation) {
+      this._simulation.manualText = simManual.value;
+      return;
+    }
+    const simField = event.target?.closest?.("[data-sim-field]");
+    if (simField && this._simulation) {
+      const simName = simField.getAttribute("data-sim-field");
+      if (simName) {
+        this._simulation[simName] = simField.value;
       }
       return;
     }
@@ -363,6 +400,21 @@ class SolarWindowSystemPanel extends HTMLElement {
     deps.setWindowFieldValue(draftWindow, field, value);
     this._editing.error = null;
     this._scheduleRefresh();
+  }
+
+  _onChange(event) {
+    const simField = event.target?.closest?.("[data-sim-field]");
+    if (!simField || !this._simulation) {
+      return;
+    }
+    const field = simField.getAttribute("data-sim-field");
+    if (!field) {
+      return;
+    }
+    this._simulation[field] = simField.value;
+    if (field === "source") {
+      this._render();
+    }
   }
 
   _onFocusIn(event) {
@@ -647,6 +699,63 @@ class SolarWindowSystemPanel extends HTMLElement {
     void this._refreshPreview();
   }
 
+  async _runSimulation() {
+    const sim = this._simulation;
+    if (!sim || sim.running || !this._api || !this._entryId) {
+      return;
+    }
+    const jobId = `sim-${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
+    sim.jobId = jobId;
+    sim.fieldErrors = {};
+    const built = this._deps.buildSimulationRequest({
+      entryId: this._entryId,
+      jobId,
+      source: sim.source,
+      configSource: sim.configSource,
+      start: sim.start,
+      end: sim.end,
+      snapshotsText: sim.source === "manual" ? sim.manualText : undefined,
+    });
+    if (!built.ok) {
+      sim.running = false;
+      sim.status = "idle";
+      sim.result = null;
+      sim.fieldErrors = built.errors || {};
+      this._render();
+      return;
+    }
+    sim.running = true;
+    sim.status = "running";
+    sim.result = null;
+    this._render();
+    try {
+      const result = await this._api.runSimulation(built.msg);
+      sim.result = result ?? null;
+      sim.status = result?.cancelled ? "cancelled" : result?.error ? "error" : "done";
+    } catch (err) {
+      sim.result = { error: "transport_error", message: String(err?.message ?? err) };
+      sim.status = "error";
+    } finally {
+      sim.running = false;
+    }
+    if (this._state) {
+      this._render();
+    }
+  }
+
+  async _cancelSimulation() {
+    const sim = this._simulation;
+    if (!sim?.jobId || !this._api || !this._entryId) {
+      return;
+    }
+    sim.status = "cancelling";
+    this._render();
+    try {
+      await this._api.cancelSimulation(this._entryId, sim.jobId);
+    } catch {
+      // The running job settles cancelled/done via its own response.
+    }
+  }
   async _toggleDayChart(windowId) {
     if (this._dayCharts[windowId]) {
       delete this._dayCharts[windowId];
@@ -847,6 +956,76 @@ class SolarWindowSystemPanel extends HTMLElement {
     return html;
   }
 
+  _simulationHtml(esc) {
+    const deps = this._deps;
+    const sim = this._simulation;
+    const hasDraft = this._configData?.draft !== null && this._configData?.draft !== undefined;
+    const isManual = sim.source === "manual";
+    const statusText =
+      sim.status === "running"
+        ? "Läuft…"
+        : sim.status === "cancelling"
+          ? "Wird abgebrochen…"
+          : sim.status === "cancelled"
+            ? "Abgebrochen"
+            : sim.status === "done"
+              ? "Fertig"
+              : sim.status === "error"
+                ? "Fehler"
+                : "Bereit";
+    let html = `<section class="window-card sim-section">`;
+    html += `<div class="window-title">Simulation</div>`;
+    html += `<div class="edit-hint">Zeitraum-Simulation gegen den Recorder oder das Archiv, oder ein manuelles (künstliches) Szenario. Läuft immer gegen eine Kopie mit frischem Zustand – der Entwurf wird nie automatisch übernommen.</div>`;
+    const fieldErrors = Object.values(sim.fieldErrors ?? {});
+    if (fieldErrors.length > 0) {
+      html += `<div class="banner banner-error">`;
+      for (const message of fieldErrors) {
+        html += `<div>${esc(message)}</div>`;
+      }
+      html += `</div>`;
+    }
+    html += `<div class="sim-controls">`;
+    html +=
+      `<label class="edit-field">Quelle` +
+      `<select data-sim-field="source" class="oc-input">` +
+      `<option value="recorder"${sim.source === "recorder" ? " selected" : ""}>Recorder</option>` +
+      `<option value="archive"${sim.source === "archive" ? " selected" : ""}>Archiv</option>` +
+      `<option value="manual"${sim.source === "manual" ? " selected" : ""}>Manuell (künstlich)</option>` +
+      `</select></label>`;
+    const rangeDisabled = isManual ? " disabled" : "";
+    html +=
+      `<label class="edit-field">Start` +
+      `<input type="datetime-local" class="oc-input" data-sim-field="start" value="${esc(sim.start ?? "")}"${rangeDisabled}/></label>`;
+    html +=
+      `<label class="edit-field">Ende` +
+      `<input type="datetime-local" class="oc-input" data-sim-field="end" value="${esc(sim.end ?? "")}"${rangeDisabled}/></label>`;
+    html +=
+      `<label class="edit-field">Konfiguration` +
+      `<select data-sim-field="configSource" class="oc-input">` +
+      `<option value="active"${sim.configSource !== "draft" ? " selected" : ""}>Aktiv</option>` +
+      `<option value="draft"${sim.configSource === "draft" ? " selected" : ""}${hasDraft ? "" : " disabled"}>Entwurf</option>` +
+      `</select></label>`;
+    if (!hasDraft) {
+      html += `<div class="edit-hint">Kein Entwurf vorhanden – nur die aktive Konfiguration läuft.</div>`;
+    }
+    html += `</div>`;
+    if (isManual) {
+      html +=
+        `<label class="edit-field">Künstliches Szenario (JSON-Snapshots)` +
+        `<textarea class="import-text" data-sim-manual rows="6" placeholder='[{"taken_at": "2026-06-01T10:00:00+02:00", "readings": {}}]'>${esc(sim.manualText ?? "")}</textarea></label>`;
+    }
+    html +=
+      `<div class="window-actions">` +
+      `<button type="button" class="action-btn primary" data-sim-run${sim.running ? " disabled" : ""}>Simulation starten</button>` +
+      `<button type="button" class="action-btn" data-sim-cancel${sim.running ? "" : " disabled"}>Abbrechen</button>` +
+      `</div>`;
+    html += `<div class="sim-status" data-sim-status>${esc(statusText)}</div>`;
+    if (sim.result) {
+      html += deps.renderSimulationResultHtml(deps.summarizeSimulationResult(sim.result));
+    }
+    html += `</section>`;
+    return html;
+  }
   _render() {
     const deps = this._deps;
     const esc = deps.escapeHtml;
@@ -941,6 +1120,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       html += `</section>`;
     });
 
+    html += this._simulationHtml(esc);
     if (this._editing) {
       html += this._editHtml(esc);
     }
@@ -952,6 +1132,22 @@ class SolarWindowSystemPanel extends HTMLElement {
     const active = this.shadowRoot.activeElement;
     if (!active) {
       return null;
+    }
+    const simField = active.getAttribute?.("data-sim-field");
+    if (simField) {
+      return { kind: "sim-field", field: simField };
+    }
+    if (active.matches?.("textarea[data-sim-manual]")) {
+      let selectionStart = null;
+      let selectionEnd = null;
+      try {
+        selectionStart = active.selectionStart;
+        selectionEnd = active.selectionEnd;
+      } catch {
+        selectionStart = null;
+        selectionEnd = null;
+      }
+      return { kind: "sim-manual", selectionStart, selectionEnd };
     }
     if (active.matches?.("textarea[data-import-text]")) {
       let selectionStart = null;
@@ -977,6 +1173,32 @@ class SolarWindowSystemPanel extends HTMLElement {
     // fallback can steal focus on a later render (I4 hygiene).
     const deps = this._deps;
     try {
+      if (preFocus?.kind === "sim-manual") {
+        const textarea = this.shadowRoot.querySelector("textarea[data-sim-manual]");
+        if (textarea) {
+          textarea.focus();
+          try {
+            textarea.setSelectionRange(preFocus.selectionStart, preFocus.selectionEnd);
+          } catch {
+            // Selection restore is best-effort.
+          }
+        }
+        return;
+      }
+      if (preFocus?.kind === "sim-field") {
+        const el = this.shadowRoot.querySelector(
+          `[data-sim-field="${CSS.escape(preFocus.field)}"]`,
+        );
+        if (el) {
+          el.focus();
+          try {
+            el.setSelectionRange?.(el.value.length, el.value.length);
+          } catch {
+            // Selection restore is best-effort (guarded per ruling).
+          }
+        }
+        return;
+      }
       const target = deps.resolveFocusRestore(preFocus, this._focusField);
       if (!target) {
         return;

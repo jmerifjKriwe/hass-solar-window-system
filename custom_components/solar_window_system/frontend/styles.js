@@ -292,4 +292,44 @@ export const PANEL_CSS = `
   margin: 2px 0;
   padding-left: 18px;
 }
+
+.sim-controls {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 8px 14px;
+  margin: 8px 0 4px;
+}
+
+.sim-controls select,
+.sim-section select {
+  font: inherit;
+  color: inherit;
+  background: var(--card-background-color, #ffffff);
+  border: 1px solid var(--divider-color, #e0e0e0);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.sim-status {
+  color: var(--secondary-text-color, #757575);
+  margin: 8px 0;
+}
+
+.sim-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.sim-warnings {
+  margin: 4px 0;
+  padding-left: 18px;
+}
+
+.sim-source-mix,
+.sim-points {
+  color: var(--secondary-text-color, #757575);
+  margin: 4px 0;
+}
 `;

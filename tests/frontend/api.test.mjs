@@ -161,6 +161,23 @@ describe("createApi draft commands", () => {
       { type: "solar_window_system/reload_integration", entry_id: "e1" },
     ]);
   });
+  test("runSimulation sends the built request verbatim", async () => {
+    const msg = {
+      type: "solar_window_system/run_simulation",
+      entry_id: "e1",
+      job_id: "job-9",
+      source: "recorder",
+      config_source: "draft",
+      start: "2026-06-01T00:00",
+      end: "2026-06-02T00:00",
+    };
+    assert.deepEqual(await capture((a) => a.runSimulation(msg)), [msg]);
+  });
+  test("cancelSimulation sends cancel_simulation with entry and job ids", async () => {
+    assert.deepEqual(await capture((a) => a.cancelSimulation("e1", "job-9")), [
+      { type: "solar_window_system/cancel_simulation", entry_id: "e1", job_id: "job-9" },
+    ]);
+  });
 });
 
 describe("mergeImportDraft", () => {
