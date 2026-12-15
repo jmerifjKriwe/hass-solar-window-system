@@ -16,11 +16,14 @@ class SunPosition:
     """Geometric solar position without atmospheric refraction.
 
     `elevation_deg` is the elevation above the horizon and `azimuth_deg` is
-    clockwise from north.
+    clockwise from north. `day_of_year` is carried as context for the
+    extraterrestrial irradiance used by the Erbs and Hay-Davies models; it is
+    optional so synthetic positions remain constructible.
     """
 
     elevation_deg: float
     azimuth_deg: float
+    day_of_year: int | None = None
 
 
 def sun_position(site: SiteConfig, at: datetime) -> SunPosition:
@@ -99,7 +102,11 @@ def sun_position(site: SiteConfig, at: datetime) -> SunPosition:
             + 180.0
         ) % 360.0
 
-    return SunPosition(elevation_deg=elevation, azimuth_deg=azimuth)
+    return SunPosition(
+        elevation_deg=elevation,
+        azimuth_deg=azimuth,
+        day_of_year=utc.timetuple().tm_yday,
+    )
 
 
 def incidence_deg(sun: SunPosition, surface: Surface) -> float:
