@@ -8,8 +8,6 @@ import {
   resolveEntryId,
 } from "../../custom_components/solar_window_system/frontend/api.js";
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
 describe("createApi.getState", () => {
   test("sends type + entry_id shaped like the HA websocket message", async () => {
     const seen = [];
@@ -35,52 +33,142 @@ describe("createApi.getState", () => {
 });
 
 describe("polling", () => {
+  // Deterministic interval stub: capture the callback startPolling
+  // registers with setInterval and invoke it manually per tick, so
+  // no assertion depends on wall-clock timing. The stub is installed
+  // only for the duration of each test (restored in finally), and
+  // a microtask flush between ticks lets each fetch settle (the
+  // poller skips ticks while a fetch is in flight). api.js resolves
+  // setInterval/clearInterval from the global at call time, so no
+  // production change is needed.
+  async function flushMicrotasks() {
+    for (let i = 0; i < 20; i += 1) {
+      await Promise.resolve();
+    }
+  }
+
+  function installFakeInterval() {
+    const originalSetInterval = globalThis.setInterval;
+    const originalClearInterval = globalThis.clearInterval;
+    const fake = {
+      id: { fakeInterval: true },
+      callback: null,
+      intervalMs: null,
+      clearedWith: null,
+      tick() {
+        if (this.callback) {
+          this.callback();
+        }
+      },
+      restore() {
+        globalThis.setInterval = originalSetInterval;
+        globalThis.clearInterval = originalClearInterval;
+      },
+    };
+    globalThis.setInterval = (callback, ms) => {
+      fake.callback = callback;
+      fake.intervalMs = ms;
+      return fake.id;
+    };
+    globalThis.clearInterval = (timer) => {
+      fake.clearedWith = timer;
+      if (timer === fake.id) {
+        fake.callback = null;
+      }
+    };
+    return fake;
+  }
+
   test("fetches immediately, then on interval, and stops cleanly", async () => {
+    const timers = installFakeInterval();
     let calls = 0;
     const states = [];
     const api = createApi(() => {
       calls += 1;
       return Promise.resolve({ revision: calls });
     });
-    const stop = api.startPolling("entry-1", (s) => states.push(s), { intervalMs: 10 });
-    await sleep(45);
-    stop();
-    const callsAtStop = calls;
-    assert.ok(calls >= 3, `expected >=3 calls, got ${calls}`);
-    assert.ok(states.length >= 3);
-    await sleep(35);
-    assert.equal(calls, callsAtStop);
+    try {
+      const stop = api.startPolling("entry-1", (s) => states.push(s), { intervalMs: 10 });
+      assert.equal(timers.intervalMs, 10);
+      assert.equal(typeof timers.callback, "function");
+      await flushMicrotasks();
+      assert.equal(calls, 1);
+      assert.deepEqual(states, [{ revision: 1 }]);
+      timers.tick();
+      await flushMicrotasks();
+      assert.equal(calls, 2);
+      timers.tick();
+      await flushMicrotasks();
+      assert.equal(calls, 3);
+      assert.deepEqual(states, [{ revision: 1 }, { revision: 2 }, { revision: 3 }]);
+      stop();
+      assert.equal(timers.clearedWith, timers.id);
+      assert.equal(timers.callback, null);
+      await flushMicrotasks();
+      assert.equal(calls, 3);
+    } finally {
+      api.stopPolling();
+      timers.restore();
+    }
   });
 
   test("transport errors go to onError and polling continues", async () => {
+    const timers = installFakeInterval();
     let calls = 0;
     const errors = [];
+    const states = [];
     const api = createApi(() => {
       calls += 1;
       return calls < 3 ? Promise.reject(new Error("down")) : Promise.resolve({ ok: true });
     });
-    const stop = api.startPolling("entry-1", () => {}, {
-      intervalMs: 10,
-      onError: (err) => errors.push(err.message),
-    });
-    await sleep(50);
-    stop();
-    assert.ok(errors.length >= 1);
-    assert.ok(calls >= 3);
+    try {
+      const stop = api.startPolling("entry-1", (s) => states.push(s), {
+        intervalMs: 10,
+        onError: (err) => errors.push(err.message),
+      });
+      await flushMicrotasks();
+      assert.equal(calls, 1);
+      assert.deepEqual(errors, ["down"]);
+      timers.tick();
+      await flushMicrotasks();
+      assert.equal(calls, 2);
+      assert.deepEqual(errors, ["down", "down"]);
+      timers.tick();
+      await flushMicrotasks();
+      assert.equal(calls, 3);
+      assert.deepEqual(errors, ["down", "down"]);
+      assert.deepEqual(states, [{ ok: true }]);
+      stop();
+      assert.equal(timers.clearedWith, timers.id);
+    } finally {
+      api.stopPolling();
+      timers.restore();
+    }
   });
 
   test("stopPolling stops a started poll", async () => {
+    const timers = installFakeInterval();
     let calls = 0;
     const api = createApi(() => {
       calls += 1;
       return Promise.resolve({});
     });
-    api.startPolling("entry-1", () => {}, { intervalMs: 10 });
-    await sleep(25);
-    api.stopPolling();
-    const atStop = calls;
-    await sleep(25);
-    assert.equal(calls, atStop);
+    try {
+      api.startPolling("entry-1", () => {}, { intervalMs: 10 });
+      await flushMicrotasks();
+      assert.equal(calls, 1);
+      timers.tick();
+      await flushMicrotasks();
+      assert.equal(calls, 2);
+      api.stopPolling();
+      assert.equal(timers.clearedWith, timers.id);
+      assert.equal(timers.callback, null);
+      await flushMicrotasks();
+      assert.equal(calls, 2);
+    } finally {
+      api.stopPolling();
+      timers.restore();
+    }
   });
 });
 describe("resolveEntryId", () => {
