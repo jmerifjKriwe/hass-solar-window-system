@@ -1002,10 +1002,21 @@ class SolarWindowSystemPanel extends HTMLElement {
       const input = this.shadowRoot.querySelector(
         `input[data-edit-field="${CSS.escape(target.field)}"]`,
       );
-      if (input) {
-        input.focus();
-        const len = input.value.length;
-        input.setSelectionRange?.(len, len);
+      try {
+        if (input) {
+          input.focus();
+          try {
+            const len = input.value.length;
+            input.setSelectionRange?.(len, len);
+          } catch {
+            // Number inputs do not support selection in Chromium
+            // (InvalidStateError); selection is best-effort only.
+          }
+        }
+      } finally {
+        // Every exit path of this branch (restored, selection threw,
+        // or target input not found) must leave _focusField cleared,
+        // so no stale fallback can resurrect on a later render.
         this._focusField = null;
       }
     } catch {
