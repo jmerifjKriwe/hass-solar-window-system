@@ -239,22 +239,30 @@ async def test_preview_current_is_pure_and_matches_live(hass, hass_ws_client) ->
     draft = draft_from_config(config_result["config"])
 
     before = _deepcopy(runtime.state)
+    seen_before = coordinator.builder.seen
+
+    preview = await ws_result(
+        client, {"type": f"{DOMAIN}/preview_current", "entry_id": ENTRY_ID, "draft": draft}
+    )
+    assert "error" not in preview
+    # Clone-based preview: live builder seen-set and runtime state untouched
+    # (no pre-build by this test - the states set above are what a live
+    # builder build would wrongly add to the seen-set).
+    assert coordinator.builder.seen == seen_before
+    assert runtime.state == before
+    assert runtime.confirmed("w1", RuleKind.SHADING) is None
+    # Expected live decision via a throwaway clone, never the live builder.
+    clone = coordinator.builder.clone_for_config(coordinator.builder.config)
     now = datetime.now(UTC)
     expected = evaluate(
-        coordinator.builder.build(now),
+        clone.build(now),
         store["config"],
         _deepcopy(runtime.state),
         now,
         Policy.LIVE,
     )
     expected_decision = expected.windows["w1"].rules[RuleKind.SHADING].decision.value
-
-    preview = await ws_result(
-        client, {"type": f"{DOMAIN}/preview_current", "entry_id": ENTRY_ID, "draft": draft}
-    )
-    assert "error" not in preview
-    assert runtime.state == before
-    assert runtime.confirmed("w1", RuleKind.SHADING) is None
+    assert coordinator.builder.seen == seen_before
     serialized = preview["result"]
     assert serialized["windows"]["w1"]["rules"]["shading"]["decision"] == expected_decision
 
@@ -580,3 +588,123 @@ async def test_diagnostics_shape_and_coordinate_rounding(hass) -> None:
     encoded = json.dumps(diagnostics)
     assert len(encoded) < 8000
     assert "trace" not in encoded
+
+
+async def test_preview_current_honors_draft_entity_bindings(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    await _set_zero_states(hass)
+    # Live GHI entity becomes unusable; the draft repoints GHI elsewhere.
+    hass.states.async_set(
+        "sensor.weather_station_solar_radiation",
+        "unavailable",
+        {"unit_of_measurement": "W/m\u00b2"},
+    )
+    hass.states.async_set("sensor.repointed_ghi", "800", {"unit_of_measurement": "W/m\u00b2"})
+    await hass.async_block_till_done()
+    store = store_of(hass)
+    builder = store["coordinator"].builder
+    seen_before = builder.seen
+    live_ghi_binding = builder.config.entity_ids["ghi"]
+
+    client = await hass_ws_client()
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    active_draft = draft_from_config(config_result["config"])
+    repointed_draft = copy.deepcopy(active_draft)
+    repointed_draft["entity_ids"]["ghi"] = "sensor.repointed_ghi"
+
+    active_preview = await ws_result(
+        client, {"type": f"{DOMAIN}/preview_current", "entry_id": ENTRY_ID, "draft": active_draft}
+    )
+    repoint_preview = await ws_result(
+        client,
+        {"type": f"{DOMAIN}/preview_current", "entry_id": ENTRY_ID, "draft": repointed_draft},
+    )
+    # Live binding has no usable GHI (load unknown); the repointed draft
+    # resolves GHI 800 through its own binding (load present).
+    assert active_preview["result"]["windows"]["w1"]["load"] is None
+    assert repoint_preview["result"]["windows"]["w1"]["load"] is not None
+    assert builder.seen == seen_before
+    assert builder.config.entity_ids["ghi"] == live_ghi_binding
+
+
+async def test_apply_entry_write_failure_leaves_live_untouched(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    from unittest.mock import Mock
+
+    await setup_entry(hass)
+    store = store_of(hass)
+    runtime = store["runtime"]
+    old_config = runtime.config
+    old_parsed = store["parsed"]
+    monkeypatch.setattr(
+        hass.config_entries,
+        "async_update_entry",
+        Mock(side_effect=RuntimeError("disk boom")),
+    )
+
+    client = await hass_ws_client()
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    draft = draft_from_config(config_result["config"])
+    draft["windows"][0]["schwelle_poa_an"] = 500.0
+
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/apply_draft",
+            "entry_id": ENTRY_ID,
+            "expected_revision": 0,
+            "draft": draft,
+        },
+    )
+    assert result["applied"] is False
+    assert result["error"] == "persist_failed"
+    assert result["current_revision"] == 0
+    assert runtime.config is old_config
+    assert runtime.config_revision == 0
+    assert store_of(hass)["config"] is old_config
+    assert store_of(hass)["parsed"] is old_parsed
+    entry = hass.config_entries.async_get_entry(ENTRY_ID)
+    assert entry.data["revision"] == 0
+
+
+async def test_apply_replace_failure_leaves_entry_ahead_and_converges(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    from unittest.mock import Mock
+
+    entry = await setup_entry(hass)
+    store = store_of(hass)
+    runtime_before = store["runtime"]
+    monkeypatch.setattr(
+        store["coordinator"],
+        "replace_configs",
+        Mock(side_effect=RuntimeError("replace boom")),
+    )
+
+    client = await hass_ws_client()
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    draft = draft_from_config(config_result["config"])
+    draft["windows"][0]["schwelle_poa_an"] = 500.0
+
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/apply_draft",
+            "entry_id": ENTRY_ID,
+            "expected_revision": 0,
+            "draft": draft,
+        },
+    )
+    await hass.async_block_till_done()
+    assert result["applied"] is False
+    assert result["error"] == "persisted_ahead"
+    assert result["persisted_revision"] == 1
+    assert result["current_revision"] == 0
+    assert entry.data["revision"] == 1
+    # The ahead-revision update listener reloads and converges to the
+    # persisted config.
+    new_runtime = store_of(hass)["runtime"]
+    assert new_runtime is not runtime_before
+    assert new_runtime.config_revision == 1
+    assert new_runtime.config.windows[0].schwelle_poa_an == pytest.approx(500.0)

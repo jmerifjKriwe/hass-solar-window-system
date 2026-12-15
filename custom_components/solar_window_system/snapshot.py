@@ -290,6 +290,25 @@ class SnapshotBuilder:
         """The builder's current bindings/specs/site configuration."""
         return self._config
 
+    @property
+    def seen(self) -> frozenset[str]:
+        """Reading keys observed since start (start-freshness seen-set)."""
+        return frozenset(self._seen)
+
+    def clone_for_config(self, config: SnapshotConfig) -> SnapshotBuilder:
+        """Clone sharing hass and started_at, with a COPY of the seen-set.
+
+        The clone resolves through ``config`` (draft bindings/specs/site
+        for a preview); seen additions during its builds never touch this
+        builder, so a preview cannot bypass the live freshness gate. The
+        clone inherits this builder's started_at (the passed config's
+        started_at is ignored) and a copy of its seen-set.
+        """
+        cloned = SnapshotBuilder(self._hass, config)
+        cloned._started_at = self._started_at
+        cloned._seen = set(self._seen)
+        return cloned
+
     def update_bindings(
         self,
         entity_ids: Mapping[str, str | tuple[str, str | None]],

@@ -303,7 +303,12 @@ async def handle_discard_draft(
 async def handle_preview_current(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
-    """Evaluate the draft on a deep copy of the live state (pure, no writes)."""
+    """Evaluate the draft on a deep copy of the live state (pure, no writes).
+
+    The snapshot is built with a cloned builder carrying the DRAFT
+    bindings/specs/site and a copy of the live seen-set, so the live
+    builder is never touched and draft repoints take effect.
+    """
     entry_id = msg["entry_id"]
     store = _store(hass, entry_id)
     if store is None:
@@ -323,8 +328,9 @@ async def handle_preview_current(
     runtime: DecisionRuntime = store["runtime"]
     coordinator = store["coordinator"]
     builder = getattr(coordinator, "builder", None) or coordinator.snapshot_builder
+    preview_builder = builder.clone_for_config(parsed_draft.snapshot_config)
     now = dt_util.utcnow()
-    snapshot = builder.build(now)
+    snapshot = preview_builder.build(now)
     result = evaluate(
         snapshot,
         parsed_draft.engine_config,
@@ -355,12 +361,17 @@ async def handle_preview_current(
 async def handle_apply_draft(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
-    """CAS-apply a draft: replace live config without reload.
+    """CAS-apply a draft: persist first, then replace live without reload.
 
     expected_revision must equal the runtime revision; a mismatch returns a
-    revision_conflict result (not an exception). The runtime revision is
-    bumped before the entry data is written so the update listener treats
-    our own write as already applied.
+    revision_conflict result (not an exception). The entry is persisted
+    FIRST; a synchronous replace block (no await) then swaps the live
+    runtime/coordinator/store and bumps the runtime revision last, so on
+    success the update listener sees equal revisions and ignores our own
+    write. If persisting fails, the live config is untouched
+    (persist_failed). If the live replace still raises after persistence,
+    the result says persisted_ahead (entry revision > runtime revision)
+    and the update listener's ahead-revision reload converges the entry.
     """
     entry_id = msg["entry_id"]
     store = _store(hass, entry_id)
@@ -431,12 +442,52 @@ async def handle_apply_draft(
     )
     new_data = entry_data(new_parsed.name, new_parsed)
 
-    runtime.replace_config(new_parsed.engine_config, revision=new_revision)
-    store["coordinator"].replace_configs(new_parsed.engine_config, new_parsed.snapshot_config)
-    store["config"] = new_parsed.engine_config
-    store["snapshot_config"] = new_parsed.snapshot_config
-    store["parsed"] = new_parsed
-    hass.config_entries.async_update_entry(entry_obj, data=new_data)
+    try:
+        hass.config_entries.async_update_entry(entry_obj, data=new_data)
+    except Exception as err:  # noqa: BLE001 - live config untouched, report failure
+        _LOGGER.warning("Solar Window apply could not persist entry %s: %s", entry_id, err)
+        connection.send_result(
+            msg["id"],
+            {
+                "applied": False,
+                "error": "persist_failed",
+                "message": str(err),
+                "current_revision": current_revision,
+            },
+        )
+        return
+
+    # Synchronous replace block: no await between persistence and the live
+    # swap, so the update listener (fired as a task at persist time) only
+    # runs afterwards and sees equal revisions on success.
+    try:
+        runtime.replace_config(new_parsed.engine_config)
+        store["coordinator"].replace_configs(new_parsed.engine_config, new_parsed.snapshot_config)
+        store["config"] = new_parsed.engine_config
+        store["snapshot_config"] = new_parsed.snapshot_config
+        store["parsed"] = new_parsed
+        runtime.config_revision = new_revision
+    except Exception as err:  # noqa: BLE001 - persisted ahead; listener converges
+        _LOGGER.exception(
+            "Solar Window apply persisted revision %s but live replace failed for %s",
+            new_revision,
+            entry_id,
+        )
+        connection.send_result(
+            msg["id"],
+            {
+                "applied": False,
+                "error": "persisted_ahead",
+                "message": (
+                    f"Entry persisted at revision {new_revision} but the live "
+                    f"replace failed ({err}); the update listener will reload "
+                    "the integration to converge to the persisted config."
+                ),
+                "current_revision": runtime.config_revision,
+                "persisted_revision": new_revision,
+            },
+        )
+        return
     _drafts(store).pop(_user_id(connection), None)
 
     connection.send_result(

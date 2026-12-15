@@ -78,24 +78,28 @@ class DecisionRuntime:
         new_expected = frozenset(
             (window.window_id, kind) for window in new_config.windows for kind in RuleKind
         )
+        # Compute everything first, then assign: a failure while computing
+        # leaves the old live config fully intact (apply atomicity).
         surviving_rules = {
             key: rule_state for key, rule_state in self._state.rules.items() if key in new_expected
         }
-        self._state = EngineState(
+        new_state = EngineState(
             rules=surviving_rules,
             wind_stable_since=self._state.wind_stable_since,
             wind_stable=self._state.wind_stable,
             last_eval_at=self._state.last_eval_at,
         )
-        self._last_written = {
+        new_last_written = {
             key: decision for key, decision in self._last_written.items() if key in new_expected
         }
+        new_revision = self.config_revision if revision is None else revision
+        self._state = new_state
+        self._last_written = new_last_written
         self._config = new_config
         self._expected = new_expected
         self._restored = set(new_expected)
+        self.config_revision = new_revision
         self._restore_event.set()
-        if revision is not None:
-            self.config_revision = revision
 
     @property
     def state(self) -> EngineState:

@@ -706,3 +706,32 @@ def test_update_bindings_swaps_indoor_and_specs_semantics() -> None:
     # Passing specs replaces them; {} falls back to the default specs.
     builder.update_bindings(dict(DEFAULT_ENTITY_IDS), {"w1": ENTITY_INDOOR_W1}, specs={})
     assert builder.build(NOW).readings[KEY_TEMP_OUTDOOR].quality is Quality.OK
+
+
+def test_clone_for_config_shares_started_at_and_copies_seen() -> None:
+    states = fresh_states()
+    states["sensor.indoor_new"] = fake_state(
+        "25.0", reported=STARTED - timedelta(minutes=1), unit="\u00b0C"
+    )
+    builder = make_builder(states)
+    builder.build(NOW)
+    seen_before = builder.seen
+    assert seen_before
+
+    clone_config = SnapshotConfig(
+        entity_ids={KEY_GHI: ENTITY_GHI},
+        indoor_entity_ids={"w1": "sensor.indoor_new"},
+        site=SITE,
+        started_at=NOW,
+    )
+    clone = builder.clone_for_config(clone_config)
+    assert clone.started_at == builder.started_at == STARTED
+    assert clone.seen == seen_before
+
+    readings = clone.build(NOW).readings
+    # Copied seen-set: the pre-start reading of the new indoor entity
+    # resolves (STALE by age) instead of MISSING.
+    assert readings[indoor_temp_key("w1")].value == pytest.approx(25.0)
+    assert readings[indoor_temp_key("w1")].quality is Quality.STALE
+    # Building on the clone never touched the live builder.
+    assert builder.seen == seen_before

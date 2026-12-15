@@ -6,8 +6,10 @@ WebSocket API and diagnostics, forwards the platforms, and performs the
 coordinator first refresh (after entities had a chance to restore).
 Applying a panel draft normally replaces the live config without reload;
 an update listener reloads only when the entry revision moved past the
-runtime revision through an external edit (our own applies bump the
-runtime revision first and are therefore ignored here).
+runtime revision through an external edit (our own applies persist first
+and then swap live synchronously with no await in between, so by the
+time the listener runs the revisions are equal and our write is ignored;
+a failed live swap leaves the entry ahead and this listener converges it).
 
 Home Assistant imports are deferred into the setup functions (and
 PLATFORMS uses plain strings, which HA accepts) so importing the package
@@ -18,6 +20,7 @@ require.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING
 
@@ -74,7 +77,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Reload only for external edits (entry revision ahead of the runtime)."""
+    """Reload only for external edits (entry revision ahead of the runtime).
+
+    The revision check is deferred by one loop turn: HA starts listener
+    tasks eagerly inside async_update_entry, i.e. before an applier's
+    synchronous (no-await) live-replace block has run. Yielding once lets
+    that block complete first, so our own persisted apply compares equal
+    and is ignored, while a failed live replace still leaves the entry
+    ahead and reloads here to converge.
+    """
+    await asyncio.sleep(0)
     store = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     if store is None:
         return

@@ -63,8 +63,9 @@ class SolarCoordinator(DataUpdateCoordinator[StepResult]):
         the apply path calls ``runtime.replace_config`` separately so
         surviving RuleState/last-written tracking is preserved there.
         """
-        self.engine_config = engine_config
-        self.update_interval = engine_config.eval_interval
+        # Builder swap first (itself compute-then-assign); only then assign
+        # the coordinator fields, so a failure before assignment leaves
+        # the old live config intact (apply atomicity).
         new_specs = snapshot_config.specs if snapshot_config.specs is not None else {}
         self.snapshot_builder.update_bindings(
             snapshot_config.entity_ids,
@@ -72,6 +73,8 @@ class SolarCoordinator(DataUpdateCoordinator[StepResult]):
             specs=new_specs,
             site=snapshot_config.site,
         )
+        self.engine_config = engine_config
+        self.update_interval = engine_config.eval_interval
 
     @property
     def engine_state(self) -> EngineState:
