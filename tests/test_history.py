@@ -29,6 +29,7 @@ from custom_components.solar_window_system.history import (
     REPLAY_SPECS,
     CancelledLoad,
     LoadOrigin,
+    _append_series_point,
     build_grid_snapshots,
     load_history_snapshots,
 )
@@ -176,13 +177,22 @@ def _stat_row(at: datetime, mean: float) -> dict:
 class StubRecorder:
     """Read-only recorder stub: logs every access, unknown attributes fail."""
 
-    def __init__(self, states_by_entity=None, statistics=None, on_state_call=None) -> None:
+    def __init__(
+        self,
+        states_by_entity=None,
+        statistics=None,
+        on_state_call=None,
+        statistics_units=None,
+        on_statistics_call=None,
+    ) -> None:
         self.other_accesses: list[str] = []
         self.calls: list[tuple] = []
         self.executor_calls: list[str] = []
         self._states = {k: list(v) for k, v in (states_by_entity or {}).items()}
         self._statistics = statistics or {}
         self._on_state_call = on_state_call
+        self._statistics_units = statistics_units or {}
+        self._on_statistics_call = on_statistics_call
 
     def __getattr__(self, name: str):
         self.other_accesses.append(name)
@@ -214,21 +224,50 @@ class StubRecorder:
             before = [s for s in all_rows if s.at < start_time]
             if before:
                 rows.append(before[-1])
-        rows.extend(s for s in all_rows if start_time <= s.at < end_time)
+        # Mirror real HA: main query is start < at < end (strict); the
+        # start-state row above is the latest at < start (strict).
+        rows.extend(
+            s for s in all_rows if start_time < s.at and (end_time is None or s.at < end_time)
+        )
         if limit is not None:
             rows = rows[:limit]
         return {entity_id: rows}
+
+    def _convert_statistic_mean(self, statistic_id, mean, units):
+        # Mimic HA: stored statistic unit converts to the requested
+        # target unit for the unit class only when units requests it.
+        if mean is None or not isinstance(units, dict):
+            return mean
+        stored = self._statistics_units.get(statistic_id)
+        if stored == "m/s" and units.get("speed") == "km/h":
+            return mean * 3.6
+        if stored == "\u00b0F" and units.get("temperature") == "\u00b0C":
+            return (mean - 32.0) * 5.0 / 9.0
+        return mean
 
     def statistics_during_period(
         self, hass, start_time, end_time, statistic_ids, period, units, types
     ):
         self.calls.append(
-            ("statistics", set(statistic_ids), start_time, end_time, period, units, set(types))
+            (
+                "statistics",
+                set(statistic_ids),
+                start_time,
+                end_time,
+                period,
+                dict(units) if isinstance(units, dict) else units,
+                set(types),
+            )
         )
+        if self._on_statistics_call is not None:
+            self._on_statistics_call(self, set(statistic_ids), start_time, end_time)
         result = {}
         for statistic_id in statistic_ids:
             rows = [
-                row
+                {
+                    **row,
+                    "mean": self._convert_statistic_mean(statistic_id, row.get("mean"), units),
+                }
                 for row in self._statistics.get(statistic_id, [])
                 if start_time.timestamp() <= row["start"] < end_time.timestamp()
             ]
@@ -299,16 +338,17 @@ def test_recorder_loader_full_resolution_day_chunks_and_extraction() -> None:
     assert result.not_live_equivalent is True
     assert all(s.origin is LoadOrigin.RECORDER for s in result.snapshots)
 
-    # Day chunking: 48h range over two UTC days, per entity. Every chunk
-    # includes its start-time state (real recorder: changes are >start and
-    # <end, so a state exactly at a day boundary arrives as start state).
+    # Day chunking: 48h range over two UTC days, per entity. Queries are
+    # expanded by the 1s epsilon on both sides (real recorder main query is
+    # strict >start/<end, start-state strict <start); client-side filtering
+    # back to the inclusive chunk range happens in the loader.
     state_calls = [c for c in recorder.calls if c[0] == "state_changes"]
     assert len(state_calls) == len(states) * 2
     for _name, _entity, start_time, end_time, _include_start, _limit in state_calls:
-        assert end_time - start_time == timedelta(days=1)
+        assert end_time - start_time == timedelta(days=1, seconds=2)
     starts = {(c[2], c[4]) for c in state_calls}
-    assert (BASE, True) in starts
-    assert (BASE + timedelta(days=1), True) in starts
+    assert (BASE - timedelta(seconds=1), True) in starts
+    assert (BASE + timedelta(days=1, seconds=-1), True) in starts
 
     # Read-only: only read methods logged, recorder executor used, hass
     # executor untouched, no unknown/write attribute access on the stub.
@@ -362,9 +402,10 @@ def test_recorder_loader_over_48h_uses_statistics_directly() -> None:
     )
 
     assert [c[0] for c in recorder.calls] == ["statistics"]
-    _name, statistic_ids, _start, _end, period, _units, types = recorder.calls[0]
+    _name, statistic_ids, _start, _end, period, units, types = recorder.calls[0]
     assert period == "hour"
     assert types == {"mean"}
+    assert units == {"speed": "km/h", "temperature": "\u00b0C", "irradiance": "W/m\u00b2"}
     # Binary, attribute-bound and peak-at keys are not statistic candidates.
     assert statistic_ids == {
         "sensor.ghi",
@@ -439,3 +480,144 @@ def test_recorder_loader_cancel_between_chunks_raises() -> None:
         )
     state_calls = [c for c in recorder.calls if c[0] == "state_changes"]
     assert len(state_calls) == 1
+
+
+def test_append_series_point_dedupes_identical_consecutive() -> None:
+    series = {KEY_GHI: []}
+    _append_series_point(series, KEY_GHI, BASE, 100.0)
+    _append_series_point(series, KEY_GHI, BASE, 100.0)
+    _append_series_point(series, KEY_GHI, BASE, 200.0)
+    _append_series_point(series, KEY_GHI, BASE + timedelta(minutes=1), 200.0)
+    _append_series_point(series, KEY_GHI, BASE + timedelta(minutes=1), 200.0)
+    assert series[KEY_GHI] == [
+        (BASE, 100.0),
+        (BASE, 200.0),
+        (BASE + timedelta(minutes=1), 200.0),
+    ]
+
+
+def test_recorder_loader_boundary_states_included_exactly_once() -> None:
+    # States exactly at the range start, at a UTC-midnight chunk boundary
+    # and exactly at the range end. The stub mirrors real HA strict bounds
+    # (main: start < at < end; start-state: at < start), so without the
+    # loader epsilon overlap these would all be lost.
+    states = {
+        "sensor.ghi": [
+            FakeState("999", BASE - timedelta(hours=1)),
+            FakeState("111", BASE),
+            FakeState("100", BASE + timedelta(days=1, hours=-1)),
+            FakeState("222", BASE + timedelta(days=1)),
+            FakeState("200", BASE + timedelta(days=2, hours=-1)),
+            FakeState("333", BASE + timedelta(days=2)),
+        ]
+    }
+    recorder = StubRecorder(states)
+    result = asyncio.run(
+        load_history_snapshots(
+            FakeHass(),
+            make_snapshot_config(),
+            BASE,
+            BASE + timedelta(days=2),
+            step=timedelta(days=1),
+            recorder_instance=recorder,
+        )
+    )
+    by_at = {s.at: s.snapshot.readings[KEY_GHI] for s in result.snapshots}
+    assert by_at[BASE].value == pytest.approx(111.0)
+    assert by_at[BASE].quality is Quality.OK
+    assert by_at[BASE + timedelta(days=1)].value == pytest.approx(222.0)
+    assert by_at[BASE + timedelta(days=2)].value == pytest.approx(333.0)
+    ghi_calls = [c for c in recorder.calls if c[0] == "state_changes" and c[1] == "sensor.ghi"]
+    assert [(c[2], c[3]) for c in ghi_calls] == [
+        (BASE - timedelta(seconds=1), BASE + timedelta(days=1, seconds=1)),
+        (
+            BASE + timedelta(days=1, seconds=-1),
+            BASE + timedelta(days=2, seconds=1),
+        ),
+    ]
+
+
+def test_recorder_loader_statistics_units_convert_ms_to_kmh() -> None:
+    statistics = {
+        "sensor.wind": [_stat_row(BASE, 10.0)],
+        "sensor.temp_outdoor": [_stat_row(BASE, 77.0)],
+    }
+    recorder = StubRecorder(
+        {},
+        statistics,
+        statistics_units={"sensor.wind": "m/s", "sensor.temp_outdoor": "°F"},
+    )
+    result = asyncio.run(
+        load_history_snapshots(
+            FakeHass(),
+            make_snapshot_config(),
+            BASE,
+            BASE + timedelta(days=30),
+            step=timedelta(days=1),
+            recorder_instance=recorder,
+        )
+    )
+    stats_calls = [c for c in recorder.calls if c[0] == "statistics"]
+    assert len(stats_calls) == 1
+    units = stats_calls[0][5]
+    assert units["speed"] == "km/h"
+    assert units["temperature"] == "°C"
+    first = result.snapshots[0].snapshot.readings
+    assert first[KEY_WIND_KMH].value == pytest.approx(36.0)
+    assert first[KEY_TEMP_OUTDOOR].value == pytest.approx(25.0)
+
+
+def test_recorder_loader_preflight_rejects_oversized_without_fetches() -> None:
+    recorder = StubRecorder({"sensor.ghi": [FakeState("100", BASE)]})
+    with pytest.raises(ValueError, match="grid"):
+        asyncio.run(
+            load_history_snapshots(
+                FakeHass(),
+                make_snapshot_config(),
+                BASE,
+                BASE + timedelta(days=3650),
+                recorder_instance=recorder,
+            )
+        )
+    assert recorder.calls == []
+    assert recorder.executor_calls == []
+
+    recorder2 = StubRecorder({"sensor.ghi": [FakeState("100", BASE)]})
+    with pytest.raises(ValueError, match="grid"):
+        asyncio.run(
+            load_history_snapshots(
+                FakeHass(),
+                make_snapshot_config(),
+                BASE,
+                BASE + timedelta(days=2),
+                step=timedelta(seconds=1),
+                recorder_instance=recorder2,
+            )
+        )
+    assert recorder2.calls == []
+    assert recorder2.executor_calls == []
+
+
+def test_statistics_chunks_cancel_between_chunks() -> None:
+    cancel_event = threading.Event()
+    recorder = StubRecorder(
+        {},
+        {"sensor.ghi": [_stat_row(BASE, 300.0)]},
+        on_statistics_call=lambda *_args: cancel_event.set(),
+    )
+    with pytest.raises(CancelledLoad):
+        asyncio.run(
+            load_history_snapshots(
+                FakeHass(),
+                make_snapshot_config(),
+                BASE,
+                BASE + timedelta(days=90),
+                step=timedelta(days=1),
+                cancel_event=cancel_event,
+                recorder_instance=recorder,
+            )
+        )
+    stats_calls = [c for c in recorder.calls if c[0] == "statistics"]
+    assert len(stats_calls) == 1
+    assert stats_calls[0][2] == BASE
+    assert stats_calls[0][3] == BASE + timedelta(days=31)

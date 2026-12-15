@@ -24,15 +24,38 @@ instance provides no such method. The recorder instance itself is looked
 up lazily via ``homeassistant.helpers.recorder.get_instance``. No other
 recorder function is ever called: this module performs no writes.
 
-Bounds (hard Pi limits, RAM 4 GB at its limit): full-resolution history is
-used only for ranges up to 48 h and at most 50_000 returned state rows in
-total. Longer ranges go straight to hourly statistics (warning
-``use_statistics``); exceeding the row budget mid-fetch aborts the
-full-resolution fetch and falls back to statistics (warning
-``row_limit_fallback_statistics``; statistics results carry
-``truncated=True``). Entities without statistics stay missing with a
-``no_statistics:<key>`` warning. Queries run per entity in day chunks and
-``cancel_event`` is checked between chunks (``CancelledLoad``).
+Boundary states (verified in HA 2026.12.2 source): the main history query
+filters ``last_updated_ts > start`` and ``< end`` and the start-time-state
+query filters ``last_updated_ts < epoch``, so a state exactly at a chunk
+boundary matches neither. Each chunk is therefore fetched with a 1-second
+epsilon overlap on both sides, then filtered client-side to
+``[chunk_start, chunk_end]`` inclusive (the single start-state seed before
+the query window is kept as last-known seed) and identical consecutive
+``(at, value)`` pairs are de-duplicated, so boundary states are included
+exactly once.
+
+Bounds (hard Pi limits, RAM 4 GB at its limit): the grid-point count from
+range/step is preflighted before any DB work in both paths (ValueError
+over ``MAX_GRID_POINTS``). Full-resolution history is used only for ranges
+up to 48 h and at most 50_000 returned state rows in total. Longer ranges
+go straight to hourly statistics (warning ``use_statistics``); exceeding
+the row budget mid-fetch aborts the full-resolution fetch and falls back
+to statistics (warning ``row_limit_fallback_statistics``; statistics
+results carry ``truncated=True``). Entities without statistics stay
+missing with a ``no_statistics:<key>`` warning. History queries run per
+entity in day chunks and statistics fetches in chunks of at most 31 days;
+``cancel_event`` is checked between chunks in both paths
+(``CancelledLoad``).
+
+Statistics units: ``statistics_during_period`` is called with explicit
+target units ``{"speed": "km/h", "temperature": "°C",
+"irradiance": "W/m²"}``. In HA 2026.12.2 the ``units`` argument is keyed
+by unit class (``_get_statistic_to_display_unit_converter`` in
+recorder/statistics.py) and HA converts the stored statistic unit to the
+requested target, so means arrive in engine units regardless of the
+entity's native/display unit. Note HA has no irradiance converter class,
+so the irradiance entry is inert there and W/m² statistics are returned
+in their native unit (the unit solar sensors report).
 
 Limitations: history rows carry attributes only at change times. STATE
 values are read for every key; a binding with an attribute reads that
@@ -87,6 +110,17 @@ MAX_GRID_POINTS = 100_000
 
 _REPLAY_65MIN = timedelta(minutes=65)
 _REPLAY_3H = timedelta(hours=3)
+_CHUNK_EPSILON = timedelta(seconds=1)
+_STATISTICS_CHUNK = timedelta(days=31)
+# Target units requested from the recorder statistics API, keyed by HA
+# unit class (see module docstring). Speed/temperature are converted by
+# HA's unit converters; irradiance has no converter class in HA 2026.12.2
+# and is passed for completeness/future-proofing.
+STATISTICS_UNITS: dict[str, str] = {
+    "speed": "km/h",
+    "temperature": "°C",
+    "irradiance": "W/m²",
+}
 
 # Replay specs: DEFAULT_SPECS with relaxed freshness for replayed data.
 # Sources (and value bounds) stay exactly as in DEFAULT_SPECS: recorder
@@ -159,6 +193,25 @@ def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+def _check_grid_bound(start: datetime, end: datetime, step: timedelta) -> int:
+    """Preflight grid size before any DB work; returns point count."""
+    if step <= timedelta(0):
+        raise ValueError(f"step must be positive, got {step!r}")
+    count = (end - start) // step + 1
+    if count > MAX_GRID_POINTS:
+        raise ValueError(f"grid of {count} points exceeds the {MAX_GRID_POINTS} point limit")
+    return count
+
+
+def _append_series_point(series, key, observed_at, value) -> None:
+    """Append a point, de-duplicating identical consecutive (at, value)."""
+    points = series[key]
+    point = (observed_at, value)
+    if points and points[-1] == point:
+        return
+    points.append(point)
 
 
 def _spec_for(key: str, specs: Mapping[str, SensorSpec]) -> SensorSpec:
@@ -294,6 +347,19 @@ def _day_chunks(start: datetime, end: datetime) -> list[tuple[datetime, datetime
     return chunks
 
 
+def _statistics_chunks(start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
+    """Split [start, end] into chunks of at most 31 days (half-open)."""
+    chunks: list[tuple[datetime, datetime]] = []
+    cursor = start
+    while cursor < end:
+        chunk_end = min(cursor + _STATISTICS_CHUNK, end)
+        chunks.append((cursor, chunk_end))
+        cursor = chunk_end
+    if not chunks:
+        chunks.append((start, end))
+    return chunks
+
+
 def _parse_peak_at_value(raw: Any) -> float | None:
     if isinstance(raw, bool):
         return None
@@ -425,18 +491,28 @@ async def _run_executor(recorder_instance: Any, hass: Any, target, *args):
     return await hass.async_add_executor_job(target, *args)
 
 
-def _fetch_state_changes(fn, hass, start, end, entity_id, key_attrs, include_start, limit):
+def _fetch_state_changes(
+    fn, hass, chunk_start, chunk_end, entity_id, key_attrs, include_start, limit
+):
     """Executor job: fetch one entity/chunk and extract plain points.
 
-    Extraction (including LazyState attribute decoding in HA's recorder
-    states) stays in the executor; only plain (key, observed_at, value)
-    tuples cross back to the event loop. Returns the raw row count for
-    the 50k budget plus the extracted points.
+    The query window is expanded by a 1-second epsilon on both sides
+    because HA's main query uses strict (start, end) bounds and its
+    start-state query is strict < start, so states exactly at
+    chunk_start/chunk_end would otherwise be lost. Points are then
+    filtered client-side to [chunk_start, chunk_end] inclusive; the
+    single start-state seed (observed before the query window) is kept
+    as last-known seed for the chunk. Extraction (including LazyState
+    attribute decoding) stays in the executor; only plain
+    (key, observed_at, value) tuples cross back. Returns the raw row
+    count for the 50k budget plus the extracted points.
     """
+    query_start = chunk_start - _CHUNK_EPSILON
+    query_end = chunk_end + _CHUNK_EPSILON
     result = fn(
         hass,
-        start,
-        end,
+        query_start,
+        query_end,
         entity_id=entity_id,
         no_attributes=False,
         descending=False,
@@ -448,6 +524,8 @@ def _fetch_state_changes(fn, hass, start, end, entity_id, key_attrs, include_sta
     for state in rows:
         observed_at = _observed_at(state)
         if observed_at is None:
+            continue
+        if not (observed_at < query_start or chunk_start <= observed_at <= chunk_end):
             continue
         for bound_key, bound_attribute in key_attrs:
             value = _extract_value(bound_key, bound_attribute, state)
@@ -464,7 +542,7 @@ def _fetch_statistics(fn, hass, start, end, statistic_ids):
         end,
         statistic_ids=statistic_ids,
         period="hour",
-        units=None,
+        units=dict(STATISTICS_UNITS),
         types={"mean"},
     )
 
@@ -507,19 +585,23 @@ async def _load_statistics(
     ]
     statistics_fn = _resolve_statistics_fn(recorder_instance)
     statistic_ids = {entity_id for _key, entity_id in candidates}
-    stats = await _run_executor(
-        recorder_instance,
-        hass,
-        _fetch_statistics,
-        statistics_fn,
-        hass,
-        start,
-        end,
-        statistic_ids,
-    )
-    _check_cancel(cancel_event)
-    if not isinstance(stats, Mapping):
-        stats = {}
+    stats: dict[str, list] = {}
+    for chunk_start, chunk_end in _statistics_chunks(start, end):
+        _check_cancel(cancel_event)
+        chunk_stats = await _run_executor(
+            recorder_instance,
+            hass,
+            _fetch_statistics,
+            statistics_fn,
+            hass,
+            chunk_start,
+            chunk_end,
+            statistic_ids,
+        )
+        _check_cancel(cancel_event)
+        if isinstance(chunk_stats, Mapping):
+            for statistic_id, rows in chunk_stats.items():
+                stats.setdefault(str(statistic_id), []).extend(rows or [])
 
     series: dict[str, list[tuple[datetime, float]]] = {
         key: [] for key, _entity_id, _attribute in bindings
@@ -584,6 +666,10 @@ async def load_history_snapshots(
     end_utc = _as_utc(end)
     if end_utc < start_utc:
         raise ValueError("end must not be before start")
+    # Preflight in both paths, before any DB work (mirrors the
+    # build_grid_snapshots guard): oversized grids are rejected
+    # without fetching a single recorder row.
+    _check_grid_bound(start_utc, end_utc, step)
     bindings = _bound_bindings(snapshot_config)
     recorder = _resolve_recorder_instance(hass, recorder_instance)
 
@@ -624,9 +710,9 @@ async def load_history_snapshots(
                 chunk_end,
                 entity_id,
                 key_attrs,
-                # Every chunk includes its start-time state: the previous
-                # chunk excludes states at its end (last_updated < end),
-                # so a state exactly at a day boundary is captured here.
+                # Start-time state included; _fetch_state_changes expands
+                # the query by 1s on both sides and filters back to
+                # [chunk_start, chunk_end] inclusive (boundary states).
                 True,
                 MAX_HISTORY_ROWS - total_rows + 1,
             )
@@ -643,7 +729,7 @@ async def load_history_snapshots(
                     initial_warnings=("row_limit_fallback_statistics",),
                 )
             for bound_key, observed_at, value in points:
-                series[bound_key].append((observed_at, value))
+                _append_series_point(series, bound_key, observed_at, value)
             _check_cancel(cancel_event)
 
     snapshots = build_grid_snapshots(series, start_utc, end_utc, step=step)
