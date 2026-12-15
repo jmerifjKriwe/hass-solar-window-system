@@ -35,7 +35,8 @@ node --test tests/frontend/*.test.mjs
 `.github/workflows/ci.yaml` runs the same tools as four jobs
 (`lint` with `requirements-test.txt`, `test` = full `pytest tests/`,
 `engine` = bare `pytest tests/engine/` with HA verifiably absent,
-`frontend` = `node --test`). There is no separate validate workflow.
+`frontend` = `node --test`). A separate `.github/workflows/validate.yaml`
+(Hassfest + HACS validation) exists alongside it.
 
 ## Troubleshooting
 

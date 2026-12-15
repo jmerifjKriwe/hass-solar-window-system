@@ -46,7 +46,13 @@ Umschaltung auf den alten IDs.
   (`DEFAULT_ENTITY_IDS`: `ghi`, `temp_outdoor`, `wind_kmh`, `gust_kmh`,
   `daily_high`, `daily_high_peak_at`, `forecast_1h`, `forecast_2h` als
   Attribut `in_2h` desselben Sensors, `weather_warning`, `maintenance`).
-  Abweichende Bindings stellst du im Panel-Draft ein (§3.3), nicht per YAML.
+  Diese Defaults stammen aus dem Config Flow (`DEFAULT_ENTITY_IDS`) und sind
+  für diese Instanz verifiziert (Ruling I2); das Panel bietet **keine**
+  Binding-Bearbeitung (bekannte Einschränkung, §11) — Bindings werden
+  aus der aktuellen Config in jeden Draft übernommen. Für `dhi` existiert
+  **kein** Default-Binding (`const.py` führt keinen `dhi`-Schlüssel): ohne
+  gebundene `dhi`-Entität schätzt die Engine den diffusen Anteil per
+  Erbs-Modell (§10.2).
 
 ## 3. Installation (manueller Owner-Schritt)
 
@@ -86,20 +92,26 @@ ist für die Integration nicht nötig und nicht vorgesehen.
    liegen (überschreibende Kopie des ganzen Ordners verwenden).
 3. Weiter mit §4 (Neustart).
 
-### 3.3 Integration einrichten und Fenster übernehmen
+### 3.3 Gesamtablauf (lineare Reihenfolge)
 
-Erst nach dem Neustart (§4):
+Dateien installieren (§3.1/§3.2) → **ein** Neustart (§4) → Config Flow (§5.1) → Fenster übernehmen (§5.2) → Entwurf übernehmen/`apply_draft` (§5.3; bei struktureller Änderung danach **Entry-Reload**, kein zweiter HA-Neustart) → Smoke-Check (§5.4). Die Schritte nach dem Neustart stehen in §5 im Detail; die Einrichtung ist unten zusammengefasst.
 
 1. **Einstellungen → Geräte & Dienste → Integration hinzufügen →
-   „Solar Window System“**. Der Config Flow ist ein Singleton-Formular
+   „Solar Window System“** (§5.1). Der Config Flow ist ein Singleton-Formular
    (Name, Breite, Länge, `elevation_m`, Zeitzone; Defaults aus der
    HA-Konfiguration) und legt **einen** Eintrag mit leerer Fensterliste,
    Default-Bindings und Revision 0 an.
-2. Fenster per **Panel** ergänzen: Sidebar-Eintrag **„Solar Window System“**
-   (*admin-only*) öffnen → Draft bearbeiten (Fenster-Geometrie, Schwellen,
-   Sensor-Bindings) → Vorschau (`preview_current`) → **Übernehmen**
-   (`apply_draft`, Revision-CAS, ohne Reload).
-3. Alternativ **Legacy-Import** aus der alten `sun.yaml`: Der Owner führt
+2. Fenster per **Panel** übernehmen (§5.2): Der frische Eintrag hat null
+   Fenster — die Panel-Liveansicht zeigt dann die Sektion **„Fenster
+   importieren“** (Legacy-JSON einfügen → „Import in Entwurf übernehmen“;
+   kein automatisches Übernehmen). Danach **Übernehmen** klicken
+   (`apply_draft`, Revision-CAS). Fenster hinzufügen ist strukturell:
+   `apply_draft` meldet `reload_required: true` — dann im Panel
+   **„Integration neu laden“** (`reload_integration`, Entry-Reload, **kein**
+   zweiter HA-Neustart) klicken, bis die `solar_*`-Entitäten erscheinen.
+   „Ohne Reload“ gilt nur für nicht-strukturelle Applies (z. B. reine
+   Schwellenänderungen an bestehenden Fenstern).
+3. **Legacy-Import** aus der alten `sun.yaml` (JSON für Schritt 2): Der Owner führt
    auf einer Maschine mit diesem Repo aus:
 
    ```bash
@@ -131,14 +143,81 @@ Ablauf:
 2. Installation nach §3.1 oder §3.2 abschließen.
 3. **Home Assistant genau einmal neu starten** (Einstellungen → System →
    Neu starten) — mit deinem OK.
-4. Direkt danach Smoke-Check (§5) durchführen, Blueprint **unangetastet**
-   lassen (weiter auf alten `beschattung_*`-IDs).
+4. Direkt danach Einrichtung (§5.1–§5.3: Config Flow, Fenster-Import,
+   ggf. Entry-Reload) und anschließend Smoke-Check (§5.4) durchführen;
+   Blueprint **unangetastet** lassen (weiter auf alten `beschattung_*`-IDs).
 
-## 5. Smoke-Checkliste nach dem Neustart
+## 5. Einrichtung nach dem Neustart und Smoke-Check
 
-Alle Punkte dokumentieren (Datum/Uhrzeit, Auffälligkeiten). Bei einem
-Fehler: nicht weiterschalten — Log prüfen, ggf. Rollback (§7.3) bzw.
-Installation entfernen und Zustand wie vor §3 wiederherstellen.
+Die Reihenfolge ist linear und nicht vertauschbar: Dateien (§3) → **ein**
+Neustart (§4) → Config Flow (§5.1) → Fenster übernehmen (§5.2) → Entwurf
+übernehmen, ggf. Entry-Reload (§5.3) → Smoke-Check (§5.4). Erst nach
+§5.1–§5.3 existieren Eintrag, Fenster und `solar_*`-Entitäten.
+
+### 5.1 Config Flow einrichten
+
+1. **Einstellungen → Geräte & Dienste → Integration hinzufügen →
+   „Solar Window System“**. Der Singleton-Config-Flow (Name, Breite,
+   Länge, `elevation_m`, Zeitzone; Defaults aus der HA-Konfiguration)
+   legt **einen** Eintrag mit leerer Fensterliste, den Default-Bindings
+   aus `const.py` (`DEFAULT_ENTITY_IDS`, §2) und Revision 0 an.
+2. Danach registriert das Entry-Setup das Sidebar-Panel; die
+   Live-Ansicht zeigt noch „Keine Fenster vorhanden.“ — erwartet, kein
+   Fehler. Fenster und Entitäten entstehen erst mit §5.2/§5.3.
+
+### 5.2 Fenster übernehmen (Null-Fenster-Import)
+
+Der frische Eintrag hat **null Fenster**; ein manuelles Fenster-Formular
+existiert nicht (Backlog, §11). Die Übernahme läuft über den Import:
+
+1. Optional zuerst das Legacy-JSON erzeugen (Owner-Maschine mit Repo):
+
+   ```bash
+   python scripts/import_legacy_sun.py <pfad/zur/sun.yaml> [--output draft.json]
+   ```
+
+   Die CLI validiert strikt alle 21 Fenster-IDs, ändert die Eingabedatei
+   nie und gibt eine JSON-Teilmenge aus (`windows`,
+   `indoor_entity_ids`, `legacy_reference`, `source`). Alte
+   `azimuth_leeway_*`/`elevation_*`-Werte steuern in der neuen Engine
+   nichts und landen nur in `legacy_reference`. Details in
+   [README.md](../README.md#legacy-import-per-cli).
+2. Im Panel (Sidebar **„Solar Window System“**, *admin-only*) zeigt die
+   Live-Ansicht bei null Fenstern die Sektion **„Fenster importieren“**.
+   Dort das JSON einfügen und **„Import in Entwurf übernehmen“** klicken:
+   Das Panel merged (entfernt `legacy_reference`/`source`, injiziert
+   `name`/`site`/`engine`/`entity_ids`/`thermal` aus der aktuellen
+   Config) und speichert den Entwurf (`save_draft`). Es erfolgt
+   **kein automatisches Übernehmen** — der Entwurf wird angezeigt und
+   erst mit „Übernehmen“ (§5.3) aktiv. Das wörtliche CLI-JSON wird ohne
+   diesen Merge fail-closed abgelehnt.
+3. Entity-Bindings sind im Panel **nicht** editierbar: Sie kommen aus
+   den Config-Flow-Defaults (§2) und werden in jeden Draft aus der
+   aktuellen Config übernommen. Der Per-Windows-Editor („Bearbeiten“)
+   editiert nur Schwellen/Geometrie bestehender Fenster.
+
+### 5.3 Übernehmen und ggf. Entry-Reload (kein zweiter Neustart)
+
+- **`apply_draft`** (Button „Übernehmen“, Revision-CAS) persistiert den
+  Entwurf zuerst und ersetzt dann die Live-Config synchron.
+- **Nicht-strukturelle** Änderung (z. B. nur Schwellen an bestehenden
+  Fenstern): Live-Swap **ohne Reload**, Entitäten aktualisieren sich an Ort.
+- **Strukturelle** Änderung (Fenster hinzugefügt/entfernt — gilt auch für
+  den Erst-Import in §5.2): `apply_draft` meldet `reload_required: true`.
+  Das Panel zeigt dann den Banner plus Button **„Integration neu laden“**
+  (`reload_integration`). Dieser **Entry-Reload** lädt nur die
+  Integration neu (Plattformen werden beim Setup geforwarded) — er ist
+  **kein zweiter HA-Neustart**; der Neustart in §4 bleibt der einzige.
+  Erst nach dem Entry-Reload existieren die neuen `solar_*`-Entitäten.
+- UI-Fehlerpfade (Revisionkonflikt, Validierung) bleiben im Panel sichtbar;
+  bei Konflikt „Konfiguration neu laden“ und Schritt wiederholen.
+
+### 5.4 Smoke-Checkliste
+
+Erst nach §5.1–§5.3 abarbeiten. Alle Punkte dokumentieren
+(Datum/Uhrzeit, Auffälligkeiten). Bei einem Fehler: nicht weiterschalten —
+Log prüfen, ggf. Rollback (§7.3) bzw. Installation entfernen und Zustand
+wie vor §3 wiederherstellen.
 
 - [ ] Sidebar zeigt den Eintrag **„Solar Window System“** (Panel
   `solar-window-system`, admin-only, Icon `mdi:window-maximize`).
@@ -240,9 +319,12 @@ Verifikation je Schritt:
 
 1. Template-Block: bleibt auskommentiert bzw. wird entfernt (liefert
    nichts mehr, Blueprint läuft auf `solar_*`).
-2. REST-Sensoren (4× Open-Meteo GTI, 15 min): entfernen, sobald die neuen
-   Bindings (`ghi`/`dhi`) im Panel live verifiziert sind — vorher als
-   Vergleichsquelle behalten.
+2. REST-Sensoren (4× Open-Meteo GTI, 15 min): entfernen, sobald das neue
+   `ghi`-Binding (Default aus dem Config Flow, §2) im Panel live verifiziert
+   ist — vorher als Vergleichsquelle behalten. Für `dhi` gibt es **kein**
+   Default-Binding: ohne gebundene `dhi`-Entität schätzt die Engine den
+   diffusen Horizontalanteil per Erbs-Modell aus `ghi` (kein Fehler, nur
+   Modellschätzung); eine `dhi`-Bindung ist im Panel nicht einstellbar (§11).
 3. `input_*`-Helfer: entfernen, sobald keine Automation/ein Template mehr
    darauf zeigt (Verbraucher vorher per Suche nachweisen).
 4. Alte Fenster-schließen-Automation: entfernen/abschalten, sobald §9
@@ -257,6 +339,13 @@ deaktivierten Template-Block). Jede Teiländerung einzeln testen.
   serialisiert, aber nirgends in die Berechnung einbezogen (kein
   Höhen-Effekt im Sonnen-/Clear-Sky-Modell). Als rein informative Angabe
   behandeln; Final Review entscheidet über Durchziehen oder Kennzeichnung.
+- **Keine Binding-Bearbeitung und kein Add-Window-Formular im Panel**:
+  Entity-Bindings kommen ausschließlich aus den Config-Flow-Defaults
+  (`DEFAULT_ENTITY_IDS`, §2) und werden in jeden Draft aus der aktuellen
+  Config übernommen; das Panel editiert pro Fenster nur Schwellen/Geometrie.
+  Ein manuelles Fenster-Formular existiert nicht — die Erstübernahme läuft
+  über den Null-Fenster-Import (§5.2). Beides ist vertagter Backlog, kein
+  Blocker für diese Instanz (Defaults verifiziert).
 - **Archiv-Loader ohne Gesamt-Akkumulationsgrenze**: Der Handler-Preflight
   lehnt > 20.000 Punkte vor dem Laden ab (Recorder: Range/15-min-Grid;
   Archiv: Range-Stunden), der Loader selbst akkumuliert darüber hinaus
@@ -281,16 +370,18 @@ deaktivierten Template-Block). Jede Teiländerung einzeln testen.
 
 | # | Schritt | Status |
 |---|---|---|
-| 1 | Installation (HACS Custom Repository **oder** Kopie nach `<HA-config-dir>/custom_components/solar_window_system`, §3) | ⏳ ausstehend — Owner |
-| 2 | Integration einrichten + Fenster als Draft übernehmen (§3.3) | ⏳ ausstehend — Owner |
-| 3 | **Ein** Neustart mit ausdrücklichem OK (§4) | ⏳ ausstehend — Owner-OK nötig |
-| 4 | Smoke-Checkliste (§5) | ⏳ ausstehend — nach #3 |
-| 5 | Schattenbetrieb beobachten (§6) | ⏳ ausstehend — nach #4 |
-| 6 | Pilot-Umschaltung eines Fensters + Beobachtung (§7) | ⏳ ausstehend — nach #5 |
-| 7 | Übrige Fenster einzeln umschalten (§8) | ⏳ ausstehend — nach #6 |
-| 8 | Fenster-schließen-Benachrichtigung auf `close_window` umstellen (§9) | ⏳ ausstehend — erst nach #7 |
-| 9 | `sun.yaml`-Cleanup (§10) | ⏳ ausstehend — spätere separate Änderung |
+| 1 | Installation der Dateien (HACS Custom Repository **oder** Kopie nach `<HA-config-dir>/custom_components/solar_window_system`, §3) | ⏳ ausstehend — Owner |
+| 2 | **Ein** HA-Neustart mit ausdrücklichem OK (§4) | ⏳ ausstehend — Owner-OK nötig |
+| 3 | Config Flow ausführen (Singleton-Eintrag, null Fenster, §5.1) | ⏳ ausstehend — nach #2 |
+| 4 | Fenster per Null-Fenster-Import übernehmen + `apply_draft` (§5.2) | ⏳ ausstehend — nach #3 |
+| 5 | Entry-Reload falls `reload_required` (§5.3) — Entry-Reload, **kein** HA-Neustart | ⏳ ausstehend — nach #4, falls strukturell |
+| 6 | Smoke-Checkliste (§5.4) | ⏳ ausstehend — nach #5 |
+| 7 | Schattenbetrieb beobachten (§6) | ⏳ ausstehend — nach #6 |
+| 8 | Pilot-Umschaltung eines Fensters + Beobachtung (§7) | ⏳ ausstehend — nach #7 |
+| 9 | Übrige Fenster einzeln umschalten (§8) | ⏳ ausstehend — nach #8 |
+| 10 | Fenster-schließen-Benachrichtigung auf `close_window` umstellen (§9) | ⏳ ausstehend — erst nach #9 |
+| 11 | `sun.yaml`-Cleanup (§10) | ⏳ ausstehend — spätere separate Änderung |
 
-Nichts davon wurde in der Vorbereitung ausgeführt. Nach #3 sind
-Python-Änderungen nur mit neuem Antrag erlaubt; JS-Fixes ohne Neustart
-(§4) ausgenommen.
+Nichts davon wurde in der Vorbereitung ausgeführt. Nach #2 (dem einen
+HA-Neustart) sind Python-Änderungen nur mit neuem Antrag erlaubt;
+JS-Fixes und der Entry-Reload in #5 (§5.3) brauchen keinen Neustart.

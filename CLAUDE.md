@@ -32,12 +32,14 @@ custom_components/solar_window_system/
 ├── history.py         # recorder loader -> grid Snapshots (bounded, executor, cancellable)
 ├── archive.py         # Open-Meteo archive loader (hourly midpoints, statistics-compatible)
 ├── diagnostics.py     # diagnostics download (coordinates rounded)
+├── version.py         # __version__ (release-please)
 └── engine/            # PURE rules/physics — no HA, no pvlib imports (test_no_ha_imports pins this)
     ├── model.py       # Surface, readings, resolve() quality (MISSING/INVALID/STALE/SUSPICIOUS)
     ├── solar.py       # sun position
     ├── irradiance.py  # Hay-Davies POA, clearness_index
     ├── window.py      # WindowGeometry, effective glass area, overhang shading
-    ├── rules.py       # evaluate(): modes -> 4 channels, UNKNOWN semantics, night-off
+    ├── rules.py       # per-mode raw evaluation (evaluate_raw_rules), stability/debounce inputs
+    ├── engine.py      # evaluate(): situation -> 4 channels, UNKNOWN semantics, night-off
     ├── thermal.py     # thermal model — NEVER imported by rules/engine (O4 isolation test)
     └── simulation.py  # run_series/diff_runs threading EngineState
 tests/                 # HA integration tests (need .venv) + tests/engine (bare) + tests/frontend (node)
