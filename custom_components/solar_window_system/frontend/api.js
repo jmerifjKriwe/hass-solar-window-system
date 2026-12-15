@@ -9,6 +9,18 @@ export const GET_STATE_TYPE = "solar_window_system/get_state";
 export const DEFAULT_POLL_INTERVAL_MS = 5000;
 
 /**
+ * Resolve the config entry id from the panel config handed over by
+ * Home Assistant (registered in panel.py). Returns the entry_id
+ * string, or null when the config carries none -- the panel then
+ * renders its not-configured message. Config is the only source:
+ * no globals or hass fields are consulted.
+ */
+export function resolveEntryId(config) {
+  const entryId = config?.entry_id;
+  return typeof entryId === "string" && entryId !== "" ? entryId : null;
+}
+
+/**
  * Create the panel API over a websocket-like transport.
  * getState(entryId) sends { type: "solar_window_system/get_state",
  * entry_id } and resolves with the backend result payload.

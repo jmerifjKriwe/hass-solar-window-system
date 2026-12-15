@@ -32,6 +32,7 @@ function loadDeps() {
       import(versioned("styles.js")),
     ]).then(([api, windowView, debugView, styles]) => ({
       createApi: api.createApi,
+      resolveEntryId: api.resolveEntryId,
       buildWindowRows: windowView.buildWindowRows,
       qualityLabel: windowView.qualityLabel,
       escapeHtml: windowView.escapeHtml,
@@ -90,24 +91,12 @@ class SolarWindowSystemPanel extends HTMLElement {
     this._started = false;
   }
 
-  // Entry resolution: panel config first (set by Home Assistant from
-  // panel.py registration), then the mock-harness global override,
-  // then a mock-only field on a fake hass object. Pure display/test
-  // affordances -- production panels always carry the config entry_id.
+  // Entry resolution comes from the panel config only (set by Home
+  // Assistant from panel.py registration, see resolveEntryId in
+  // api.js). Without an entry_id the panel renders its
+  // not-configured message instead of polling anything.
   _resolveEntryId() {
-    const fromConfig = this._config?.entry_id;
-    if (typeof fromConfig === "string" && fromConfig !== "") {
-      return fromConfig;
-    }
-    const fromGlobal = globalThis.__solarWindowMockEntryId;
-    if (typeof fromGlobal === "string" && fromGlobal !== "") {
-      return fromGlobal;
-    }
-    const fromHass = this._hass?.solarWindowEntryId;
-    if (typeof fromHass === "string" && fromHass !== "") {
-      return fromHass;
-    }
-    return null;
+    return this._deps ? this._deps.resolveEntryId(this._config) : null;
   }
 
   async _maybeStart() {

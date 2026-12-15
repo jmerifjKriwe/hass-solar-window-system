@@ -26,15 +26,21 @@ Verified against the installed Home Assistant 2026.12.2 sources in
   via plain ``web.StaticResource`` without cache headers. We use it
   together with the ``?v=<manifest version>`` module query.
 
-Registration happens once per Home Assistant run, guarded by
-``hass.data[DOMAIN]["panel_registered"]`` (the config flow only ever
-creates the singleton entry, so the panel config always carries that
-entry's id). On entry unload the panel intentionally stays
-registered: it is a process-global singleton, static paths cannot be
-cleanly unregistered, and removing the panel here would race with a
-reload re-setup (the guard would then skip re-registering a removed
-panel). With no live entry the panel renders the backend's
-``entry_not_found`` result instead of crashing.
+Registration guards (``panel_static_registered`` and
+``panel_registered`` in ``hass.data[DOMAIN]``) are tracked separately
+and set ONLY after the corresponding registration succeeded, so a
+missing ``hass.http``, a failing static registration or a failing
+panel registration is retried on the next setup. If the already
+registered panel carries a different entry_id (the singleton entry
+was deleted and recreated within one run), the panel is removed via
+``frontend.async_remove_panel`` and re-registered with the current
+entry_id, keeping the already-registered static path. On entry
+unload the panel intentionally stays registered (no unload hook runs
+it down): it is a process-global singleton and static paths cannot
+be cleanly unregistered; with no live entry the panel renders the
+backend's ``entry_not_found`` result instead of crashing, and the
+next setup of a recreated entry fixes the config via the mismatch
+path above.
 """
 
 from __future__ import annotations
@@ -69,36 +75,57 @@ def _manifest_version() -> str:
 
 
 async def async_register_sidebar_panel(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Register static assets and the admin sidebar panel exactly once."""
-    domain_data: dict = hass.data.setdefault(DOMAIN, {})
-    if domain_data.get("panel_registered"):
-        return
-    domain_data["panel_registered"] = True
+    """Register static assets and the admin sidebar panel.
 
-    from homeassistant.components import panel_custom
+    Each half is guarded separately and its guard is set only after
+    that registration succeeded, so failures retry on the next
+    setup. A registered panel pointing at a different entry_id is
+    removed and re-registered with the current entry.
+    """
+    domain_data: dict = hass.data.setdefault(DOMAIN, {})
+
+    from homeassistant.components import frontend, panel_custom
     from homeassistant.components.http import StaticPathConfig
 
-    version = _manifest_version()
     frontend_dir = Path(__file__).parent / "frontend"
 
-    http = getattr(hass, "http", None)
-    if http is None:
-        _LOGGER.warning(
-            "Solar Window System: hass.http unavailable, static panel assets not registered"
-        )
-    else:
-        try:
-            await http.async_register_static_paths(
-                [
-                    StaticPathConfig(
-                        url_path=STATIC_URL_PATH,
-                        path=str(frontend_dir),
-                        cache_headers=False,
-                    )
-                ]
+    if not domain_data.get("panel_static_registered"):
+        http = getattr(hass, "http", None)
+        if http is None:
+            _LOGGER.warning(
+                "Solar Window System: hass.http unavailable, static panel assets "
+                "not registered (retry on next setup)"
             )
-        except Exception:  # noqa: BLE001 - panel must not take setup down
-            _LOGGER.exception("Solar Window System: static panel asset registration failed")
+        else:
+            try:
+                await http.async_register_static_paths(
+                    [
+                        StaticPathConfig(
+                            url_path=STATIC_URL_PATH,
+                            path=str(frontend_dir),
+                            cache_headers=False,
+                        )
+                    ]
+                )
+            except Exception:  # noqa: BLE001 - panel must not take setup down
+                _LOGGER.exception(
+                    "Solar Window System: static panel asset registration failed "
+                    "(retry on next setup)"
+                )
+            else:
+                domain_data["panel_static_registered"] = True
+
+    panels = hass.data.get(frontend.DATA_PANELS, {})
+    existing = panels.get(PANEL_URL_PATH) if isinstance(panels, dict) else None
+    if existing is not None:
+        existing_entry_id = (existing.config or {}).get("entry_id")
+        if existing_entry_id == entry.entry_id:
+            domain_data["panel_registered"] = True
+            return
+        frontend.async_remove_panel(hass, PANEL_URL_PATH, warn_if_unknown=False)
+        domain_data.pop("panel_registered", None)
+    elif domain_data.get("panel_registered"):
+        domain_data.pop("panel_registered", None)
 
     try:
         await panel_custom.async_register_panel(
@@ -107,9 +134,11 @@ async def async_register_sidebar_panel(hass: HomeAssistant, entry: ConfigEntry) 
             webcomponent_name=WEB_COMPONENT_NAME,
             sidebar_title="Solar Window System",
             sidebar_icon="mdi:window-maximize",
-            module_url=f"{STATIC_URL_PATH}/panel.js?v={version}",
+            module_url=f"{STATIC_URL_PATH}/panel.js?v={_manifest_version()}",
             config={"entry_id": entry.entry_id},
             require_admin=True,
         )
-    except ValueError:
-        _LOGGER.debug("Solar Window System panel already registered")
+    except Exception:  # noqa: BLE001 - guard stays unset so setup retries
+        _LOGGER.exception("Solar Window System: sidebar panel registration failed")
+        return
+    domain_data["panel_registered"] = True

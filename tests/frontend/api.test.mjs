@@ -1,7 +1,11 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
-import { createApi, GET_STATE_TYPE } from "../../custom_components/solar_window_system/frontend/api.js";
+import {
+  createApi,
+  GET_STATE_TYPE,
+  resolveEntryId,
+} from "../../custom_components/solar_window_system/frontend/api.js";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -76,5 +80,31 @@ describe("polling", () => {
     const atStop = calls;
     await sleep(25);
     assert.equal(calls, atStop);
+  });
+});
+describe("resolveEntryId", () => {
+  test("returns the panel config entry_id", () => {
+    assert.equal(resolveEntryId({ entry_id: "entry-1" }), "entry-1");
+  });
+
+  test("returns null without a usable config entry_id", () => {
+    assert.equal(resolveEntryId(null), null);
+    assert.equal(resolveEntryId(undefined), null);
+    assert.equal(resolveEntryId({}), null);
+    assert.equal(resolveEntryId({ entry_id: "" }), null);
+    assert.equal(resolveEntryId({ entry_id: 42 }), null);
+    assert.equal(resolveEntryId("entry-1"), null);
+  });
+
+  test("ignores mock globals and hass lookalikes (config only)", () => {
+    globalThis.__solarWindowMockEntryId = "mock_entry";
+    try {
+      assert.equal(resolveEntryId({ entry_id: "cfg_entry" }), "cfg_entry");
+      assert.equal(resolveEntryId(null), null);
+      assert.equal(resolveEntryId({}), null);
+    } finally {
+      delete globalThis.__solarWindowMockEntryId;
+    }
+    assert.equal(resolveEntryId({ solarWindowEntryId: "mock_entry" }), null);
   });
 });

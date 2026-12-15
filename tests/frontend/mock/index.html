@@ -106,9 +106,8 @@ const FIXTURES = {
 let currentScene = "normal";
 const lastMsgEl = document.getElementById("last-msg");
 
-// Mock entry override: panel config takes precedence, this is the
-// fallback path exercised when no config entry_id is present.
-window.__solarWindowMockEntryId = "mock_entry";
+// The entry id reaches the panel exclusively via panel.config below,
+// exactly as Home Assistant delivers it from panel.py registration.
 
 const fakeHass = {
   connection: {
