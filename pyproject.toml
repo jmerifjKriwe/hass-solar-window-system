@@ -3,14 +3,11 @@ name = "solar_window_system"
 version = "2.1.4"
 description = "Solar window system custom component for Home Assistant"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.14.2"
 license = {text = "MIT"}
 
-# Report missing imports as warnings instead of errors
-reportMissingImports = "warning"
-
-# Report missing type stubs as warnings
-reportMissingTypeStubs = "warning"
+[tool.setuptools.packages.find]
+include = ["custom_components*"]
 
 [tool.ruff]
 line-length = 100
@@ -33,4 +30,4 @@ python_functions = ["test_*"]
 python_classes = ["Test*"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-addopts = "-p no:langsmith --allow-hosts=localhost,127.0.0.1"
+addopts = "-p no:langsmith"
