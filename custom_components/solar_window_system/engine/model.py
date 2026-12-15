@@ -1,0 +1,166 @@
+"""Core data types, reading resolution and data quality for the pure-Python engine."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from enum import StrEnum
+
+
+class Source(StrEnum):
+    """Origin of a reading."""
+
+    MEASURED = "measured"
+    FORECAST = "forecast"
+    MODEL = "model"
+    ARCHIVE = "archive"
+    EXTERNAL = "external"
+
+
+class Quality(StrEnum):
+    """Verdict on a single reading; the raw value is never clamped or replaced."""
+
+    OK = "ok"
+    STALE = "stale"
+    MISSING = "missing"
+    INVALID = "invalid"
+    SUSPICIOUS = "suspicious"
+
+
+@dataclass(frozen=True, slots=True)
+class Reading:
+    """A raw reading as supplied by an input source."""
+
+    value: float | None
+    observed_at: datetime | None
+    source: Source
+
+
+@dataclass(frozen=True, slots=True)
+class SensorSpec:
+    """Validation and freshness bounds for one signal."""
+
+    key: str
+    unit: str
+    source: Source
+    max_age: timedelta
+    min_value: float
+    max_value: float
+    clear_sky_max_factor: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedReading:
+    """A reading together with its quality verdict.
+
+    `value` is always the raw value from the input (including NaN, infinities
+    or out-of-range values); consumers must inspect `quality` before using it.
+    """
+
+    value: float | None
+    quality: Quality
+    source: Source
+    observed_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    """All resolved readings at one evaluation instant."""
+
+    taken_at: datetime
+    readings: Mapping[str, ResolvedReading]
+
+
+@dataclass(frozen=True, slots=True)
+class SiteConfig:
+    """Geographic site of the installation.
+
+    `timezone_name` is informational for callers; solar calculations accept any
+    timezone-aware datetime and convert it internally.
+    """
+
+    latitude_deg: float
+    longitude_deg: float
+    timezone_name: str = "UTC"
+
+
+@dataclass(frozen=True, slots=True)
+class Surface:
+    """Window surface orientation.
+
+    `azimuth_deg` is clockwise from north; `tilt_deg` is 0 for a horizontal
+    surface facing up and 90 for a vertical surface.
+    """
+
+    azimuth_deg: float
+    tilt_deg: float
+
+
+def resolve(
+    reading: Reading | None,
+    spec: SensorSpec,
+    now: datetime,
+    clear_sky: float | None = None,
+) -> ResolvedReading:
+    """Resolve a raw reading into a quality-tagged reading.
+
+    Precedence: missing reading/value -> MISSING; future or absent timestamp ->
+    INVALID; age above `spec.max_age` -> STALE; non-finite or out-of-range
+    value -> INVALID; value above `clear_sky_max_factor * clear_sky` (only when
+    both are provided) -> SUSPICIOUS. Values are never clamped or replaced.
+    """
+    if reading is None:
+        return ResolvedReading(
+            value=None,
+            quality=Quality.MISSING,
+            source=spec.source,
+            observed_at=None,
+        )
+    if reading.value is None:
+        return ResolvedReading(
+            value=None,
+            quality=Quality.MISSING,
+            source=reading.source,
+            observed_at=reading.observed_at,
+        )
+
+    value = reading.value
+
+    def invalid() -> ResolvedReading:
+        return ResolvedReading(
+            value=value,
+            quality=Quality.INVALID,
+            source=reading.source,
+            observed_at=reading.observed_at,
+        )
+
+    if reading.observed_at is None:
+        return invalid()
+    age = now - reading.observed_at
+    if age < timedelta(0):
+        return invalid()
+    if age > spec.max_age:
+        return ResolvedReading(
+            value=value,
+            quality=Quality.STALE,
+            source=reading.source,
+            observed_at=reading.observed_at,
+        )
+    if not math.isfinite(value) or value < spec.min_value or value > spec.max_value:
+        return invalid()
+    if spec.clear_sky_max_factor is not None and clear_sky is not None:
+        if value > spec.clear_sky_max_factor * clear_sky:
+            return ResolvedReading(
+                value=value,
+                quality=Quality.SUSPICIOUS,
+                source=reading.source,
+                observed_at=reading.observed_at,
+            )
+    return ResolvedReading(
+        value=value,
+        quality=Quality.OK,
+        source=reading.source,
+        observed_at=reading.observed_at,
+    )
