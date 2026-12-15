@@ -59,6 +59,7 @@ function loadDeps() {
         EDITABLE_WINDOW_FIELDS: windowView.EDITABLE_WINDOW_FIELDS,
         getWindowFieldValue: windowView.getWindowFieldValue,
         setWindowFieldValue: windowView.setWindowFieldValue,
+        shouldShowImportSection: windowView.shouldShowImportSection,
         resolveFocusRestore: windowView.resolveFocusRestore,
         selectionRangeForRestore: windowView.selectionRangeForRestore,
         buildConditionRows: debugView.buildConditionRows,
@@ -115,6 +116,7 @@ class SolarWindowSystemPanel extends HTMLElement {
     this._dayCharts = {};
     this._dayChartErrors = {};
     this._editing = null;
+    this._firstImport = null;
     this._highlightField = null;
     this._focusField = null;
     this._debounceTimer = null;
@@ -226,15 +228,16 @@ class SolarWindowSystemPanel extends HTMLElement {
           typeof state.revision === "number" &&
           this._configRevision !== null &&
           state.revision !== this._configRevision &&
-          !this._editing
+          !this._renderBlocked()
         ) {
           void this._loadConfig(entryId);
         }
         // I4: while editing, skip the full poll re-render so typed
         // text/focus in the editor survive the 5s poll. The fresh
         // state is kept in this._state; the editor refreshes via its
-        // own preview flow and renders on close/apply/discard.
-        if (!this._editing) {
+        // own preview flow and renders on close/apply/discard. The
+        // zero-window first-import section is protected the same way.
+        if (!this._renderBlocked()) {
           this._render();
         }
       },
@@ -278,7 +281,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       }
     })();
     const result = await this._configLoading;
-    if (this._state && !this._editing) {
+    if (this._state && !this._renderBlocked()) {
       this._render();
     }
     return result;
@@ -335,6 +338,22 @@ class SolarWindowSystemPanel extends HTMLElement {
       this._applyImport();
       return;
     }
+    if (target.hasAttribute("data-first-import-apply")) {
+      void this._applyFirstImport();
+      return;
+    }
+    if (target.hasAttribute("data-first-apply")) {
+      void this._applyFirstDraft();
+      return;
+    }
+    if (target.hasAttribute("data-first-discard")) {
+      void this._discardFirstImport();
+      return;
+    }
+    if (target.hasAttribute("data-first-reload-config")) {
+      void this._reloadFirstConfig();
+      return;
+    }
     if (target.hasAttribute("data-sim-run")) {
       void this._runSimulation();
       return;
@@ -359,6 +378,11 @@ class SolarWindowSystemPanel extends HTMLElement {
   }
 
   _onInput(event) {
+    const firstTextarea = event.target?.closest?.("textarea[data-import-first-text]");
+    if (firstTextarea) {
+      this._ensureFirstImport().importText = firstTextarea.value;
+      return;
+    }
     const textarea = event.target?.closest?.("textarea[data-import-text]");
     if (textarea) {
       if (this._editing) {
@@ -658,6 +682,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       // The reload outcome surfaces via the next poll/error banner.
     }
     this._editing = null;
+    this._firstImport = null;
     this._highlightField = null;
     this._focusField = null;
     await this._loadConfig(this._entryId);
@@ -701,6 +726,242 @@ class SolarWindowSystemPanel extends HTMLElement {
     void this._refreshPreview();
   }
 
+  _ensureFirstImport() {
+    if (!this._firstImport) {
+      this._firstImport = {
+        importText: "",
+        importError: null,
+        error: null,
+        notice: null,
+        draftConfig: null,
+        baseRevision: 0,
+        reloadRequired: false,
+        conflictRevision: null,
+      };
+    }
+    return this._firstImport;
+  }
+
+  _firstImportBusy() {
+    const fi = this._firstImport;
+    return !!(
+      fi &&
+      (fi.importText?.trim?.() ||
+        fi.importError ||
+        fi.notice ||
+        fi.error ||
+        fi.draftConfig ||
+        fi.reloadRequired)
+    );
+  }
+
+  // Poll renders must not wipe an in-progress first import, exactly
+  // like the per-window editor (Task 12 I4): while either is active,
+  // polls only refresh this._state and skip the re-render.
+  _renderBlocked() {
+    return !!this._editing || this._firstImportBusy();
+  }
+
+  _firstImportHtml(esc) {
+    const fi = this._firstImport ?? {
+      importText: "",
+      importError: null,
+      error: null,
+      notice: null,
+      draftConfig: null,
+      reloadRequired: false,
+      conflictRevision: null,
+    };
+    let html = `<section class="window-card first-import-section">`;
+    html += `<div class="window-title">Fenster importieren</div>`;
+    html +=
+      `<div class="edit-hint">Noch keine Fenster konfiguriert. Füge das Legacy-JSON aus ` +
+      `<code>scripts/import_legacy_sun.py</code> ein und übernimm es in den Entwurf. ` +
+      `Name, Standort, Engine, Entity-IDs und Thermik bleiben wie in der aktuellen Konfiguration. ` +
+      `Kein automatisches Übernehmen: erst „Übernehmen“ macht den Entwurf aktiv; ` +
+      `bei einer strukturellen Änderung (Fenster hinzugekommen) muss die Integration danach neu geladen werden.</div>`;
+    if (fi.error) {
+      html += `<div class="banner banner-error">${esc(fi.error)}</div>`;
+    }
+    if (fi.importError) {
+      html += `<div class="banner banner-error">${esc(fi.importError)}</div>`;
+    }
+    if (fi.notice) {
+      html += `<div class="banner">${esc(fi.notice)}</div>`;
+    }
+    if (fi.conflictRevision !== null && fi.conflictRevision !== undefined) {
+      html +=
+        `<div class="banner banner-problem">Aktuelle Revision: ${esc(fi.conflictRevision)}. ` +
+        `Der gespeicherte Entwurf basiert auf Revision ${esc(fi.baseRevision)}.</div>` +
+        `<button type="button" class="action-btn" data-first-reload-config>Konfiguration neu laden</button>`;
+    }
+    if (fi.reloadRequired) {
+      html +=
+        `<div class="banner banner-problem">Strukturelle Änderung übernommen: Die Integration muss neu geladen werden, damit sie aktiv wird.</div>` +
+        `<button type="button" class="action-btn" data-reload-integration>Integration neu laden</button>`;
+    }
+    html +=
+      `<textarea class="import-text" data-import-first-text rows="6" placeholder='{"windows": [...], "indoor_entity_ids": {...}}'>${esc(fi.importText ?? "")}</textarea>`;
+    html += `<div><button type="button" class="action-btn" data-first-import-apply>Import in Entwurf übernehmen</button>`;
+    if (fi.draftConfig && !fi.reloadRequired) {
+      html +=
+        `<button type="button" class="action-btn primary" data-first-apply>Übernehmen</button>` +
+        `<button type="button" class="action-btn" data-first-discard>Verwerfen</button>`;
+    }
+    html += `</div></section>`;
+    return html;
+  }
+
+  async _applyFirstImport() {
+    if (!this._api || !this._entryId) {
+      return;
+    }
+    if (!this._configData) {
+      await this._loadConfig(this._entryId);
+    }
+    const fi = this._ensureFirstImport();
+    const deps = this._deps;
+    const textarea = this.shadowRoot.querySelector("textarea[data-import-first-text]");
+    const text = textarea?.value ?? fi.importText ?? "";
+    fi.importText = text;
+    const base = this._configData?.draft ?? this._configData?.config;
+    if (!base) {
+      fi.error = "Aktive Konfiguration konnte nicht geladen werden.";
+      this._render();
+      return;
+    }
+    const result = deps.mergeImportDraft(base, text);
+    if (!result.ok) {
+      fi.importError = result.error;
+      fi.error = null;
+      this._render();
+      const restored = this.shadowRoot.querySelector("textarea[data-import-first-text]");
+      if (restored) {
+        restored.value = text;
+        restored.focus();
+      }
+      return;
+    }
+    fi.draftConfig = result.config;
+    fi.importError = null;
+    fi.error = null;
+    fi.notice = null;
+    fi.reloadRequired = false;
+    fi.conflictRevision = null;
+    fi.baseRevision =
+      typeof this._configRevision === "number"
+        ? this._configRevision
+        : (this._state?.revision ?? 0);
+    const payload = clonePlain(fi.draftConfig) ?? {};
+    delete payload.revision;
+    try {
+      const saved = await this._api.saveDraft(this._entryId, payload);
+      if (!this._firstImport) {
+        return;
+      }
+      if (saved?.error) {
+        fi.error = saved.message ?? saved.error;
+        this._render();
+        return;
+      }
+      fi.notice =
+        "Import in den Entwurf übernommen – prüfen und dann „Übernehmen“ klicken. " +
+        "Es erfolgt kein automatisches Übernehmen.";
+      this._render();
+    } catch (err) {
+      if (this._firstImport) {
+        fi.error = err?.message ?? String(err);
+        this._render();
+      }
+    }
+  }
+
+  async _applyFirstDraft() {
+    const fi = this._firstImport;
+    if (!fi?.draftConfig || !this._api || !this._entryId) {
+      return;
+    }
+    const payload = clonePlain(fi.draftConfig) ?? {};
+    delete payload.revision;
+    try {
+      const result = await this._api.applyDraft(
+        this._entryId,
+        fi.baseRevision,
+        payload,
+      );
+      if (!this._firstImport) {
+        return;
+      }
+      if (result?.error === "revision_conflict") {
+        fi.conflictRevision = result.current_revision ?? null;
+        fi.error =
+          `Revisionkonflikt: Die aktive Konfiguration hat inzwischen die Revision ` +
+          `${result.current_revision ?? "?"}. Der Entwurf wurde nicht übernommen. ` +
+          `Bitte die Konfiguration neu laden.`;
+        this._render();
+        return;
+      }
+      if (result?.error || result?.applied !== true) {
+        fi.error = result?.message ?? result?.error ?? "Übernehmen fehlgeschlagen.";
+        this._render();
+        return;
+      }
+      fi.reloadRequired = result.reload_required === true;
+      fi.conflictRevision = null;
+      fi.error = null;
+      if (typeof result.revision === "number") {
+        fi.baseRevision = result.revision;
+      }
+      fi.notice = fi.reloadRequired
+        ? "Entwurf übernommen. Für die strukturelle Änderung muss die Integration neu geladen werden."
+        : "Entwurf übernommen.";
+      await this._loadConfig(this._entryId);
+      if (!fi.reloadRequired) {
+        this._firstImport = null;
+      }
+      this._render();
+    } catch (err) {
+      if (this._firstImport) {
+        this._firstImport.error = err?.message ?? String(err);
+        this._render();
+      }
+    }
+  }
+
+  async _discardFirstImport() {
+    if (!this._api || !this._entryId) {
+      return;
+    }
+    try {
+      await this._api.discardDraft(this._entryId);
+    } catch {
+      // Closing the first-import section restores the active view either way.
+    }
+    this._firstImport = null;
+    this._focusField = null;
+    await this._loadConfig(this._entryId);
+    if (this._state) {
+      this._render();
+    }
+  }
+
+  async _reloadFirstConfig() {
+    const fi = this._ensureFirstImport();
+    if (!this._api || !this._entryId) {
+      return;
+    }
+    await this._loadConfig(this._entryId);
+    fi.draftConfig = null;
+    fi.conflictRevision = null;
+    fi.error = null;
+    fi.reloadRequired = false;
+    fi.baseRevision =
+      typeof this._configRevision === "number"
+        ? this._configRevision
+        : (this._state?.revision ?? fi.baseRevision);
+    fi.notice = "Aktive Konfiguration neu geladen.";
+    this._render();
+  }
   async _runSimulation() {
     const sim = this._simulation;
     if (!sim || sim.running || !this._api || !this._entryId) {
@@ -806,7 +1067,7 @@ class SolarWindowSystemPanel extends HTMLElement {
   _renderError() {
     // I4: a poll transport error must not wipe the editor either;
     // this._error is shown in the banner once the editor closes.
-    if (this._editing) {
+    if (this._renderBlocked()) {
       return;
     }
     if (this._state) {
@@ -1065,6 +1326,9 @@ class SolarWindowSystemPanel extends HTMLElement {
 
     if (rows.length === 0) {
       html += `<div class="empty">Keine Fenster vorhanden.</div>`;
+      if (!this._editing && deps.shouldShowImportSection(rows)) {
+        html += this._firstImportHtml(esc);
+      }
       if (this._editing) {
         html += this._editHtml(esc);
       }
@@ -1151,6 +1415,18 @@ class SolarWindowSystemPanel extends HTMLElement {
       }
       return { kind: "sim-manual", selectionStart, selectionEnd };
     }
+    if (active.matches?.("textarea[data-import-first-text]")) {
+      let selectionStart = null;
+      let selectionEnd = null;
+      try {
+        selectionStart = active.selectionStart;
+        selectionEnd = active.selectionEnd;
+      } catch {
+        selectionStart = null;
+        selectionEnd = null;
+      }
+      return { kind: "first-import", selectionStart, selectionEnd };
+    }
     if (active.matches?.("textarea[data-import-text]")) {
       let selectionStart = null;
       let selectionEnd = null;
@@ -1198,6 +1474,24 @@ class SolarWindowSystemPanel extends HTMLElement {
           } catch {
             // Selection restore is best-effort (guarded per ruling).
           }
+        }
+        return;
+      }
+      if (preFocus?.kind === "first-import") {
+        const textarea = this.shadowRoot.querySelector("textarea[data-import-first-text]");
+        if (textarea) {
+          textarea.focus();
+          const [start, end] = deps.selectionRangeForRestore(
+            textarea.value.length,
+            preFocus.selectionStart,
+            preFocus.selectionEnd,
+          );
+          try {
+            textarea.setSelectionRange(start, end);
+          } catch {
+            // Selection restore is best-effort (guarded per ruling).
+          }
+          this._focusField = null;
         }
         return;
       }

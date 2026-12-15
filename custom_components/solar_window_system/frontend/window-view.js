@@ -351,3 +351,13 @@ export function selectionRangeForRestore(textLength, selectionStart, selectionEn
   }
   return [len, len];
 }
+
+/**
+ * Whether the first-import section (legacy JSON intake for a fresh
+ * entry) should be shown for a windows list: exactly when the list
+ * is a known, empty array. Windows present, or an unknown/absent
+ * list (still loading), hide it. Pure, no DOM.
+ */
+export function shouldShowImportSection(windows) {
+  return Array.isArray(windows) && windows.length === 0;
+}

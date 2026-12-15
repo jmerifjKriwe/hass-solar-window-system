@@ -13,6 +13,7 @@ import {
   ruleStateLabel,
   selectionRangeForRestore,
   setWindowFieldValue,
+  shouldShowImportSection,
 } from "../../custom_components/solar_window_system/frontend/window-view.js";
 
 const MIXED_STATE = {
@@ -265,5 +266,24 @@ describe("focus restore helpers (pure)", () => {
     assert.deepEqual(selectionRangeForRestore(20, null, null), [20, 20]);
     assert.deepEqual(selectionRangeForRestore(20, undefined, 3), [20, 20]);
     assert.deepEqual(selectionRangeForRestore(20, NaN, NaN), [20, 20]);
+  });
+});
+
+describe("first-import section visibility (pure)", () => {
+  test("zero windows -> shown", () => {
+    assert.equal(shouldShowImportSection([]), true);
+  });
+  test("windows present -> not shown in live view", () => {
+    assert.equal(shouldShowImportSection([{ windowId: "w1" }]), false);
+    assert.equal(
+      shouldShowImportSection([{ windowId: "w1" }, { windowId: "w2" }]),
+      false,
+    );
+  });
+  test("unknown/absent list (still loading) -> not shown", () => {
+    assert.equal(shouldShowImportSection(null), false);
+    assert.equal(shouldShowImportSection(undefined), false);
+    assert.equal(shouldShowImportSection({}), false);
+    assert.equal(shouldShowImportSection("w1"), false);
   });
 });
