@@ -1,0 +1,141 @@
+"""Tests for SolarCoordinator using the pytest-homeassistant hass fixture."""
+
+# ruff: noqa: I001
+# importorskip must run before the Home Assistant imports below (bare
+# system python has no homeassistant package and skips this module).
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
+
+import pytest
+
+pytest.importorskip("homeassistant")
+
+from custom_components.solar_window_system.const import (  # noqa: E402
+    DEFAULT_ENTITY_IDS,
+    DEFAULT_EVAL_INTERVAL_S,
+    DOMAIN,
+)
+from custom_components.solar_window_system.coordinator import (  # noqa: E402
+    SolarCoordinator,
+)
+from custom_components.solar_window_system.engine.engine import (  # noqa: E402
+    StepResult,
+    SystemConfig,
+    WindowConfig,
+)
+from custom_components.solar_window_system.engine.model import SiteConfig  # noqa: E402
+from custom_components.solar_window_system.engine.window import WindowGeometry  # noqa: E402
+from custom_components.solar_window_system.snapshot import SnapshotConfig  # noqa: E402
+from homeassistant.helpers.update_coordinator import UpdateFailed  # noqa: E402
+
+SITE = SiteConfig(latitude_deg=50.29, longitude_deg=8.87, timezone_name="Europe/Berlin")
+WINDOW_ID = "w1"
+
+
+def make_engine_config() -> SystemConfig:
+    window = WindowConfig(
+        window_id=WINDOW_ID,
+        name="Test window",
+        geometry=WindowGeometry(
+            window_id=WINDOW_ID,
+            azimuth_deg=180.0,
+            width_m=1.2,
+            height_m=1.0,
+            frame_width_m=0.125,
+        ),
+        schwelle_poa_an=300.0,
+        schwelle_poa_diffus=100.0,
+        schwelle_poa_c=250.0,
+        temp_innen_a=22.0,
+        temp_innen_b=22.0,
+        temp_innen_c=22.0,
+        temp_aussen_a=15.0,
+        temp_aussen_b=15.0,
+        temp_aussen_c=15.0,
+        temp_prognose_c=28.0,
+    )
+    return SystemConfig(site=SITE, windows=(window,))
+
+
+def make_coordinator(hass) -> SolarCoordinator:
+    started_at = datetime.now(UTC) - timedelta(minutes=5)
+    snapshot_config = SnapshotConfig(
+        entity_ids=dict(DEFAULT_ENTITY_IDS),
+        indoor_entity_ids={WINDOW_ID: "sensor.indoor_w1"},
+        site=SITE,
+        started_at=started_at,
+    )
+    return SolarCoordinator(hass, make_engine_config(), snapshot_config)
+
+
+async def set_all_states(hass) -> None:
+    values = {
+        "sensor.weather_station_solar_radiation": ("0.0", {"unit_of_measurement": "W/m²"}),
+        "sensor.weather_station_outdoor_temperature": ("21.5", {"unit_of_measurement": "°C"}),
+        "sensor.weather_station_wind_speed": ("10", {"unit_of_measurement": "km/h"}),
+        "sensor.weather_station_wind_gust_speed": ("15", {"unit_of_measurement": "km/h"}),
+        "sensor.pirateweather_daytime_high_temperature_0d": (
+            "26",
+            {"unit_of_measurement": "°C"},
+        ),
+        "sensor.pirateweather_daytime_high_temperature_time_0d": (
+            "2026-06-21T13:00:00+00:00",
+            {},
+        ),
+        "sensor.temperature_forecast_next_hour": (
+            "22",
+            {"unit_of_measurement": "°C", "in_1h": 22.0, "in_2h": 23.5},
+        ),
+        "binary_sensor.wetter_schlechtes_wetter": ("off", {}),
+        "input_boolean.solar_maintenance_mode": ("off", {}),
+        "sensor.indoor_w1": ("22.0", {"unit_of_measurement": "°C"}),
+    }
+    for entity_id, (state, attributes) in values.items():
+        hass.states.async_set(entity_id, state, attributes)
+
+
+async def test_coordinator_step_stores_state_and_returns_result(hass) -> None:
+    coordinator = make_coordinator(hass)
+    assert coordinator.last_result is None
+    assert coordinator.update_interval == timedelta(seconds=DEFAULT_EVAL_INTERVAL_S)
+    assert coordinator.name == DOMAIN
+
+    await set_all_states(hass)
+
+    result = await coordinator.async_step()
+
+    assert isinstance(result, StepResult)
+    assert coordinator.last_result is result
+    assert WINDOW_ID in result.windows
+    assert result.engine_state.last_eval_at == result.evaluated_at
+    assert abs((datetime.now(UTC) - result.evaluated_at).total_seconds()) < 60
+
+    second = await coordinator.async_step()
+    assert coordinator.last_result is second
+    assert second.engine_state.last_eval_at == second.evaluated_at
+    assert second.evaluated_at >= result.evaluated_at
+
+
+async def test_coordinator_update_data_wraps_step(hass) -> None:
+    coordinator = make_coordinator(hass)
+    await set_all_states(hass)
+
+    result = await coordinator._async_update_data()
+
+    assert isinstance(result, StepResult)
+    assert coordinator.last_result is result
+
+
+async def test_coordinator_update_data_raises_update_failed_on_error(hass, monkeypatch) -> None:
+    coordinator = make_coordinator(hass)
+    monkeypatch.setattr(
+        coordinator.snapshot_builder,
+        "build",
+        Mock(side_effect=RuntimeError("boom")),
+    )
+
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
