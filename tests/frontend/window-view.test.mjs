@@ -1,0 +1,174 @@
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  buildWindowRows,
+  escapeHtml,
+  normalizeRuleState,
+  qualityLabel,
+  ruleLabel,
+  ruleStateLabel,
+} from "../../custom_components/solar_window_system/frontend/window-view.js";
+
+const MIXED_STATE = {
+  entry_id: "entry1",
+  revision: 3,
+  last_raw_unknown: true,
+  restore_complete: true,
+  windows: {
+    w1: { shading: "on", close_window: "off", ventilate: null, wind_cooling: "off" },
+    w2: { shading: "off", close_window: "unknown", ventilate: "on", wind_cooling: "off" },
+  },
+  last_result: {
+    taken_at: "2026-06-01T10:00:00+02:00",
+    policy: "live",
+    windows: {
+      w1: {
+        load: null,
+        rules: {
+          shading: {
+            decision: "on",
+            raw_decision: "on",
+            mode: 2,
+            reason: "shading_active",
+            reason_text_key: "reason.shading_active",
+            conditions: [
+              { key: "visible", state: "TRUE", value: null, threshold: null },
+              { key: "poa", state: "FALSE", value: 120.5, threshold: 300 },
+            ],
+            load: null,
+          },
+          ventilate: {
+            decision: "unknown",
+            raw_decision: "unknown",
+            mode: 0,
+            reason: "mandatory_input_missing",
+            reason_text_key: "reason.mandatory_input_missing",
+            conditions: [{ key: "indoor", state: "UNKNOWN", value: null, threshold: null }],
+            load: null,
+          },
+        },
+        modes: [],
+      },
+    },
+  },
+};
+
+describe("buildWindowRows", () => {
+  test("maps confirmed on/off/null to on/off/unknown with German labels", () => {
+    const rows = buildWindowRows(MIXED_STATE);
+    assert.equal(rows.length, 2);
+    const w1 = rows[0];
+    assert.equal(w1.windowId, "w1");
+    assert.equal(w1.name, "w1"); // no name in get_state payload: fall back to id
+    assert.deepEqual(
+      w1.rules.map((r) => [r.kind, r.label, r.state]),
+      [
+        ["shading", "Beschattung", "on"],
+        ["close_window", "Fenster schließen", "off"],
+        ["ventilate", "Lüften", "unknown"],
+        ["wind_cooling", "Windkühlung", "off"],
+      ],
+    );
+  });
+
+  test("merges trace mode/reason/conditions from last_result", () => {
+    const rows = buildWindowRows(MIXED_STATE);
+    const shading = rows[0].rules[0];
+    assert.equal(shading.mode, 2);
+    assert.equal(shading.reason, "shading_active");
+    assert.equal(shading.reasonTextKey, "reason.shading_active");
+    assert.equal(shading.rawState, "on");
+    assert.equal(shading.conditions.length, 2);
+    const ventilate = rows[0].rules[2];
+    assert.equal(ventilate.state, "unknown");
+    assert.equal(ventilate.reasonTextKey, "reason.mandatory_input_missing");
+  });
+
+  test("flags dataProblem when any rule is unknown or raw decisions degraded", () => {
+    const rows = buildWindowRows(MIXED_STATE);
+    assert.equal(rows[0].dataProblem, true); // ventilate unknown
+    assert.equal(rows[1].dataProblem, true); // close_window unknown + degraded
+    const ok = buildWindowRows({
+      last_raw_unknown: false,
+      windows: { w1: { shading: "off" } },
+      last_result: null,
+    });
+    assert.equal(ok[0].dataProblem, false);
+  });
+
+  test("unknown rule kinds pass through verbatim and do not crash", () => {
+    const rows = buildWindowRows({
+      last_raw_unknown: false,
+      windows: { w9: { telepathy: "on", shading: "off" } },
+      last_result: null,
+    });
+    assert.equal(rows[0].rules[0].kind, "telepathy");
+    assert.equal(rows[0].rules[0].label, "telepathy");
+    assert.equal(rows[0].rules[0].state, "on");
+    assert.equal(ruleLabel("telepathy"), "telepathy");
+    assert.equal(ruleLabel(null), "unknown");
+  });
+
+  test("empty or missing windows yield no rows and do not crash", () => {
+    assert.deepEqual(buildWindowRows({ windows: {}, last_result: null }), []);
+    assert.deepEqual(buildWindowRows({}), []);
+    assert.deepEqual(buildWindowRows(null), []);
+    assert.deepEqual(buildWindowRows(undefined), []);
+    assert.deepEqual(buildWindowRows({ windows: { w1: {} } })[0].rules, []);
+  });
+
+  test("null confirmed decision without trace stays unknown, never off", () => {
+    const rows = buildWindowRows({
+      windows: { w1: { shading: null } },
+      last_result: null,
+    });
+    assert.equal(rows[0].rules[0].state, "unknown");
+  });
+});
+
+describe("state and quality labels", () => {
+  test("normalizeRuleState covers on/off/unknown/null/garbage", () => {
+    assert.equal(normalizeRuleState("on"), "on");
+    assert.equal(normalizeRuleState("off"), "off");
+    assert.equal(normalizeRuleState("unknown"), "unknown");
+    assert.equal(normalizeRuleState(null), "unknown");
+    assert.equal(normalizeRuleState(undefined), "unknown");
+    assert.equal(normalizeRuleState("ON"), "unknown");
+  });
+
+  test("ruleStateLabel distinguishes unknown from off", () => {
+    assert.equal(ruleStateLabel("on"), "Ein");
+    assert.equal(ruleStateLabel("off"), "Aus");
+    assert.equal(ruleStateLabel("unknown"), "Unbekannt");
+    assert.notEqual(ruleStateLabel("unknown"), ruleStateLabel("off"));
+  });
+
+  test("qualityLabel maps last_raw_unknown", () => {
+    assert.deepEqual(qualityLabel({ last_raw_unknown: false }), {
+      key: "ok",
+      label: "OK",
+      isProblem: false,
+    });
+    const degraded = qualityLabel({ last_raw_unknown: true });
+    assert.equal(degraded.key, "degraded");
+    assert.equal(degraded.isProblem, true);
+    const unknown = qualityLabel({ last_raw_unknown: null });
+    assert.equal(unknown.key, "unknown");
+    assert.equal(unknown.isProblem, true);
+    assert.equal(qualityLabel(null).key, "unknown");
+    assert.equal(qualityLabel({ quality: "ok" }).key, "ok");
+  });
+});
+
+describe("escapeHtml", () => {
+  test("escapes markup, quotes and ampersands", () => {
+    assert.equal(
+      escapeHtml(`<img src=x onerror="alert(1)"> & ' &`),
+      "&lt;img src=x onerror=&quot;alert(1)&quot;&gt; &amp; &#39; &amp;",
+    );
+    assert.equal(escapeHtml(null), "");
+    assert.equal(escapeHtml(undefined), "");
+    assert.equal(escapeHtml(42), "42");
+  });
+});

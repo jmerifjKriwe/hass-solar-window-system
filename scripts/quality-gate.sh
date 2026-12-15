@@ -52,6 +52,10 @@ run_check "Pyright (type checking)" \
 run_check "Pytest (test suite)" \
     "python -m pytest tests/ -v --tb=short"
 
+# 5. Node frontend tests (panel view-model, no deps)
+run_check "Node frontend tests" \
+    "node --test tests/frontend/*.test.mjs"
+
 # Summary
 echo "========================================="
 echo "  Quality Gate Summary"

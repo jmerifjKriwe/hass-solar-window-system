@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Solar Window System – Mock-Harness (nur Entwicklung)</title>
+<style>
+  body { font-family: sans-serif; margin: 16px; background: #fafafa; color: #212121; }
+  .scene-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .scene-bar button { padding: 6px 12px; cursor: pointer; }
+  .scene-bar button[aria-pressed="true"] { font-weight: 700; outline: 2px solid #03a9f4; }
+  pre { background: #eee; padding: 8px; overflow-x: auto; }
+</style>
+</head>
+<body>
+<p>
+  Dev-only mock harness: lädt dieselben Module wie das HA-Panel
+  (<code>panel.js</code>, <code>api.js</code>, …) mit Fixture-Antworten statt
+  einer HA-Verbindung. Diese Seite wird nirgends in HA registriert.
+  Server muss das Repo-Root bedienen, z. B.
+  <code>python3 -m http.server</code> im Repo-Root und
+  <code>http://localhost:8000/tests/frontend/mock/</code> öffnen.
+</p>
+<div class="scene-bar" id="scene-bar">
+  <button type="button" data-scene="normal" aria-pressed="true">Normal gemischt</button>
+  <button type="button" data-scene="ok">Alles bekannt / OK</button>
+  <button type="button" data-scene="empty">Leere Fensterliste</button>
+</div>
+<p>Letzte Transport-Nachricht: <code id="last-msg">(noch keine)</code></p>
+<div id="panel-host"></div>
+
+<script type="module">
+import "../../../custom_components/solar_window_system/frontend/panel.js?v=mock-1";
+
+const FIXTURES = {
+  // Real-shaped get_state payload: shading ON with a condition chain,
+  // ventilate UNKNOWN (confirmed null), raw decisions degraded.
+  normal: {
+    entry_id: "mock_entry",
+    revision: 7,
+    last_raw_unknown: true,
+    restore_complete: true,
+    windows: {
+      w1: { shading: "on", close_window: "off", ventilate: null, wind_cooling: "off" },
+      w2: { shading: "off", close_window: "off", ventilate: "on", wind_cooling: "unknown" },
+    },
+    last_result: {
+      taken_at: "2026-06-01T10:00:00+02:00",
+      policy: "live",
+      not_live_equivalent: false,
+      resolution_limited: false,
+      windows: {
+        w1: {
+          load: { beam_wm2: 640.0, diffuse_wm2: 90.0, total_wm2: 730.0, total_w: 876.0, visible: true, shading_factor: 0.0, effective_area_m2: 1.2 },
+          rules: {
+            shading: {
+              decision: "on",
+              raw_decision: "on",
+              mode: 2,
+              reason: "shading_active",
+              reason_text_key: "reason.shading_active",
+              conditions: [
+                { key: "visible", state: "TRUE", value: null, threshold: null },
+                { key: "poa_total", state: "TRUE", value: 730.0, threshold: 300.0 },
+                { key: "poa_diffuse", state: "FALSE", value: 90.0, threshold: 1000.0 },
+              ],
+              load: null,
+            },
+            ventilate: {
+              decision: "unknown",
+              raw_decision: "unknown",
+              mode: 0,
+              reason: "mandatory_input_missing",
+              reason_text_key: "reason.mandatory_input_missing",
+              conditions: [
+                { key: "indoor_temp", state: "UNKNOWN", value: null, threshold: null },
+              ],
+              load: null,
+            },
+          },
+          modes: [],
+        },
+        w2: { load: null, rules: {}, modes: [] },
+      },
+    },
+  },
+  ok: {
+    entry_id: "mock_entry",
+    revision: 8,
+    last_raw_unknown: false,
+    restore_complete: true,
+    windows: {
+      w1: { shading: "off", close_window: "off", ventilate: "off", wind_cooling: "off" },
+    },
+    last_result: null,
+  },
+  empty: {
+    entry_id: "mock_entry",
+    revision: 9,
+    last_raw_unknown: null,
+    restore_complete: false,
+    windows: {},
+    last_result: null,
+  },
+};
+
+let currentScene = "normal";
+const lastMsgEl = document.getElementById("last-msg");
+
+// Mock entry override: panel config takes precedence, this is the
+// fallback path exercised when no config entry_id is present.
+window.__solarWindowMockEntryId = "mock_entry";
+
+const fakeHass = {
+  connection: {
+    sendMessagePromise(msg) {
+      console.info("[mock] sendMessagePromise", msg);
+      lastMsgEl.textContent = JSON.stringify(msg);
+      if (msg.type !== "solar_window_system/get_state" || msg.entry_id !== "mock_entry") {
+        console.error("[mock] unexpected message shape", msg);
+      }
+      return Promise.resolve(structuredClone(FIXTURES[currentScene]));
+    },
+  },
+};
+
+const host = document.getElementById("panel-host");
+const panel = document.createElement("solar-window-system-panel");
+panel.config = { entry_id: "mock_entry" };
+host.appendChild(panel);
+panel.hass = fakeHass;
+
+document.getElementById("scene-bar").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-scene]");
+  if (!button) {
+    return;
+  }
+  currentScene = button.dataset.scene;
+  for (const btn of document.querySelectorAll("button[data-scene]")) {
+    btn.setAttribute("aria-pressed", String(btn === button));
+  }
+  // Remount so polling restarts immediately against the new fixture.
+  panel.remove();
+  host.appendChild(panel);
+  panel.hass = fakeHass;
+});
+</script>
+</body>
+</html>

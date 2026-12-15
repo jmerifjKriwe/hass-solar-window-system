@@ -40,6 +40,7 @@ PLATFORMS = ["binary_sensor", "sensor"]
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up one Solar Window System entry."""
     from .coordinator import SolarCoordinator
+    from .panel import async_register_sidebar_panel
     from .websocket_api import async_register_websocket_api
 
     try:
@@ -68,6 +69,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "simulation_jobs": {},
     }
     async_register_websocket_api(hass)
+    await async_register_sidebar_panel(hass, entry)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     await hass.async_block_till_done()

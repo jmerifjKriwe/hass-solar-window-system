@@ -708,3 +708,39 @@ async def test_apply_replace_failure_leaves_entry_ahead_and_converges(
     assert new_runtime is not runtime_before
     assert new_runtime.config_revision == 1
     assert new_runtime.config.windows[0].schwelle_poa_an == pytest.approx(500.0)
+
+
+async def test_panel_registered_admin_only_with_versioned_module(hass, hass_ws_client) -> None:
+    """async_setup_entry registers the sidebar panel once (Task 11)."""
+    from pathlib import Path
+
+    # Bringing up the websocket client also sets up the http component,
+    # so hass.http exists when the entry registers its static assets.
+    await hass_ws_client()
+    await setup_entry(hass)
+    domain_data = hass.data[DOMAIN]
+    assert domain_data.get("panel_registered") is True
+
+    panels = hass.data.get("frontend_panels", {})
+    panel = panels["solar-window-system"]
+    assert panel.require_admin is True
+    assert panel.show_in_sidebar is True
+    assert panel.sidebar_title == "Solar Window System"
+    assert panel.sidebar_icon == "mdi:window-maximize"
+    assert panel.config["entry_id"] == ENTRY_ID
+
+    manifest_path = (
+        Path(__file__).resolve().parents[1]
+        / "custom_components"
+        / "solar_window_system"
+        / "manifest.json"
+    )
+    version = json.loads(manifest_path.read_text())["version"]
+    module_url = panel.config["_panel_custom"]["module_url"]
+    assert module_url == f"/solar_window_system_panel/panel.js?v={version}"
+
+    # Static assets are served (cache-disabled) under the panel prefix.
+    http = getattr(hass, "http", None)
+    assert http is not None
+    canonicals = {resource.canonical for resource in http.app.router.resources()}
+    assert "/solar_window_system_panel" in canonicals
