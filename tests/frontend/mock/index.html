@@ -26,11 +26,12 @@
   <button type="button" data-scene="empty">Leere Fensterliste</button>
   <button type="button" data-scene="draft">Entwurf-Szene</button>
 </div>
+<button type="button" id="error-toggle">Backend-Fehler (get_state) simulieren</button>
 <p>Letzte Transport-Nachricht: <code id="last-msg">(noch keine)</code></p>
 <div id="panel-host"></div>
 
 <script type="module">
-import "../../../custom_components/solar_window_system/frontend/panel.js?v=mock-2";
+import "../../../custom_components/solar_window_system/frontend/panel.js?v=mock-3";
 
 const LOAD_W1 = { beam_wm2: 640.0, diffuse_wm2: 90.0, total_wm2: 730.0, total_w: 876.0, visible: true, shading_factor: 0.0, effective_area_m2: 1.2 };
 
@@ -133,12 +134,14 @@ const backend = {
   active: initialActiveConfig(),
   draft: null,
   revision: 7,
+  errorState: false,
 };
 
 function resetBackend(scene) {
   backend.active = initialActiveConfig();
   backend.draft = null;
   backend.revision = 7;
+  backend.errorState = false;
   if (scene === "draft") {
     const draft = structuredClone(backend.active);
     draft.windows[0].schwelle_poa_an = 150.0;
@@ -261,6 +264,9 @@ const fakeHass = {
       }
       switch (type) {
         case "solar_window_system/get_state": {
+          if (backend.errorState) {
+            return Promise.resolve({ error: "mock_backend_error", entry_id: "mock_entry" });
+          }
           const state = structuredClone(FIXTURES[currentScene]);
           state.revision = backend.revision;
           state.sun = { elevation_deg: 38.5, azimuth_deg: 205.2 };
@@ -321,6 +327,11 @@ const panel = document.createElement("solar-window-system-panel");
 panel.config = { entry_id: "mock_entry" };
 host.appendChild(panel);
 panel.hass = fakeHass;
+
+document.getElementById("error-toggle").addEventListener("click", () => {
+  backend.errorState = !backend.errorState;
+  console.info("[mock] errorState =", backend.errorState);
+});
 
 document.getElementById("scene-bar").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-scene]");

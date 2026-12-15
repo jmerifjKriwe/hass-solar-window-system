@@ -59,6 +59,8 @@ function loadDeps() {
         EDITABLE_WINDOW_FIELDS: windowView.EDITABLE_WINDOW_FIELDS,
         getWindowFieldValue: windowView.getWindowFieldValue,
         setWindowFieldValue: windowView.setWindowFieldValue,
+        resolveFocusRestore: windowView.resolveFocusRestore,
+        selectionRangeForRestore: windowView.selectionRangeForRestore,
         buildConditionRows: debugView.buildConditionRows,
         formatConditionValue: debugView.formatConditionValue,
         buildFacadeDiagram: configDiagram.buildFacadeDiagram,
@@ -755,7 +757,7 @@ class SolarWindowSystemPanel extends HTMLElement {
     return `<div class="diagram-wrap">${deps.renderFacadeDiagram(model)}</div>`;
   }
 
-  _editHtml(esc) {
+  _editHtml(esc, topBanner = "") {
     const deps = this._deps;
     const edit = this._editing;
     const draftWindow = this._draftWindow();
@@ -765,6 +767,7 @@ class SolarWindowSystemPanel extends HTMLElement {
     html +=
       `<div class="window-title">Fenster bearbeiten: ${esc(displayName)} ` +
       `<span class="window-id">${esc(edit.windowId)}</span></div>`;
+    html += topBanner;
     html += `<div class="preview-badge">Vorschau mit aktuellem Zustand</div>`;
     html += `<div class="edit-hint">Änderungen werden als Entwurf gespeichert und sofort gegen eine Kopie des Live-Zustands geprüft (Backend-Vorschau). Erst „Übernehmen“ macht den Entwurf aktiv.</div>`;
     if (edit.error) {
@@ -852,7 +855,17 @@ class SolarWindowSystemPanel extends HTMLElement {
     let html = `<style>${deps.PANEL_CSS}</style>`;
 
     if (state?.error) {
-      html += `<div class="banner banner-error">Fehler vom Backend: ${esc(state.error)} (entry_id: ${esc(state.entry_id ?? "–")})</div>`;
+      const errorBanner = `<div class="banner banner-error">Fehler vom Backend: ${esc(state.error)} (entry_id: ${esc(state.entry_id ?? "–")})</div>`;
+      if (this._editing) {
+        // A backend error payload must not detonate the editor (its
+        // Apply/Discard controls included): render the normal editing
+        // frame with the error as a banner inside it, restore focus.
+        html += this._editHtml(esc, errorBanner);
+        this.shadowRoot.innerHTML = html;
+        this._restoreFocus(preFocus);
+        return;
+      }
+      html += errorBanner;
       this.shadowRoot.innerHTML = html;
       return;
     }
@@ -941,38 +954,59 @@ class SolarWindowSystemPanel extends HTMLElement {
       return null;
     }
     if (active.matches?.("textarea[data-import-text]")) {
-      return { kind: "import" };
+      let selectionStart = null;
+      let selectionEnd = null;
+      try {
+        selectionStart = active.selectionStart;
+        selectionEnd = active.selectionEnd;
+      } catch {
+        selectionStart = null;
+        selectionEnd = null;
+      }
+      return { kind: "import", selectionStart, selectionEnd };
     }
     const field = active.getAttribute?.("data-edit-field");
     return field ? { kind: "field", field } : null;
   }
 
   _restoreFocus(preFocus) {
-    // I4: whatever editor element was focused before the re-render
-    // (numeric field or import textarea) gets focus back afterwards,
-    // so neither a poll nor a preview refresh steals text focus.
+    // Whatever editor element was focused before the re-render (numeric
+    // field or import textarea) gets focus back afterwards, so neither
+    // a poll nor a preview refresh steals text focus. A successful
+    // restore in ANY branch clears _focusField, so no stale numeric
+    // fallback can steal focus on a later render (I4 hygiene).
+    const deps = this._deps;
     try {
-      if (preFocus?.kind === "import") {
+      const target = deps.resolveFocusRestore(preFocus, this._focusField);
+      if (!target) {
+        return;
+      }
+      if (target.kind === "import") {
         const textarea = this.shadowRoot.querySelector("textarea[data-import-text]");
         if (textarea) {
           textarea.focus();
-          const len = textarea.value.length;
-          textarea.setSelectionRange?.(len, len);
-          return;
+          const [start, end] = deps.selectionRangeForRestore(
+            textarea.value.length,
+            target.selectionStart,
+            target.selectionEnd,
+          );
+          try {
+            textarea.setSelectionRange(start, end);
+          } catch {
+            // Selection restore is best-effort (guarded per ruling).
+          }
+          this._focusField = null;
         }
-      }
-      const field = preFocus?.kind === "field" ? preFocus.field : this._focusField;
-      if (!field) {
         return;
       }
-      this._focusField = null;
       const input = this.shadowRoot.querySelector(
-        `input[data-edit-field="${CSS.escape(field)}"]`,
+        `input[data-edit-field="${CSS.escape(target.field)}"]`,
       );
       if (input) {
         input.focus();
         const len = input.value.length;
         input.setSelectionRange?.(len, len);
+        this._focusField = null;
       }
     } catch {
       // Focus restore is a convenience only.

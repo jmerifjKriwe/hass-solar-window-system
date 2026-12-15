@@ -296,3 +296,58 @@ export function setWindowFieldValue(windowConfig, field, value) {
   current[parts[parts.length - 1]] = value;
   return windowConfig;
 }
+
+/** Finite number or null (focus-restore descriptors are plain data). */
+function finiteNumberOrNull(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Decide what a re-render should restore focus to, from the focus
+ * captured before the DOM swap (preFocus) and the last-edited numeric
+ * field (_focusField fallback): an import-textarea capture always
+ * wins (so a stale _focusField cannot steal focus afterwards), then
+ * a numeric-field capture, then the _focusField fallback.
+ * Returns {kind:"import", selectionStart, selectionEnd},
+ * {kind:"field", field}, or null. Pure, no DOM.
+ */
+export function resolveFocusRestore(preFocus, focusField) {
+  if (isPlainObject(preFocus) && preFocus.kind === "import") {
+    return {
+      kind: "import",
+      selectionStart: finiteNumberOrNull(preFocus.selectionStart),
+      selectionEnd: finiteNumberOrNull(preFocus.selectionEnd),
+    };
+  }
+  if (
+    isPlainObject(preFocus) &&
+    preFocus.kind === "field" &&
+    typeof preFocus.field === "string" &&
+    preFocus.field
+  ) {
+    return { kind: "field", field: preFocus.field };
+  }
+  if (typeof focusField === "string" && focusField) {
+    return { kind: "field", field: focusField };
+  }
+  return null;
+}
+
+/**
+ * Selection range to re-apply after a focus restore: the captured
+ * range clamped into [0, textLength] (order normalized), or the
+ * end-of-text caret when no usable range was captured. Pure.
+ */
+export function selectionRangeForRestore(textLength, selectionStart, selectionEnd) {
+  const len =
+    typeof textLength === "number" && Number.isFinite(textLength) && textLength > 0
+      ? Math.floor(textLength)
+      : 0;
+  const clamp = (value) => Math.max(0, Math.min(len, Math.floor(value)));
+  if (finiteNumberOrNull(selectionStart) !== null && finiteNumberOrNull(selectionEnd) !== null) {
+    const a = clamp(selectionStart);
+    const b = clamp(selectionEnd);
+    return a <= b ? [a, b] : [b, a];
+  }
+  return [len, len];
+}

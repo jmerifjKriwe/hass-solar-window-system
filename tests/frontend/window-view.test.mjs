@@ -9,7 +9,9 @@ import {
   normalizeRuleState,
   qualityLabel,
   ruleLabel,
+  resolveFocusRestore,
   ruleStateLabel,
+  selectionRangeForRestore,
   setWindowFieldValue,
 } from "../../custom_components/solar_window_system/frontend/window-view.js";
 
@@ -221,5 +223,47 @@ describe("editable window fields", () => {
     assert.equal(win.schwelle_poa_an, 150);
     assert.equal(getWindowFieldValue(win, "geometry.height_m"), undefined);
     assert.equal(getWindowFieldValue(null, "geometry.width_m"), undefined);
+  });
+});
+
+describe("focus restore helpers (pure)", () => {
+  test("resolveFocusRestore: import capture wins over stale _focusField", () => {
+    assert.deepEqual(
+      resolveFocusRestore({ kind: "import", selectionStart: 11, selectionEnd: 19 }, "schwelle_poa_an"),
+      { kind: "import", selectionStart: 11, selectionEnd: 19 },
+    );
+    assert.deepEqual(resolveFocusRestore({ kind: "import" }, "schwelle_poa_an"), {
+      kind: "import",
+      selectionStart: null,
+      selectionEnd: null,
+    });
+  });
+
+  test("resolveFocusRestore: field capture, then _focusField fallback, then null", () => {
+    assert.deepEqual(resolveFocusRestore({ kind: "field", field: "width_m" }, "schwelle_poa_an"), {
+      kind: "field",
+      field: "width_m",
+    });
+    assert.deepEqual(resolveFocusRestore(null, "schwelle_poa_an"), {
+      kind: "field",
+      field: "schwelle_poa_an",
+    });
+    assert.equal(resolveFocusRestore(null, null), null);
+    assert.equal(resolveFocusRestore({}, ""), null);
+    assert.equal(resolveFocusRestore(undefined, undefined), null);
+  });
+
+  test("selectionRangeForRestore preserves and clamps ranges", () => {
+    assert.deepEqual(selectionRangeForRestore(20, 2, 9), [2, 9]);
+    assert.deepEqual(selectionRangeForRestore(20, 9, 2), [2, 9]);
+    assert.deepEqual(selectionRangeForRestore(5, 100, 200), [5, 5]);
+    assert.deepEqual(selectionRangeForRestore(20, -3, 4), [0, 4]);
+    assert.deepEqual(selectionRangeForRestore(0, 0, 0), [0, 0]);
+  });
+
+  test("selectionRangeForRestore falls back to end-of-text without a range", () => {
+    assert.deepEqual(selectionRangeForRestore(20, null, null), [20, 20]);
+    assert.deepEqual(selectionRangeForRestore(20, undefined, 3), [20, 20]);
+    assert.deepEqual(selectionRangeForRestore(20, NaN, NaN), [20, 20]);
   });
 });
