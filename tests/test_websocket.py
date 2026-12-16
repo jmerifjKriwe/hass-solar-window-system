@@ -1274,7 +1274,7 @@ async def test_preview_current_honors_draft_entity_bindings(
     hass, hass_ws_client, monkeypatch
 ) -> None:
     # Fixed clear-sky value: the test is about draft bindings, and a real sun
-    # position would make GHI 800 plausible in summer but SUSPICIOUS on a
+    # position would make GHI 100 plausible in summer but SUSPICIOUS on a
     # winter morning.
     monkeypatch.setattr(
         "custom_components.solar_window_system.snapshot.clear_sky_ghi",
@@ -1310,7 +1310,7 @@ async def test_preview_current_honors_draft_entity_bindings(
         {"type": f"{DOMAIN}/preview_current", "entry_id": ENTRY_ID, "draft": repointed_draft},
     )
     # Live binding has no usable GHI (load unknown); the repointed draft
-    # resolves GHI 800 through its own binding (load present).
+    # resolves GHI 100 through its own binding (load present).
     assert active_preview["result"]["windows"]["w1"]["load"] is None
     assert repoint_preview["result"]["windows"]["w1"]["load"] is not None
     assert builder.seen == seen_before
