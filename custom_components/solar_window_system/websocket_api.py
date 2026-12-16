@@ -75,7 +75,7 @@ from .thermal_calibration import (
     MIN_DAYS,
     O4_NOTE,
     THERMAL_STEP,
-    build_thermal_series,
+    build_thermal_series_timed,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -1473,11 +1473,47 @@ def _thermal_result_base(
         "entry_id": entry_id,
         "window_id": window_id,
         "room_key": room_key,
+        "source": None,
+        "truncated": False,
+        "resolution_limited": False,
+        "warnings": [],
         "feeds_rules": False,
         "note": O4_NOTE,
     }
     payload.update(extra)
     return payload
+
+
+def _thermal_load_fields(load: Any) -> dict[str, Any]:
+    source = getattr(load, "source", None)
+    source_value = str(getattr(source, "value", source)) if source is not None else None
+    truncated = bool(getattr(load, "truncated", False))
+    raw_warnings = getattr(load, "warnings", ()) or ()
+    return {
+        "source": source_value,
+        "truncated": truncated,
+        "resolution_limited": truncated or source_value == "statistics",
+        "warnings": [str(item) for item in raw_warnings],
+    }
+
+
+def _thermal_context(parsed: ParsedConfig, window_id: str) -> tuple[Any, str, str | None]:
+    """Resolve active window/room_key/bindings or an error code."""
+    window = next(
+        (w for w in parsed.engine_config.windows if w.window_id == window_id),
+        None,
+    )
+    if window is None:
+        return None, window_id, "unknown_window"
+    room_key = parsed.window_room_ids.get(window_id) or window_id
+    if not parsed.effective_indoor.get(window_id):
+        return window, room_key, "no_indoor"
+    entity_ids = parsed.snapshot_config.entity_ids
+    if KEY_TEMP_OUTDOOR not in entity_ids:
+        return window, room_key, "no_outdoor"
+    if KEY_GHI not in entity_ids:
+        return window, room_key, "no_ghi"
+    return window, room_key, None
 
 
 @require_admin
@@ -1506,13 +1542,22 @@ async def handle_calibrate_thermal(
     GHI * (g_value * effective glass area m²) in W as the solar_open_w heat
     input calibrate_thermal expects (see thermal_calibration.py). Snapshots
     missing any of the three readings are dropped, never interpolated.
+    Adjacent pairs are only paired when their timestamps differ by the grid
+    step exactly (15 min recorder; gaps are never crossed). Statistics-sourced
+    loads (source=statistics) are deduplicated to the hourly statistic grid
+    and calibrated with step_seconds=3600. The response carries source,
+    truncated, resolution_limited and the loader warnings.
 
     A valid calibration is persisted in the config entry under
     thermal[room_id or window_id] via the same async_update_entry path drafts
     use, bumping the config revision once and updating live parsed metadata
-    synchronously (non-structural: no reload). An invalid calibration (too
-    few usable samples or RMSE above the limit) returns valid=false with the
-    engine defaults and does NOT overwrite an existing stored calibration.
+    synchronously (non-structural: no reload). After every await the config
+    is re-read fresh and the expected revision is checked (CAS): a concurrent
+    draft apply/calibration returns revision_conflict instead of overwriting,
+    and room_key/bindings are re-validated against the fresh parsed config.
+    An invalid calibration (too few usable samples or RMSE above the limit)
+    returns valid=false with the engine defaults and does NOT overwrite an
+    existing stored calibration.
 
     O4: the stored calibration is never read by any rule, policy or
     evaluate() call; every response carries feeds_rules=false and O4_NOTE.
@@ -1555,36 +1600,13 @@ async def handle_calibrate_thermal(
     days = days_raw
 
     runtime: DecisionRuntime = store["runtime"]
+    expected_revision = runtime.config_revision
     parsed = _current_parsed(store)
-    window = next(
-        (w for w in parsed.engine_config.windows if w.window_id == window_id),
-        None,
-    )
-    if window is None:
+    window, room_key, context_error = _thermal_context(parsed, window_id)
+    if context_error is not None:
         connection.send_result(
             msg["id"],
-            _thermal_result_base(entry_id, window_id, None, error="unknown_window"),
-        )
-        return
-
-    room_key = parsed.window_room_ids.get(window_id) or window_id
-    if not parsed.effective_indoor.get(window_id):
-        connection.send_result(
-            msg["id"],
-            _thermal_result_base(entry_id, window_id, room_key, error="no_indoor"),
-        )
-        return
-    entity_ids = parsed.snapshot_config.entity_ids
-    if KEY_TEMP_OUTDOOR not in entity_ids:
-        connection.send_result(
-            msg["id"],
-            _thermal_result_base(entry_id, window_id, room_key, error="no_outdoor"),
-        )
-        return
-    if KEY_GHI not in entity_ids:
-        connection.send_result(
-            msg["id"],
-            _thermal_result_base(entry_id, window_id, room_key, error="no_ghi"),
+            _thermal_result_base(entry_id, window_id, room_key, error=context_error),
         )
         return
 
@@ -1629,26 +1651,32 @@ async def handle_calibrate_thermal(
         )
         return
 
+    load_fields = _thermal_load_fields(load)
+    hourly = load_fields["source"] == "statistics"
+    expected_step_seconds = 3600 if hourly else int(THERMAL_STEP.total_seconds())
     solar_gain = G_VALUE * window.geometry.effective_area_m2
 
-    def _calibrate_job() -> tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...], Any]:
-        room, outdoor, solar = build_thermal_series(
+    def _calibrate_job() -> tuple[bool, Any, Any]:
+        series = build_thermal_series_timed(
             load.snapshots,
             window_id,
             solar_gain_factor_w_per_wm2=solar_gain,
+            hourly=hourly,
+            grid_step_seconds=float(expected_step_seconds),
         )
-        if not room:
-            return room, outdoor, solar, None
+        if not series.room_c:
+            return False, series, None
         calibration = calibrate_thermal(
-            room,
-            outdoor,
-            solar,
-            step_seconds=int(THERMAL_STEP.total_seconds()),
+            series.room_c,
+            series.outdoor_c,
+            series.solar_w,
+            step_seconds=expected_step_seconds,
+            elapsed_seconds=series.elapsed_seconds,
         )
-        return room, outdoor, solar, calibration
+        return True, series, calibration
 
     try:
-        room, _outdoor, _solar, calibration = await hass.async_add_executor_job(_calibrate_job)
+        has_samples, _series, calibration = await hass.async_add_executor_job(_calibrate_job)
     except Exception as err:  # noqa: BLE001 - computation failures are result payloads
         _LOGGER.exception("Solar Window thermal calibration failed for %s/%s", entry_id, window_id)
         connection.send_result(
@@ -1659,11 +1687,65 @@ async def handle_calibrate_thermal(
                 room_key,
                 error="not_enough_data",
                 message=str(err),
+                **load_fields,
             ),
         )
         return
 
-    if not room or calibration is None:
+    cal_payload = calibration.to_dict() if calibration is not None else {}
+
+    # Fresh read + CAS after every await: a concurrent draft apply or another
+    # calibration changes the revision (and entry/parsed data). Never persist
+    # a stale snapshot over it; conflict is a result payload.
+    fresh_runtime: DecisionRuntime = store["runtime"]
+    fresh_revision = fresh_runtime.config_revision
+    if fresh_revision != expected_revision:
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id,
+                window_id,
+                room_key,
+                **cal_payload,
+                stored=False,
+                error="revision_conflict",
+                message=(
+                    f"Konfiguration wurde während der Kalibrierung geändert "
+                    f"(erwartete Revision {expected_revision}, aktuell {fresh_revision})"
+                ),
+                expected_revision=expected_revision,
+                current_revision=fresh_revision,
+                **load_fields,
+            ),
+        )
+        return
+
+    fresh_parsed = _current_parsed(store)
+    fresh_window, fresh_room_key, fresh_error = _thermal_context(fresh_parsed, window_id)
+    if fresh_error is not None or fresh_window is None:
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id,
+                window_id,
+                fresh_room_key,
+                error=fresh_error or "unknown_window",
+                **load_fields,
+            ),
+        )
+        return
+    room_key = fresh_room_key
+    parsed = fresh_parsed
+    runtime = fresh_runtime
+
+    if not has_samples or calibration is None:
+        missing_statistics = [
+            warning for warning in load_fields["warnings"] if warning.startswith("no_statistics:")
+        ]
+        if missing_statistics:
+            message = "Keine Statistikdaten für: " + ", ".join(missing_statistics)
+        else:
+            message = "no complete indoor/outdoor/GHI samples in the period"
         connection.send_result(
             msg["id"],
             _thermal_result_base(
@@ -1671,12 +1753,13 @@ async def handle_calibrate_thermal(
                 window_id,
                 room_key,
                 error="not_enough_data",
-                message="no complete indoor/outdoor/GHI samples in the period",
+                message=message,
+                missing_statistics=missing_statistics,
+                **load_fields,
             ),
         )
         return
 
-    cal_payload = calibration.to_dict()
     if not calibration.valid:
         connection.send_result(
             msg["id"],
@@ -1687,6 +1770,7 @@ async def handle_calibrate_thermal(
                 **cal_payload,
                 stored=False,
                 revision=runtime.config_revision,
+                **load_fields,
             ),
         )
         return
@@ -1695,7 +1779,9 @@ async def handle_calibrate_thermal(
     if entry_obj is None:
         connection.send_result(
             msg["id"],
-            _thermal_result_base(entry_id, window_id, room_key, error="entry_not_found"),
+            _thermal_result_base(
+                entry_id, window_id, room_key, error="entry_not_found", **load_fields
+            ),
         )
         return
 
@@ -1723,6 +1809,7 @@ async def handle_calibrate_thermal(
                 error="persist_failed",
                 message=str(err),
                 revision=runtime.config_revision,
+                **load_fields,
             ),
         )
         return
@@ -1741,6 +1828,7 @@ async def handle_calibrate_thermal(
             **cal_payload,
             stored=True,
             revision=new_revision,
+            **load_fields,
         ),
     )
 

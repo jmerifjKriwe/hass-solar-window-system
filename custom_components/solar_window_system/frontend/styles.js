@@ -665,6 +665,13 @@ export const PANEL_CSS = `
   margin-top: 8px;
 }
 
+.thermal-load-meta {
+  margin: 6px 0;
+  font-size: 0.85em;
+  color: var(--secondary-text-color, #757575);
+  overflow-wrap: anywhere;
+}
+
 .thermal-spinner {
   display: inline-block;
   width: 14px;

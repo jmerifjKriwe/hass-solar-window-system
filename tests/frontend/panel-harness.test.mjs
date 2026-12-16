@@ -1932,3 +1932,45 @@ describe("panel thermal calibration", () => {
   });
 });
 
+
+
+describe("panel thermal calibration load metadata", () => {
+  test("renders source, reduced resolution and warnings from the calibration result", async () => {
+    const h = await createHarness({
+      calibrateThermal: () =>
+        Promise.resolve({
+          entry_id: "mock_entry",
+          window_id: "w1",
+          room_key: "wohnzimmer",
+          h_w_per_k: 84,
+          c_kwh_per_k: 3.75,
+          rmse_c: 0.41,
+          valid: true,
+          n_samples: 312,
+          stored: true,
+          revision: 8,
+          source: "statistics",
+          truncated: true,
+          resolution_limited: true,
+          warnings: ["use_statistics", "row_limit_fallback_statistics"],
+          feeds_rules: false,
+          note: "O4: Die Kalibrierung ist kein Regeleingang und wird von keiner Regel gelesen.",
+        }),
+    });
+    try {
+      await h.panel._openEditor("w1");
+      await h.panel._calibrateThermal();
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-thermal-meta/);
+      assert.match(html, /Quelle: statistics/);
+      assert.match(html, /reduzierte Auflösung/);
+      assert.match(html, /Stundengitter/);
+      assert.match(html, /use_statistics/);
+      assert.match(html, /row_limit_fallback_statistics/);
+      assert.match(html, /kein Regeleingang/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+});
+

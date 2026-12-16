@@ -2596,7 +2596,7 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (edit.thermal?.running) {
       return;
     }
-    edit.thermal = { running: true, result: null, error: null };
+    edit.thermal = { running: true, result: null, error: null, meta: null };
     edit.error = null;
     this._render();
     let result;
@@ -2614,10 +2614,12 @@ class SolarWindowSystemPanel extends HTMLElement {
     thermal.running = false;
     if (result && result.error) {
       thermal.result = null;
+      thermal.meta = result ?? null;
       thermal.error = result.message ? `${result.error}: ${result.message}` : result.error;
     } else {
       thermal.error = null;
       thermal.result = result ?? null;
+      thermal.meta = result ?? null;
       if (result?.valid && result?.stored !== false) {
         // Refresh get_config so the persisted calibration becomes visible.
         await this._loadConfig(this._entryId);
@@ -3054,7 +3056,13 @@ class SolarWindowSystemPanel extends HTMLElement {
     const thermal =
       edit?.thermal && typeof edit.thermal === "object"
         ? edit.thermal
-        : { running: false, result: null, error: null };
+        : { running: false, result: null, error: null, meta: null };
+    const meta =
+      thermal.meta && typeof thermal.meta === "object"
+        ? thermal.meta
+        : thermal.result && typeof thermal.result === "object"
+          ? thermal.result
+          : null;
     const roomKey =
       typeof draftWindow?.room_id === "string" && draftWindow.room_id
         ? draftWindow.room_id
@@ -3088,6 +3096,24 @@ class SolarWindowSystemPanel extends HTMLElement {
       html +=
         `<div class="thermal-stored thermal-empty" data-thermal-stored>Keine gespeicherte ` +
         `Kalibrierung (${esc(roomKey)}).</div>`;
+    }
+    if (meta) {
+      const metaParts = [];
+      if (typeof meta.source === "string" && meta.source !== "") {
+        metaParts.push(`Quelle: ${esc(meta.source)}`);
+      }
+      if (meta.truncated === true) {
+        metaParts.push("gekürzt/Statistik-Fallback");
+      }
+      if (meta.resolution_limited === true) {
+        metaParts.push("reduzierte Auflösung (Stundengitter)");
+      }
+      if (Array.isArray(meta.warnings) && meta.warnings.length > 0) {
+        metaParts.push(`Warnungen: ${esc(meta.warnings.join(", "))}`);
+      }
+      if (metaParts.length > 0) {
+        html += `<div class="thermal-load-meta" data-thermal-meta>${metaParts.join(" · ")}</div>`;
+      }
     }
     if (thermal.error) {
       html += `<div class="banner banner-error" data-thermal-error>${esc(thermal.error)}</div>`;
