@@ -332,4 +332,183 @@ export const PANEL_CSS = `
   color: var(--secondary-text-color, #757575);
   margin: 4px 0;
 }
+
+.settings-section h3 {
+  margin: 16px 0 6px;
+  font-size: 1em;
+}
+
+.settings-section h4,
+.room-editor h4 {
+  margin: 14px 0 6px;
+  font-size: 0.95em;
+}
+
+.layered-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 8px 14px;
+  margin: 8px 0 10px;
+}
+
+.layered-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border: 1px solid var(--divider-color, #e0e0e0);
+  border-radius: 6px;
+  background: var(--card-background-color, #ffffff);
+  font-size: 0.9em;
+}
+
+.layered-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.layered-label {
+  font-weight: 600;
+}
+
+.layered-global,
+.layered-effective {
+  color: var(--secondary-text-color, #757575);
+  font-size: 0.9em;
+}
+
+.layered-override input {
+  font: inherit;
+  color: inherit;
+  background: var(--card-background-color, #ffffff);
+  border: 1px solid var(--divider-color, #e0e0e0);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.origin-badge {
+  display: inline-block;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 0.8em;
+  font-weight: 600;
+  border: 1px solid var(--divider-color, #e0e0e0);
+  white-space: nowrap;
+}
+
+.origin-default {
+  background: var(--secondary-background-color, #f5f5f5);
+  color: var(--secondary-text-color, #757575);
+  border-color: var(--divider-color, #e0e0e0);
+}
+
+.origin-room {
+  background: var(--primary-color-opacity, rgba(3, 169, 244, 0.14));
+  color: var(--primary-text-color, #212121);
+  border-color: var(--primary-color, #03a9f4);
+}
+
+.origin-window {
+  background: var(--warning-color-opacity, rgba(255, 152, 0, 0.18));
+  color: var(--primary-text-color, #212121);
+  border-color: var(--warning-color, #ff9800);
+}
+
+.origin-none {
+  background: transparent;
+  color: var(--secondary-text-color, #757575);
+  border-style: dashed;
+}
+
+.origin-unknown {
+  border-style: dashed;
+}
+
+.room-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.room-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  padding: 8px 10px;
+  border: 1px solid var(--divider-color, #e0e0e0);
+  border-radius: 6px;
+  background: var(--secondary-background-color, #f5f5f5);
+}
+
+.room-name {
+  font-weight: 600;
+}
+
+.room-indoor,
+.room-counts {
+  color: var(--secondary-text-color, #757575);
+  font-size: 0.85em;
+  overflow-wrap: anywhere;
+}
+
+.room-editor {
+  margin-top: 12px;
+  padding: 10px;
+  border: 1px solid var(--divider-color, #e0e0e0);
+  border-radius: 6px;
+  background: var(--card-background-color, #ffffff);
+}
+
+.room-editor-title {
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.room-editor input,
+.edit-field input[data-window-indoor],
+.edit-field input[data-global-indoor],
+.edit-field input[data-room-field] {
+  font: inherit;
+  color: inherit;
+  background: var(--card-background-color, #ffffff);
+  border: 1px solid var(--divider-color, #e0e0e0);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.indoor-levels {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0;
+  padding: 8px;
+  border: 1px solid var(--divider-color, #e0e0e0);
+  border-radius: 6px;
+  background: var(--secondary-background-color, #f5f5f5);
+}
+
+.level-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.level-label {
+  min-width: 72px;
+  font-weight: 600;
+}
+
+.level-value {
+  overflow-wrap: anywhere;
+}
+
+.level-effective .level-label {
+  color: var(--primary-text-color, #212121);
+}
 `;
