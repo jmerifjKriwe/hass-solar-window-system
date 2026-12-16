@@ -1222,7 +1222,16 @@ async def test_diagnostics_shape_and_coordinate_rounding(hass) -> None:
     assert "trace" not in encoded
 
 
-async def test_preview_current_honors_draft_entity_bindings(hass, hass_ws_client) -> None:
+async def test_preview_current_honors_draft_entity_bindings(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    # Fixed clear-sky value: the test is about draft bindings, and a real sun
+    # position would make GHI 800 plausible in summer but SUSPICIOUS on a
+    # winter morning.
+    monkeypatch.setattr(
+        "custom_components.solar_window_system.snapshot.clear_sky_ghi",
+        lambda site, now: 1000.0,
+    )
     await setup_entry(hass)
     await _set_zero_states(hass)
     # Live GHI entity becomes unusable; the draft repoints GHI elsewhere.
