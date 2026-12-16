@@ -61,17 +61,26 @@ Es gibt zwei Wege. Wähle **einen**. Der Ordnername ist in beiden Fällen
 inklusive `frontend/`, `engine/` und `manifest.json`. YAML-Konfiguration
 ist für die Integration nicht nötig und nicht vorgesehen.
 
-### 3.1 Weg A: HACS Custom Repository
+### 3.1 Weg A: Marketplace
 
-1. HACS öffnen → **Integrationen**.
-2. Menü (⋮ oben rechts) → **Benutzerdefinierte Repositories**.
-3. Repository-URL eintragen: `https://github.com/jmerifjKriwe/hass-solar-window-system`
-   (die `documentation`-URL aus `manifest.json`), Kategorie **Integration**,
-   **Hinzufügen**.
-4. Nach „Solar Window System“ suchen und installieren (HACS liefert das
-   Release-ZIP `solar_window_system.zip`, siehe `hacs.json`).
-5. Weiter mit §4 (Neustart). HACS meldet die Installation erst nach dem
-   Neustart als aktiv.
+1. **Einstellungen → Marketplace** öffnen.
+2. Oben rechts **Add from link** wählen.
+3. Unter **GitHub link** die Repository-URL eintragen:
+   `https://github.com/jmerifjKriwe/hass-solar-window-system`
+   (die `documentation`-URL aus `manifest.json`; auch
+   `jmerifjKriwe/hass-solar-window-system` wird akzeptiert).
+4. Falls der Marketplace den Typ nicht selbst erkennt: **Integration**
+   wählen und erneut **Add**.
+5. „Solar Window System“ im Marketplace öffnen und installieren (das
+   Release-ZIP `solar_window_system.zip` stammt aus dem GitHub-Release,
+   siehe `hacs.json`).
+6. Weiter mit §4 (Neustart).
+
+Aufnahme in den Marketplace-Katalog (damit alle es ohne Link sehen): Das
+Repository ist öffentlich, hat `hacs.json` und grüne HACS-Action +
+Hassfest; nach einem vollständigen GitHub-Release wird es per PR gegen
+[hacs/default](https://github.com/hacs/default) (Datei `integration`,
+alphabetisch einsortiert) eingetragen.
 
 ### 3.2 Weg B: Manueller Kopierweg
 
@@ -370,7 +379,7 @@ deaktivierten Template-Block). Jede Teiländerung einzeln testen.
 
 | # | Schritt | Status |
 |---|---|---|
-| 1 | Installation der Dateien (HACS Custom Repository **oder** Kopie nach `<HA-config-dir>/custom_components/solar_window_system`, §3) | ⏳ ausstehend — Owner |
+| 1 | Installation der Dateien (Marketplace **oder** Kopie nach `<HA-config-dir>/custom_components/solar_window_system`, §3) | ⏳ ausstehend — Owner |
 | 2 | **Ein** HA-Neustart mit ausdrücklichem OK (§4) | ⏳ ausstehend — Owner-OK nötig |
 | 3 | Config Flow ausführen (Singleton-Eintrag, null Fenster, §5.1) | ⏳ ausstehend — nach #2 |
 | 4 | Fenster per Null-Fenster-Import übernehmen + `apply_draft` (§5.2) | ⏳ ausstehend — nach #3 |

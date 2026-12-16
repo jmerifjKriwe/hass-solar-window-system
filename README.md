@@ -4,6 +4,12 @@ A Home Assistant custom integration that recommends window actions — shading, 
 
 > **Breaking change (rebuild):** This is a complete rewrite. Config entries, entities, and YAML from the previous `solar_window_system` v2.1.4 implementation are **incompatible** — there is no upgrade path for existing entries. Install fresh (see [docs/MIGRATION.md](docs/MIGRATION.md)) and re-enter or import your windows (see [Legacy import per CLI](#legacy-import-per-cli)). The old integration is not installed on the target instance, so no entry migration is needed or possible. Requires **Home Assistant 2026.12.2**.
 
+## Installation
+
+The full runbook (restart, shadow-mode cutover, rollback) is in [docs/MIGRATION.md](docs/MIGRATION.md).
+
+If the integration is not already listed in the Marketplace: **Settings → Marketplace → Add from link**, enter `https://github.com/jmerifjKriwe/hass-solar-window-system` (or `jmerifjKriwe/hass-solar-window-system`), select **Integration** if asked, then install **Solar Window System**. Use the repository's GitHub URL, not the GitHub API URL (`https://api.github.com/repos/...`).
+
 ## What it is
 
 - **Decision engine** (`custom_components/solar_window_system/engine/`): pure Python, no Home Assistant imports, testable under a bare interpreter. A physical visibility/irradiance model feeds the rules; the thermal model is never an input to any rule in any policy (live, replay, or forecast). Missing or stale readings yield `UNKNOWN` — no event is invented, the last confirmed state is held; at night recommendations are off.
