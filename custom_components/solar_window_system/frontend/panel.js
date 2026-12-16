@@ -523,7 +523,8 @@ class SolarWindowSystemPanel extends HTMLElement {
     }
     const bindingEntity = event.target?.closest?.("input[data-binding-entity]");
     if (bindingEntity) {
-      void this._onBindingEntityInput(
+      this._rememberBindingTyping(
+        "entity",
         bindingEntity.getAttribute("data-binding-entity"),
         bindingEntity.value,
       );
@@ -531,7 +532,8 @@ class SolarWindowSystemPanel extends HTMLElement {
     }
     const bindingAttribute = event.target?.closest?.("input[data-binding-attribute]");
     if (bindingAttribute) {
-      void this._onBindingAttributeInput(
+      this._rememberBindingTyping(
+        "attribute",
         bindingAttribute.getAttribute("data-binding-attribute"),
         bindingAttribute.value,
       );
@@ -601,6 +603,22 @@ class SolarWindowSystemPanel extends HTMLElement {
     const windowRoom = event.target?.closest?.("select[data-window-room]");
     if (windowRoom && this._editing) {
       this._setWindowRoom(windowRoom.value);
+      return;
+    }
+    const bindingEntity = event.target?.closest?.("input[data-binding-entity]");
+    if (bindingEntity) {
+      void this._onBindingEntityInput(
+        bindingEntity.getAttribute("data-binding-entity"),
+        bindingEntity.value,
+      );
+      return;
+    }
+    const bindingAttribute = event.target?.closest?.("input[data-binding-attribute]");
+    if (bindingAttribute) {
+      void this._onBindingAttributeInput(
+        bindingAttribute.getAttribute("data-binding-attribute"),
+        bindingAttribute.value,
+      );
       return;
     }
     const newWindowField = event.target?.closest?.("[data-new-window-field]");
@@ -846,6 +864,7 @@ class SolarWindowSystemPanel extends HTMLElement {
         ? (this._configData?.draftMeta ?? null)
         : this._activeLayerMeta(),
       pendingDefaultReverts: {},
+      bindingInputs: { entity: {}, attribute: {} },
       baseRevision:
         typeof this._configRevision === "number"
           ? this._configRevision
@@ -898,24 +917,89 @@ class SolarWindowSystemPanel extends HTMLElement {
     return rows.find((row) => row.key === key) ?? null;
   }
 
+  _storeBindingPending(edit, kind, key, value) {
+    if (!edit || typeof key !== "string" || key === "") {
+      return;
+    }
+    if (
+      !edit.bindingInputs ||
+      typeof edit.bindingInputs !== "object" ||
+      Array.isArray(edit.bindingInputs)
+    ) {
+      edit.bindingInputs = { entity: {}, attribute: {} };
+    }
+    if (
+      !edit.bindingInputs[kind] ||
+      typeof edit.bindingInputs[kind] !== "object" ||
+      Array.isArray(edit.bindingInputs[kind])
+    ) {
+      edit.bindingInputs[kind] = {};
+    }
+    edit.bindingInputs[kind][key] = String(value ?? "");
+  }
+
+  _clearBindingPending(edit, kind, key) {
+    const bucket = edit?.bindingInputs?.[kind];
+    if (bucket && typeof bucket === "object" && Object.prototype.hasOwnProperty.call(bucket, key)) {
+      delete bucket[key];
+    }
+  }
+
+  _bindingPendingValue(edit, kind, key) {
+    const bucket = edit?.bindingInputs?.[kind];
+    if (!bucket || typeof bucket !== "object") {
+      return null;
+    }
+    const value = bucket[key];
+    return typeof value === "string" ? value : null;
+  }
+
+  _rememberBindingTyping(kind, key, value) {
+    if (typeof key !== "string" || key === "") {
+      return;
+    }
+    const remember = (edit) => {
+      if (edit && this._settingsEdit === edit) {
+        this._storeBindingPending(edit, kind, key, value);
+      }
+    };
+    if (this._settingsEdit) {
+      remember(this._settingsEdit);
+      return;
+    }
+    // Open the settings draft (blocking the poll re-render) without
+    // saving, rendering or touching the draft while the user types.
+    const pendingEdit = this._ensureSettingsEdit();
+    if (this._settingsEdit) {
+      remember(this._settingsEdit);
+      return;
+    }
+    void pendingEdit.then((edit) => remember(edit));
+  }
+
   async _onBindingEntityInput(key, value) {
     if (typeof key !== "string" || key === "") {
       return;
     }
-    const hadEdit = !!this._settingsEdit;
     const edit = await this._ensureSettingsEdit();
     if (!edit) {
       return;
     }
-    const raw = String(value ?? "").trim();
+    const text = String(value ?? "");
+    const raw = text.trim();
     if (raw !== "") {
       const validation = this._deps.validateBindingEntityId(raw);
       if (!validation.ok) {
+        this._storeBindingPending(edit, "entity", key, text);
         const row = this._bindingRow(edit, key);
         edit.error = `Ungültige Entity-ID für „${row?.label ?? key}“: ${validation.error}`;
         this._render();
         return;
       }
+    }
+    this._clearBindingPending(edit, "entity", key);
+    if (raw === "") {
+      this._clearBindingPending(edit, "attribute", key);
     }
     const current = this._bindingRow(edit, key);
     const attribute = raw === "" ? "" : (current?.attribute ?? "");
@@ -926,11 +1010,8 @@ class SolarWindowSystemPanel extends HTMLElement {
       attribute,
     );
     this._markSettingsDraftEdited(edit);
-    const hadError = !!edit.error;
     edit.error = null;
-    if (!hadEdit || hadError) {
-      this._render();
-    }
+    this._render();
     this._scheduleSettingsRefresh();
   }
 
@@ -938,30 +1019,30 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (typeof key !== "string" || key === "") {
       return;
     }
-    const hadEdit = !!this._settingsEdit;
     const edit = await this._ensureSettingsEdit();
     if (!edit) {
       return;
     }
+    const text = String(value ?? "");
+    const raw = text.trim();
     const current = this._bindingRow(edit, key);
     if (!current || current.entityId === "") {
+      this._storeBindingPending(edit, "attribute", key, text);
       edit.error =
         `Attribut für „${current?.label ?? key}“ kann erst nach einer Entity-ID gesetzt werden.`;
       this._render();
       return;
     }
+    this._clearBindingPending(edit, "attribute", key);
     edit.draftConfig = this._deps.applyBindingEdit(
       edit.draftConfig,
       key,
       current.entityId,
-      String(value ?? "").trim(),
+      raw,
     );
     this._markSettingsDraftEdited(edit);
-    const hadError = !!edit.error;
     edit.error = null;
-    if (!hadEdit || hadError) {
-      this._render();
-    }
+    this._render();
     this._scheduleSettingsRefresh();
   }
 
@@ -2827,6 +2908,15 @@ class SolarWindowSystemPanel extends HTMLElement {
           : row.status === "missing"
             ? "fehlt"
             : "unbekannt";
+      const pendingEntity = edit
+        ? this._bindingPendingValue(edit, "entity", row.key)
+        : null;
+      const entityValue = pendingEntity !== null ? pendingEntity : row.entityId;
+      const pendingAttribute = edit
+        ? this._bindingPendingValue(edit, "attribute", row.key)
+        : null;
+      const attributeValue =
+        pendingAttribute !== null ? pendingAttribute : row.attribute;
       html +=
         `<div class="binding-row" data-binding-row="${esc(row.key)}">` +
         `<div class="binding-head">` +
@@ -2839,14 +2929,14 @@ class SolarWindowSystemPanel extends HTMLElement {
         `</div>` +
         `<label class="edit-field">Entity-ID` +
         `<input type="text" class="oc-input" data-binding-entity="${esc(row.key)}" ` +
-        `placeholder="domain.entity" value="${esc(row.entityId)}"/></label>`;
+        `placeholder="domain.entity" value="${esc(entityValue)}"/></label>`;
       if (catalog?.attribute) {
         html +=
           `<label class="edit-field">Attribut (optional)` +
           `<input type="text" class="oc-input" data-binding-attribute="${esc(row.key)}" ` +
-          `placeholder="${esc(catalog.attribute)}" value="${esc(row.attribute)}"/></label>`;
+          `placeholder="${esc(catalog.attribute)}" value="${esc(attributeValue)}"/></label>`;
       }
-      if (row.entityId === "") {
+      if (row.entityId === "" && entityValue === "") {
         html +=
           `<div class="binding-hint">Keine Bindung: Signal fehlt, betroffene Modi bleiben UNKNOWN.</div>`;
       }

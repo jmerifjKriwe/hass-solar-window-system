@@ -1571,5 +1571,171 @@ describe("panel signal entity bindings", () => {
       cleanup(h.panel);
     }
   });
+
+  test("per-character input events keep typed text and change commits the complete ID", async () => {
+    const h = await createHarness({ config: configWithBindings({}) });
+    const inputTarget = (key, value) => ({
+      target: {
+        closest: (selector) =>
+          selector === "input[data-binding-entity]"
+            ? fakeInput("data-binding-entity", key, value)
+            : null,
+      },
+    });
+    try {
+      const htmlBefore = h.panel.shadowRoot.innerHTML;
+      const typed = "sensor.temp_new";
+      for (let index = 1; index <= typed.length; index += 1) {
+        h.panel._onInput(inputTarget("temp_outdoor", typed.slice(0, index)));
+      }
+      assert.equal(h.panel.shadowRoot.innerHTML, htmlBefore, "typing must not re-render");
+      assert.equal(h.panel._settingsDebounceTimer, null, "typing must not schedule a save");
+      assert.equal(h.savedDrafts.length, 0);
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(
+          h.panel._settingsEdit.draftConfig.entity_ids,
+          "temp_outdoor",
+        ),
+        false,
+      );
+      assert.equal(
+        h.panel._bindingPendingValue(h.panel._settingsEdit, "entity", "temp_outdoor"),
+        typed,
+      );
+      // Even an incidental render keeps the typed text in the input.
+      h.panel._render();
+      assert.match(
+        h.panel.shadowRoot.innerHTML,
+        /data-binding-entity="temp_outdoor"[^>]*value="sensor\.temp_new"/,
+      );
+
+      h.panel._onChange(inputTarget("temp_outdoor", typed));
+      for (
+        let i = 0;
+        i < 50 &&
+        h.panel._settingsEdit.draftConfig.entity_ids.temp_outdoor !== typed;
+        i += 1
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      assert.equal(h.panel._settingsEdit.error, null);
+      assert.equal(h.panel._settingsEdit.draftConfig.entity_ids.temp_outdoor, typed);
+      const flushed = await h.panel._flushSettingsEditor();
+      assert.equal(flushed, true);
+      assert.equal(h.savedDrafts.at(-1).entity_ids.temp_outdoor, typed);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("invalid complete entity value shows error and keeps typed text", async () => {
+    const h = await createHarness({ config: configWithBindings({ ghi: "sensor.ghi" }) });
+    try {
+      h.panel._onChange(
+        changeTargetFor(
+          "input[data-binding-entity]",
+          "data-binding-entity",
+          "ghi",
+          "sensor.",
+        ),
+      );
+      for (let i = 0; i < 50 && !h.panel._settingsEdit?.error; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      const edit = h.panel._settingsEdit;
+      assert.match(edit.error, /Ungültige Entity-ID/);
+      assert.equal(edit.draftConfig.entity_ids.ghi, "sensor.ghi");
+      assert.equal(h.panel._settingsDebounceTimer, null);
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-binding-entity="ghi"[^>]*value="sensor\."/);
+      assert.match(html, /Ungültige Entity-ID/);
+      const fakeActive = {
+        matches: (selector) => selector === "input[data-binding-entity]",
+        getAttribute: (name) => (name === "data-binding-entity" ? "ghi" : null),
+      };
+      assert.equal(
+        h.panel._focusSelectorFor(fakeActive),
+        'input[data-binding-entity="ghi"]',
+      );
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("attribute input commits only on change and keeps text on error", async () => {
+    const h = await createHarness({
+      config: configWithBindings({
+        forecast_2h: ["sensor.forecast", "in_2h"],
+      }),
+      saveDraft: (payload, ctx) => {
+        if (payload.entity_ids?.forecast_2h?.[1] === "bad_attr") {
+          return {
+            saved: false,
+            error: "invalid_config",
+            message: "entity_ids.forecast_2h: attribute rejected",
+          };
+        }
+        return ctx.acceptDraft(payload);
+      },
+    });
+    const attrTarget = (value) => ({
+      target: {
+        closest: (selector) =>
+          selector === "input[data-binding-attribute]"
+            ? fakeInput("data-binding-attribute", "forecast_2h", value)
+            : null,
+      },
+    });
+    try {
+      const htmlBefore = h.panel.shadowRoot.innerHTML;
+      const typed = "in_2h_new";
+      for (let index = 1; index <= typed.length; index += 1) {
+        h.panel._onInput(attrTarget(typed.slice(0, index)));
+      }
+      assert.equal(h.panel.shadowRoot.innerHTML, htmlBefore);
+      assert.equal(h.panel._settingsDebounceTimer, null);
+      assert.equal(h.savedDrafts.length, 0);
+      assert.deepEqual(h.panel._settingsEdit.draftConfig.entity_ids.forecast_2h, [
+        "sensor.forecast",
+        "in_2h",
+      ]);
+
+      h.panel._onChange(attrTarget(typed));
+      for (
+        let i = 0;
+        i < 50 &&
+        h.panel._settingsEdit.draftConfig.entity_ids.forecast_2h?.[1] !== typed;
+        i += 1
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      assert.deepEqual(h.panel._settingsEdit.draftConfig.entity_ids.forecast_2h, [
+        "sensor.forecast",
+        typed,
+      ]);
+      assert.equal(await h.panel._flushSettingsEditor(), true);
+      assert.deepEqual(h.savedDrafts.at(-1).entity_ids.forecast_2h, [
+        "sensor.forecast",
+        typed,
+      ]);
+
+      h.panel._onChange(attrTarget("bad_attr"));
+      for (
+        let i = 0;
+        i < 50 &&
+        h.panel._settingsEdit.draftConfig.entity_ids.forecast_2h?.[1] !== "bad_attr";
+        i += 1
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      assert.equal(await h.panel._flushSettingsEditor(), false);
+      assert.match(h.panel._settingsEdit.error, /attribute rejected/);
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-binding-attribute="forecast_2h"[^>]*value="bad_attr"/);
+      assert.match(html, /attribute rejected/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
 });
 
