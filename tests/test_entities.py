@@ -275,3 +275,27 @@ async def test_quality_entities_reflect_last_raw_unknown(hass) -> None:
     shading_after = hass.states.get(shading_id)
     assert shading_after.state == "on"
     assert shading_after.last_changed == shading_last_changed
+
+
+async def test_platform_setup_without_entry_store_raises_clear_error(hass) -> None:
+    from custom_components.solar_window_system import binary_sensor
+
+    entry = MockConfigEntry(domain=DOMAIN, entry_id="missing_entry")
+    entry.add_to_hass(hass)
+    with pytest.raises(RuntimeError, match="entry data missing for missing_entry"):
+        await binary_sensor.async_setup_entry(hass, entry, lambda *args: None)
+
+
+async def test_recommendation_never_renders_unknown_as_off(hass, monkeypatch) -> None:
+    _config, runtime, _coordinator, entry = prepare(hass)
+    platforms = await setup_platforms(hass, entry)
+    entity = platforms["binary_sensor"].entities[recommendation_entity_id(RuleKind.SHADING)]
+    assert entity.is_on is None
+
+    runtime.restore(WINDOW_ID, RuleKind.SHADING, ON, NOW)
+    assert entity.is_on is True
+
+    # Defensive branch: UNKNOWN can never be a written output, but if it ever
+    # reached the entity it must render unknown, never a silent off.
+    monkeypatch.setattr(runtime, "confirmed", lambda *args: UNKNOWN)
+    assert entity.is_on is None
