@@ -146,7 +146,10 @@ def daily_maxima(date_str: str) -> tuple[float, float]:
 
 def parse_day(date_str: str) -> tuple[TimedSnapshot, ...]:
     """Ungated archive snapshots of one fixture day (parser output)."""
-    return parse_archive_response(load_fixture_dict(date_str))
+    return parse_archive_response(
+        load_fixture_dict(date_str),
+        site_tz=SITE_TIMEZONE,
+    )
 
 
 def with_external_gates_off(
@@ -422,10 +425,10 @@ def build_report() -> str:
     lines.append(
         "- Abgeleitete Archiv-Prognosen: `parse_archive_response` leitet aus derselben "
         "Archivantwort rückblickend forecast_1h/forecast_2h (Temperatur bei Stempel +1 h/+2 h) "
-        "und daily_high/daily_high_peak_at (Tagesmaximum und Zeitpunkt) ab; Quelle FORECAST, "
-        "`observed_at` = Snapshot-Stempel, Warnungen `archive_derived_forecast` und "
-        "`archive_derived_daily_high`. Das sind keine Messungen und keine echten Prognosen; "
-        "fehlende künftige Stunden bleiben MISSING."
+        "und daily_high/daily_high_peak_at (Maximum und Zeitpunkt im Site-lokalen Tag "
+        "Europe/Berlin) ab; Quelle FORECAST, `observed_at` = Snapshot-Stempel, Warnungen "
+        "`archive_derived_forecast` und `archive_derived_daily_high`. Das sind keine "
+        "Messungen und keine echten Prognosen; fehlende künftige Stunden bleiben MISSING."
     )
     lines.append(
         "- Gate-Annahme (keine Archivdaten): Das Archiv liefert weder Maintenance- noch "

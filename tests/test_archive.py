@@ -177,32 +177,47 @@ def test_archive_parser_derived_values_match_fixture_hours_and_range_end() -> No
     assert second_last[KEY_FORECAST_2H].quality is Quality.MISSING
 
 
-def test_archive_parser_daily_high_uses_local_day_boundary() -> None:
+def test_archive_parser_daily_high_uses_site_local_day_boundary() -> None:
     payload = {
-        "timezone": "Europe/Berlin",
+        "timezone": "UTC",
         "hourly": {
-            "time": ["2026-06-21T23:00", "2026-06-22T00:00"],
-            "temperature_2m": [30.0, 20.0],
+            "time": [
+                "2026-06-21T21:00",
+                "2026-06-21T22:00",
+                "2026-06-21T23:00",
+            ],
+            "temperature_2m": [30.0, 31.0, 20.0],
         },
     }
-    snaps = parse_archive_response(payload)
-    assert len(snaps) == 2
+    snaps = parse_archive_response(payload, site_tz="Europe/Berlin")
+    assert len(snaps) == 3
+    assert [snap.at for snap in snaps] == [
+        datetime(2026, 6, 21, 21, 30, tzinfo=UTC),
+        datetime(2026, 6, 21, 22, 30, tzinfo=UTC),
+        datetime(2026, 6, 21, 23, 30, tzinfo=UTC),
+    ]
 
+    first_stamp = datetime(2026, 6, 21, 21, 0, tzinfo=UTC)
     first = snaps[0].snapshot.readings
+    # 21:00 UTC is 23:00 local on 2026-06-21: the only hour of that local day
+    # present in the response, so its maximum is 30 C - not the UTC-day max 31.
     assert first[KEY_DAILY_HIGH].value == pytest.approx(30.0)
-    assert first[KEY_DAILY_HIGH_PEAK_AT].value == pytest.approx(
-        datetime(2026, 6, 21, 21, 0, tzinfo=UTC).timestamp()
-    )
-    assert first[KEY_FORECAST_1H].value == pytest.approx(20.0)
-    assert first[KEY_FORECAST_2H].quality is Quality.MISSING
+    assert first[KEY_DAILY_HIGH_PEAK_AT].value == pytest.approx(first_stamp.timestamp())
+    # Forecast offsets stay UTC: +1 h and +2 h from the same UTC stamps.
+    assert first[KEY_FORECAST_1H].value == pytest.approx(31.0)
+    assert first[KEY_FORECAST_1H].observed_at == first_stamp
+    assert first[KEY_FORECAST_2H].value == pytest.approx(20.0)
+    assert first[KEY_FORECAST_2H].observed_at == first_stamp
 
+    second_stamp = datetime(2026, 6, 21, 22, 0, tzinfo=UTC)
     second = snaps[1].snapshot.readings
-    # 00:00 local is 22:00 UTC on the previous UTC date; the local day owns it.
-    assert snaps[1].at == datetime(2026, 6, 21, 22, 30, tzinfo=UTC)
-    assert second[KEY_DAILY_HIGH].value == pytest.approx(20.0)
-    assert second[KEY_DAILY_HIGH_PEAK_AT].value == pytest.approx(
-        datetime(2026, 6, 21, 22, 0, tzinfo=UTC).timestamp()
-    )
+    # 22:00 UTC is 00:00 local on 2026-06-22: the next site-local day owns
+    # {31, 20}; its max is 31 at 22:00 UTC (not 30 from the previous local day).
+    assert second[KEY_DAILY_HIGH].value == pytest.approx(31.0)
+    assert second[KEY_DAILY_HIGH_PEAK_AT].value == pytest.approx(second_stamp.timestamp())
+    third = snaps[2].snapshot.readings
+    assert third[KEY_DAILY_HIGH].value == pytest.approx(31.0)
+    assert third[KEY_DAILY_HIGH_PEAK_AT].value == pytest.approx(second_stamp.timestamp())
 
 
 def test_archive_parser_has_no_invented_readings_and_no_trailing_day() -> None:
@@ -311,6 +326,39 @@ def test_archive_fetch_reports_derived_warnings_with_fixture_payload() -> None:
     assert all(
         not any(key.startswith("indoor_temp:") for key in timed.snapshot.readings)
         for timed in result.snapshots
+    )
+
+
+def test_archive_fetch_buckets_daily_high_in_site_timezone() -> None:
+    payload = {
+        "timezone": "GMT",
+        "hourly": {
+            "time": [
+                "2026-06-21T21:00",
+                "2026-06-21T22:00",
+                "2026-06-21T23:00",
+            ],
+            "temperature_2m": [30.0, 31.0, 20.0],
+        },
+    }
+    session = StubSession(lambda _params, _n: (payload, 200))
+    start = datetime(2026, 6, 21, 21, 30, tzinfo=UTC)
+    end = datetime(2026, 6, 21, 23, 30, tzinfo=UTC)
+    result = asyncio.run(load_archive_snapshots(SITE, start, end, session=session))
+    assert len(result.snapshots) == 3
+    assert SITE.timezone_name == "Europe/Berlin"
+
+    first = result.snapshots[0].snapshot.readings
+    assert first[KEY_FORECAST_1H].value == pytest.approx(31.0)
+    assert first[KEY_FORECAST_1H].observed_at == datetime(2026, 6, 21, 21, 0, tzinfo=UTC)
+    assert first[KEY_DAILY_HIGH].value == pytest.approx(30.0)
+    assert first[KEY_DAILY_HIGH_PEAK_AT].value == pytest.approx(
+        datetime(2026, 6, 21, 21, 0, tzinfo=UTC).timestamp()
+    )
+    second = result.snapshots[1].snapshot.readings
+    assert second[KEY_DAILY_HIGH].value == pytest.approx(31.0)
+    assert second[KEY_DAILY_HIGH_PEAK_AT].value == pytest.approx(
+        datetime(2026, 6, 21, 22, 0, tzinfo=UTC).timestamp()
     )
 
 

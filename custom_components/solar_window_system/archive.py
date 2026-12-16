@@ -14,12 +14,15 @@ reading is fresh at its own taken_at and for 35 more minutes.
 Forecast keys are derived from the same archive response in hindsight,
 not measured: ``forecast_1h`` / ``forecast_2h`` are
 ``temperature_2m`` at stamp + 1 h / + 2 h, and ``daily_high`` /
-``daily_high_peak_at`` are the local day's maximum ``temperature_2m``
-and the epoch seconds of its (earliest) occurrence. They occupy the
-engine's FORECAST keys, are sourced ``Source.FORECAST`` with
-``observed_at`` = snapshot stamp, and carry the loader warnings
-``archive_derived_forecast`` / ``archive_derived_daily_high``. A future
-hour or day absent from the response stays MISSING - nothing is invented.
+``daily_high_peak_at`` are the maximum ``temperature_2m`` of the
+SITE-LOCAL day and the epoch seconds of its (earliest) occurrence. Stamps
+are parsed in the payload timezone (the loader requests UTC) and forecast
+offsets stay UTC; the daily bucket is the site-local calendar day
+(SiteConfig.timezone_name passed by the loader). They occupy the engine's
+FORECAST keys, are sourced ``Source.FORECAST`` with ``observed_at`` =
+snapshot stamp, and carry the loader warnings ``archive_derived_forecast``
+/ ``archive_derived_daily_high``. A future hour or day absent from the
+response stays MISSING - nothing is invented.
 
 The archive deliberately provides no indoor, weather-warning or
 maintenance readings (O4): indoor temperature remains UNKNOWN because
@@ -126,6 +129,17 @@ def _payload_tz(payload: Mapping[str, Any], site_tz: Any) -> tzinfo:
     return UTC
 
 
+def _site_day_tz(site_tz: Any) -> tzinfo:
+    if isinstance(site_tz, tzinfo):
+        return site_tz
+    if isinstance(site_tz, str) and site_tz:
+        try:
+            return ZoneInfo(site_tz)
+        except Exception:  # noqa: BLE001 - unknown site zone falls back to UTC
+            return UTC
+    return UTC
+
+
 def _parse_stamp_local(raw: Any, tz: tzinfo) -> datetime | None:
     if isinstance(raw, datetime):
         parsed = raw
@@ -167,13 +181,13 @@ def parse_archive_response(
     readings are sourced ``Source.ARCHIVE``; derived forecast/daily-high
     readings are sourced ``Source.FORECAST`` (hindsight from the same
     response, not measured) with ``observed_at`` = snapshot stamp.
-    Forecasts use stamp + 1 h / + 2 h when present; daily high / peak use
-    the local day's maximum ``temperature_2m`` and its earliest peak
-    stamp when the day has a usable temperature. Absent values or hours
+    Forecasts use stamp + 1 h / + 2 h (UTC offsets) when present. Daily
+    high / peak use the maximum ``temperature_2m`` of the SITE-LOCAL day
+    (``site_tz`` as tzinfo or IANA name, else UTC) and its earliest peak
+    stamp when that day has a usable temperature. Absent values or hours
     stay MISSING; hours absent from the payload produce no snapshot.
-    Stamps are interpreted in the payload ``timezone`` when present (the
-    loader requests UTC), else ``site_tz`` (tzinfo or IANA name), else
-    UTC.
+    Stamps are parsed in the payload ``timezone`` when present (the loader
+    requests UTC), else UTC; the daily bucket is always site-local.
     """
     if not isinstance(payload, Mapping):
         raise ArchiveLoadError("archive payload must be a mapping")
@@ -183,36 +197,37 @@ def parse_archive_response(
     times = hourly.get("time")
     if not isinstance(times, Sequence) or isinstance(times, str):
         return ()
-    tz = _payload_tz(payload, site_tz)
+    stamp_tz = _payload_tz(payload, None)
+    day_tz = _site_day_tz(site_tz)
 
-    parsed: list[tuple[datetime, datetime] | None] = []
+    parsed: list[tuple[datetime, Any] | None] = []
     temperatures: dict[datetime, float | None] = {}
     daily: dict[Any, tuple[float, datetime]] = {}
     for index, stamp_raw in enumerate(times):
-        local = _parse_stamp_local(stamp_raw, tz)
-        if local is None:
+        parsed_stamp = _parse_stamp_local(stamp_raw, stamp_tz)
+        if parsed_stamp is None:
             parsed.append(None)
             continue
-        stamp = local.astimezone(UTC)
-        parsed.append((local, stamp))
+        stamp = parsed_stamp.astimezone(UTC)
+        local_day = stamp.astimezone(day_tz).date()
+        parsed.append((stamp, local_day))
         temperature = _as_float(_hourly_value(hourly, "temperature_2m", index))
         temperatures[stamp] = temperature
         if temperature is None or not math.isfinite(temperature):
             continue
-        day = local.date()
-        current = daily.get(day)
+        current = daily.get(local_day)
         if (
             current is None
             or temperature > current[0]
             or (temperature == current[0] and stamp < current[1])
         ):
-            daily[day] = (temperature, stamp)
+            daily[local_day] = (temperature, stamp)
 
     snapshots: list[TimedSnapshot] = []
     for index, entry in enumerate(parsed):
         if entry is None:
             continue
-        local, stamp = entry
+        stamp, local_day = entry
         taken_at = stamp + _MIDPOINT
         readings = {}
         for variable, key in _VARIABLE_TO_KEY:
@@ -222,7 +237,7 @@ def parse_archive_response(
         derived: dict[str, float | None] = {
             key: temperatures.get(stamp + offset) for key, offset in _FORECAST_OFFSETS
         }
-        day_high = daily.get(local.date())
+        day_high = daily.get(local_day)
         derived[KEY_DAILY_HIGH] = day_high[0] if day_high is not None else None
         derived[KEY_DAILY_HIGH_PEAK_AT] = day_high[1].timestamp() if day_high is not None else None
         for key, value in derived.items():
@@ -364,7 +379,7 @@ async def load_archive_snapshots(
         }
         payload = await _fetch_json(session, params)
         _check_cancel(cancel_event)
-        for timed in parse_archive_response(payload):
+        for timed in parse_archive_response(payload, site_tz=site.timezone_name):
             if start_utc <= timed.at <= end_utc:
                 snapshots.append(timed)
         _check_cancel(cancel_event)
