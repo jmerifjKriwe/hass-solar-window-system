@@ -237,6 +237,19 @@ def _rmse_for(
     return math.sqrt(squared_error / len(samples))
 
 
+def _has_excitation(samples: tuple[tuple[float, float, float, float, float], ...]) -> bool:
+    """True when the samples can distinguish H from C at all.
+
+    With a constant indoor-outdoor difference and constant solar gain every
+    (H, C) pair predicts the same one-step delta, so the grid search would
+    report a parameter corner as "valid". Variation in either regressor is
+    what makes the two parameters identifiable.
+    """
+    indoor_outdoor = {round(temp - outdoor, 9) for temp, _, outdoor, _, _ in samples}
+    solar = {round(q_solar, 9) for _, _, _, q_solar, _ in samples}
+    return len(indoor_outdoor) > 1 or len(solar) > 1
+
+
 def _search_grid(
     h_values: tuple[float, ...],
     c_values: tuple[float, ...],
@@ -277,9 +290,10 @@ def calibrate_thermal(
     around the coarse optimum (H step 1 W/K, C step 0.05 kWh/K, bounded to the
     same ranges). No randomness is involved.
 
-    The result is valid only with at least 32 usable samples and a best RMSE of
-    at most 1.5 C; otherwise the defaults H=70 W/K, C=4 kWh/K are returned with
-    rmse_c=None and valid=False. Mismatched series lengths or an
+    The result is valid only with at least 32 usable samples, excitation
+    (variation in the indoor-outdoor difference or in solar gain) and a best
+    RMSE of at most 1.5 C; otherwise the defaults H=70 W/K, C=4 kWh/K are
+    returned with rmse_c=None and valid=False. Mismatched series lengths or an
     ``elapsed_seconds`` length mismatch raise ValueError; non-finite or short
     series do not.
     """
@@ -326,6 +340,14 @@ def calibrate_thermal(
         )
 
     sample_tuple = tuple(samples)
+    if not _has_excitation(sample_tuple):
+        return ThermalCalibration(
+            h_w_per_k=DEFAULT_H_W_PER_K,
+            c_kwh_per_k=DEFAULT_C_KWH_PER_K,
+            rmse_c=None,
+            valid=False,
+            n_samples=n_samples,
+        )
     coarse_h = _linear_grid(CALIBRATION_H_MIN, CALIBRATION_H_MAX, CALIBRATION_H_COARSE_STEP)
     coarse_c = _linear_grid(CALIBRATION_C_MIN, CALIBRATION_C_MAX, CALIBRATION_C_COARSE_STEP)
     coarse_best_h, coarse_best_c, _ = _search_grid(coarse_h, coarse_c, sample_tuple)

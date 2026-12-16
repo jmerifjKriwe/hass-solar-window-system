@@ -185,6 +185,40 @@ def test_simulate_thermal_warmup_count_is_capped_at_series_length() -> None:
     assert warm.shaded_c == ()
 
 
+@pytest.mark.parametrize(("step_seconds", "expected_discarded"), [(1000, 15), (18000, 1)])
+def test_simulate_thermal_warmup_ceils_partial_steps(
+    step_seconds: int, expected_discarded: int
+) -> None:
+    length = 20
+    outdoor = tuple(10.0 + 0.2 * i for i in range(length))
+    solar = tuple(300.0 for _ in range(length))
+
+    warm = simulate_thermal(
+        outdoor,
+        solar,
+        shaded_solar(solar),
+        start_temp_c=None,
+        h_w_per_k=70.0,
+        c_kwh_per_k=4.0,
+        step_seconds=step_seconds,
+    )
+    full = simulate_thermal(
+        outdoor,
+        solar,
+        shaded_solar(solar),
+        start_temp_c=outdoor[0],
+        h_w_per_k=70.0,
+        c_kwh_per_k=4.0,
+        step_seconds=step_seconds,
+    )
+
+    # ceil(4 h / step) covers a partial step: 14400/1000 -> 15, 14400/18000 -> 1.
+    assert warm.warmup_discarded == expected_discarded
+    assert len(warm.open_c) == length - expected_discarded
+    assert warm.open_c == pytest.approx(full.open_c[expected_discarded:])
+    assert warm.shaded_c == pytest.approx(full.shaded_c[expected_discarded:])
+
+
 @pytest.mark.parametrize(
     ("outdoor", "solar_open", "solar_shaded", "start", "h", "c", "step"),
     [
@@ -255,6 +289,45 @@ def test_calibrate_thermal_recovers_known_synthetic_parameters() -> None:
     assert calibration.rmse_c <= 1e-6
     assert calibration.h_w_per_k == pytest.approx(85.0, abs=1.5)
     assert calibration.c_kwh_per_k == pytest.approx(3.7, abs=0.15)
+
+
+def test_calibrate_thermal_recovers_off_grid_parameters_from_noisy_series() -> None:
+    h_w_per_k = 83.3
+    c_kwh_per_k = 3.42
+    step_seconds = 777
+    length = 240
+    outdoor = tuple(11.0 + 5.0 * math.sin(2.0 * math.pi * i / 110.0) for i in range(length))
+    solar = tuple(
+        max(0.0, 650.0 * math.sin(2.0 * math.pi * (i - 40) / 110.0)) for i in range(length)
+    )
+    factor = (step_seconds / 3600.0) / (c_kwh_per_k * 1000.0)
+    room = [21.0]
+    for i in range(length - 1):
+        current = room[i]
+        next_temp = current + (solar[i] - h_w_per_k * (current - outdoor[i])) * factor
+        # Deterministic measurement noise, well below the RMSE limit.
+        room.append(next_temp + 0.05 * math.sin(1.3 * i))
+
+    calibration = calibrate_thermal(room, outdoor, solar, step_seconds=step_seconds)
+
+    assert calibration.valid is True
+    assert calibration.n_samples == length - 1
+    assert calibration.rmse_c is not None
+    assert calibration.rmse_c <= 0.1
+    assert calibration.h_w_per_k == pytest.approx(h_w_per_k, abs=2.0)
+    assert calibration.c_kwh_per_k == pytest.approx(c_kwh_per_k, abs=0.25)
+
+
+def test_calibrate_thermal_flat_series_is_unidentifiable_and_invalid() -> None:
+    # Constant room, outdoor and solar: every (H, C) pair predicts the same
+    # delta, so a "valid" corner result would be meaningless.
+    calibration = calibrate_thermal((20.0,) * 40, (20.0,) * 40, (0.0,) * 40)
+
+    assert calibration.valid is False
+    assert calibration.h_w_per_k == pytest.approx(DEFAULT_H_W_PER_K)
+    assert calibration.c_kwh_per_k == pytest.approx(DEFAULT_C_KWH_PER_K)
+    assert calibration.rmse_c is None
+    assert calibration.n_samples == 39
 
 
 def test_calibrate_thermal_too_short_series_returns_invalid_defaults() -> None:
