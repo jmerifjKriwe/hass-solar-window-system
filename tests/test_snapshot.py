@@ -57,15 +57,21 @@ NOW = datetime(2026, 6, 21, 11, 30, tzinfo=UTC)
 FRESH = NOW - timedelta(minutes=2)
 PEAK_DT = datetime(2026, 6, 21, 13, 0, tzinfo=UTC)
 
-ENTITY_GHI = "sensor.weather_station_solar_radiation"
-ENTITY_TEMP_OUTDOOR = "sensor.weather_station_outdoor_temperature"
-ENTITY_WIND = "sensor.weather_station_wind_speed"
-ENTITY_GUST = "sensor.weather_station_wind_gust_speed"
-ENTITY_DAILY_HIGH = "sensor.pirateweather_daytime_high_temperature_0d"
-ENTITY_PEAK_AT = "sensor.pirateweather_daytime_high_temperature_time_0d"
-ENTITY_FORECAST = "sensor.temperature_forecast_next_hour"
-ENTITY_WARNING = "binary_sensor.wetter_schlechtes_wetter"
-ENTITY_MAINTENANCE = "input_boolean.solar_maintenance_mode"
+
+def _default_entity(key: str) -> str:
+    value = DEFAULT_ENTITY_IDS[key]
+    return value[0] if isinstance(value, tuple) else value
+
+
+ENTITY_GHI = _default_entity("ghi")
+ENTITY_TEMP_OUTDOOR = _default_entity("temp_outdoor")
+ENTITY_WIND = _default_entity("wind_kmh")
+ENTITY_GUST = _default_entity("gust_kmh")
+ENTITY_DAILY_HIGH = _default_entity("daily_high")
+ENTITY_PEAK_AT = _default_entity("daily_high_peak_at")
+ENTITY_FORECAST = _default_entity("forecast_1h")
+ENTITY_WARNING = _default_entity("weather_warning")
+ENTITY_MAINTENANCE = _default_entity("maintenance")
 ENTITY_INDOOR_W1 = "sensor.indoor_w1"
 ENTITY_INDOOR_W2 = "sensor.indoor_w2"
 
@@ -519,7 +525,6 @@ def test_clear_sky_ghi_is_higher_at_altitude() -> None:
     ghi_high = clear_sky_ghi(high, NOW)
     assert ghi_sea is not None and ghi_high is not None
     assert ghi_high > ghi_sea
-    assert clear_sky_ghi(high, NOW) == pytest.approx(ghi_high)
     # Below 3 degrees elevation there is still no clear-sky bound at altitude.
     night = datetime(2026, 6, 21, 22, 0, tzinfo=UTC)
     assert clear_sky_ghi(high, night) is None
@@ -921,7 +926,7 @@ _LAYERED_DEFAULTS = {
 }
 
 
-def layered_window(window_id: str, room_id: str | None = None) -> dict:
+def _layered_window(window_id: str, room_id: str | None = None) -> dict:
     window = {
         "window_id": window_id,
         "name": f"Window {window_id}",
@@ -943,7 +948,7 @@ def layered_window(window_id: str, room_id: str | None = None) -> dict:
     return window
 
 
-def layered_entry(
+def _layered_entry(
     *,
     defaults: dict,
     rooms: list[dict] | None = None,
@@ -963,11 +968,11 @@ def layered_entry(
     return data
 
 
-def set_indoor_state(hass, entity_id: str, value: str = "21.0") -> None:
+def _set_indoor_state(hass, entity_id: str, value: str = "21.0") -> None:
     hass.states.async_set(entity_id, value, {"unit_of_measurement": "°C"})
 
 
-def parse_and_build(hass, data: dict):
+def _parse_and_build(hass, data: dict):
     parsed = parse_entry_data(data)
     now = datetime.now(UTC)
     config = replace(
@@ -978,7 +983,19 @@ def parse_and_build(hass, data: dict):
     return parsed, snapshot, now
 
 
-def set_default_input_states(hass) -> None:
+def _put_site_at_local_noon(data: dict, now: datetime) -> None:
+    """Place the site so the sun is at local solar noon at ``now``."""
+    site_now_hours = now.hour + now.minute / 60.0
+    longitude = ((12.0 - site_now_hours) * 15.0 + 180.0) % 360.0 - 180.0
+    data["site"] = {
+        "latitude_deg": 0.0,
+        "longitude_deg": longitude,
+        "elevation_m": 0.0,
+        "timezone_name": "UTC",
+    }
+
+
+def _set_default_input_states(hass) -> None:
     values = {
         "sensor.weather_station_solar_radiation": ("500", {"unit_of_measurement": "W/m²"}),
         "sensor.weather_station_outdoor_temperature": ("21.5", {"unit_of_measurement": "°C"}),
@@ -1004,12 +1021,12 @@ def set_default_input_states(hass) -> None:
 
 
 async def test_global_indoor_default_reaches_snapshot_reading(hass) -> None:
-    set_indoor_state(hass, "sensor.indoor_global", "21.0")
-    data = layered_entry(
+    _set_indoor_state(hass, "sensor.indoor_global", "21.0")
+    data = _layered_entry(
         defaults={**_LAYERED_DEFAULTS, "indoor_entity_id": "sensor.indoor_global"},
-        windows=[layered_window("w1")],
+        windows=[_layered_window("w1")],
     )
-    parsed, snapshot, _ = parse_and_build(hass, data)
+    parsed, snapshot, _ = _parse_and_build(hass, data)
 
     assert parsed.snapshot_config.indoor_entity_ids == {"w1": "sensor.indoor_global"}
     reading = snapshot.readings[indoor_temp_key("w1")]
@@ -1019,9 +1036,9 @@ async def test_global_indoor_default_reaches_snapshot_reading(hass) -> None:
 
 
 async def test_room_indoor_overrides_global_default(hass) -> None:
-    set_indoor_state(hass, "sensor.indoor_global", "20.0")
-    set_indoor_state(hass, "sensor.indoor_room", "24.5")
-    data = layered_entry(
+    _set_indoor_state(hass, "sensor.indoor_global", "20.0")
+    _set_indoor_state(hass, "sensor.indoor_room", "24.5")
+    data = _layered_entry(
         defaults={**_LAYERED_DEFAULTS, "indoor_entity_id": "sensor.indoor_global"},
         rooms=[
             {
@@ -1031,9 +1048,9 @@ async def test_room_indoor_overrides_global_default(hass) -> None:
                 "overrides": {},
             }
         ],
-        windows=[layered_window("w_room", room_id="r1"), layered_window("w_global")],
+        windows=[_layered_window("w_room", room_id="r1"), _layered_window("w_global")],
     )
-    parsed, snapshot, _ = parse_and_build(hass, data)
+    parsed, snapshot, _ = _parse_and_build(hass, data)
 
     assert parsed.snapshot_config.indoor_entity_ids == {
         "w_room": "sensor.indoor_room",
@@ -1050,10 +1067,10 @@ async def test_room_indoor_overrides_global_default(hass) -> None:
 
 
 async def test_window_indoor_overrides_room(hass) -> None:
-    set_indoor_state(hass, "sensor.indoor_global", "20.0")
-    set_indoor_state(hass, "sensor.indoor_room", "24.5")
-    set_indoor_state(hass, "sensor.indoor_window", "26.0")
-    data = layered_entry(
+    _set_indoor_state(hass, "sensor.indoor_global", "20.0")
+    _set_indoor_state(hass, "sensor.indoor_room", "24.5")
+    _set_indoor_state(hass, "sensor.indoor_window", "26.0")
+    data = _layered_entry(
         defaults={**_LAYERED_DEFAULTS, "indoor_entity_id": "sensor.indoor_global"},
         rooms=[
             {
@@ -1063,10 +1080,13 @@ async def test_window_indoor_overrides_room(hass) -> None:
                 "overrides": {},
             }
         ],
-        windows=[layered_window("w_window", room_id="r1"), layered_window("w_room", room_id="r1")],
+        windows=[
+            _layered_window("w_window", room_id="r1"),
+            _layered_window("w_room", room_id="r1"),
+        ],
         indoor={"w_window": "sensor.indoor_window"},
     )
-    parsed, snapshot, _ = parse_and_build(hass, data)
+    parsed, snapshot, _ = _parse_and_build(hass, data)
 
     assert parsed.snapshot_config.indoor_entity_ids == {
         "w_window": "sensor.indoor_window",
@@ -1083,27 +1103,30 @@ async def test_window_indoor_overrides_room(hass) -> None:
 
 
 async def test_window_without_indoor_anywhere_has_no_reading_and_engine_unknown(hass) -> None:
-    set_default_input_states(hass)
-    data = layered_entry(
+    _set_default_input_states(hass)
+    _set_indoor_state(hass, "sensor.indoor_sibling", "25.0")
+    data = _layered_entry(
         defaults=dict(_LAYERED_DEFAULTS),
         rooms=[{"id": "r1", "name": "Room 1", "overrides": {}}],
-        windows=[layered_window("w_none"), layered_window("w_room", room_id="r1")],
+        windows=[
+            _layered_window("w_none"),
+            _layered_window("w_room", room_id="r1"),
+            _layered_window("w_indoor", room_id="r1"),
+        ],
+        indoor={"w_indoor": "sensor.indoor_sibling"},
     )
     # Put the configured site at local solar noon so the evaluation is daytime.
-    now_utc = datetime.now(UTC)
-    site_now_hours = now_utc.hour + now_utc.minute / 60.0
-    longitude = ((12.0 - site_now_hours) * 15.0 + 180.0) % 360.0 - 180.0
-    data["site"] = {
-        "latitude_deg": 0.0,
-        "longitude_deg": longitude,
-        "elevation_m": 0.0,
-        "timezone_name": "UTC",
-    }
-    parsed, snapshot, now = parse_and_build(hass, data)
+    _put_site_at_local_noon(data, datetime.now(UTC))
+    parsed, snapshot, now = _parse_and_build(hass, data)
 
-    assert parsed.snapshot_config.indoor_entity_ids == {}
+    # The configured sibling must not leak its indoor reading to windows
+    # that have no indoor entity anywhere in the chain.
+    assert parsed.snapshot_config.indoor_entity_ids == {"w_indoor": "sensor.indoor_sibling"}
     for window_id in ("w_none", "w_room"):
         assert indoor_temp_key(window_id) not in snapshot.readings
+    sibling = snapshot.readings[indoor_temp_key("w_indoor")]
+    assert sibling.quality is Quality.OK
+    assert sibling.value == pytest.approx(25.0)
 
     result = evaluate(snapshot, parsed.engine_config, None, now, Policy.LIVE)
     window = result.windows["w_none"]
@@ -1126,17 +1149,30 @@ async def test_missing_or_unavailable_indoor_entity_resolves_missing(
     entity_id = "sensor.indoor_configured"
     if state_value is not None:
         hass.states.async_set(entity_id, state_value, {"unit_of_measurement": "°C"})
-    data = layered_entry(
+    data = _layered_entry(
         defaults={**_LAYERED_DEFAULTS, "indoor_entity_id": entity_id},
-        windows=[layered_window("w1")],
+        windows=[_layered_window("w1")],
     )
-    parsed, snapshot, _ = parse_and_build(hass, data)
+    now = datetime.now(UTC)
+    _put_site_at_local_noon(data, now)
+    parsed, snapshot, _ = _parse_and_build(hass, data)
 
     assert parsed.snapshot_config.indoor_entity_ids == {"w1": entity_id}
     reading = snapshot.readings[indoor_temp_key("w1")]
     assert reading.quality is Quality.MISSING
     assert reading.value is None
     assert reading.source is Source.MEASURED
+
+    # A missing configured indoor entity must reach the engine as UNKNOWN,
+    # never as a confirmed decision.
+    result = evaluate(snapshot, parsed.engine_config, None, now, Policy.LIVE)
+    window = result.windows["w1"]
+    mode5 = next(mode for mode in window.modes if mode.mode == 5)
+    assert mode5.state is ConditionState.UNKNOWN
+    assert any(
+        condition.key == "indoor_above_ziel_b" and condition.state is ConditionState.UNKNOWN
+        for condition in mode5.conditions
+    )
 
 
 ROOMS_VIEW_JS = (
