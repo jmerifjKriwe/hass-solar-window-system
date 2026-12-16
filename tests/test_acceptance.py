@@ -31,9 +31,14 @@ from custom_components.solar_window_system.engine.model import (
     Quality,
     ResolvedReading,
     Source,
+    indoor_temp_key,
 )
 from custom_components.solar_window_system.engine.rules import ConditionState, Decision, RuleKind
-from custom_components.solar_window_system.engine.simulation import run_series
+from custom_components.solar_window_system.engine.simulation import (
+    SimulationRun,
+    diff_runs,
+    run_series,
+)
 from custom_components.solar_window_system.engine.solar import sun_position
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -340,7 +345,7 @@ def test_missing_ghi_hour_holds_previous_decision() -> None:
         assert shading.decision is shading_of(previous_step, window.window_id).decision
 
 
-def test_missing_indoor_forecast_keeps_modes_unknown_mode4_only() -> None:
+def test_missing_indoor_keeps_modes_unknown_mode4_only() -> None:
     config = report_support.reference_config()
     snapshots = report_support.day_snapshots(hottest_hot_date())
     for snapshot in snapshots:
@@ -409,3 +414,115 @@ def test_report_reproduces_committed_acceptance_md() -> None:
     owner_section = committed.split("Owner-Freigabe", 1)[1]
     assert "- [ ]" in owner_section
     assert "- [x]" not in owner_section.lower()
+
+
+def _confirmed_on_intervals(run, window_id: str):
+    diff = diff_runs(run, SimulationRun(policy=Policy.REPLAY))
+    rule_diff = diff.get(window_id, RuleKind.SHADING)
+    return [
+        (start, end)
+        for start, end, before, after in rule_diff.intervals
+        if before is Decision.ON and after is None and end > start
+    ]
+
+
+def test_report_renders_shading_intervals_and_raw_columns() -> None:
+    report = report_support.build_report()
+    assert "Raw-ON (h)" in report
+    assert "UNKNOWN (bestätigt)" in report
+    assert "Raw-UNKNOWN" in report
+    assert "Beschattungsintervalle" in report
+
+    config = report_support.reference_config()
+    date = hottest_hot_date()
+    run = report_support.run_day(date, config, policy=Policy.REPLAY)
+    window_id = config.windows[0].window_id
+    intervals = _confirmed_on_intervals(run, window_id)
+    assert intervals
+    assert f"| {date} | {window_id} |" in report
+    for start, end in intervals:
+        start_local = start.astimezone(report_support.SITE_TIMEZONE).strftime("%H:%M")
+        end_local = end.astimezone(report_support.SITE_TIMEZONE).strftime("%H:%M")
+        assert f"{start_local}–{end_local}" in report
+
+
+def test_report_keeps_ineffective_poa_draft_and_adds_effective_draft() -> None:
+    report = report_support.build_report()
+    base_config = report_support.reference_config()
+    poa_draft = report_support.draft_config(base_config)
+    changed_by_poa = []
+    for date in report_support.fixture_dates():
+        before = report_support.run_day(date, base_config, policy=Policy.REPLAY)
+        after = report_support.run_day(date, poa_draft, policy=Policy.REPLAY)
+        diff = diff_runs(before, after)
+        changed_by_poa.extend(
+            (date, rule_diff.window_id, rule_diff.intervals)
+            for rule_diff in diff.rules
+            if rule_diff.rule is RuleKind.SHADING and rule_diff.intervals
+        )
+    assert changed_by_poa, "POA draft has a measured effect after forecast derivation"
+    assert "0,85" in report
+    assert "0,00" in report
+    lower = report.lower()
+    assert "modus 4" in lower
+    assert "kriterien" in lower
+
+    effective_draft = report_support.effective_draft_config(base_config)
+    assert effective_draft != base_config
+    assert report_support.EFFECTIVE_DRAFT_LABEL in report
+    changed_by_effective = []
+    for date in report_support.fixture_dates():
+        before = report_support.run_day(date, base_config, policy=Policy.REPLAY)
+        after = report_support.run_day(date, effective_draft, policy=Policy.REPLAY)
+        diff = diff_runs(before, after)
+        changed_by_effective.extend(
+            (date, rule_diff.window_id, rule_diff.intervals)
+            for rule_diff in diff.rules
+            if rule_diff.rule is RuleKind.SHADING and rule_diff.intervals
+        )
+    assert changed_by_effective, "effective draft must change shading intervals"
+
+
+def test_synthetic_indoor_hysteresis_boundaries_through_evaluate() -> None:
+    config = report_support.reference_config()
+    snapshot = report_support.day_snapshots(hottest_hot_date())[12]
+    window = config.windows[0]
+    indoor_key = indoor_temp_key(window.window_id)
+    base_readings = dict(snapshot.readings)
+    base_readings[indoor_key] = ResolvedReading(
+        value=24.0,
+        quality=Quality.OK,
+        source=Source.MEASURED,
+        observed_at=snapshot.taken_at,
+    )
+
+    def evaluate_with(outdoor: float, hysterese: float):
+        readings = dict(base_readings)
+        readings[KEY_TEMP_OUTDOOR] = ResolvedReading(
+            value=outdoor,
+            quality=Quality.OK,
+            source=Source.ARCHIVE,
+            observed_at=snapshot.taken_at,
+        )
+        synthetic = replace(snapshot, readings=readings)
+        cfg = replace(config, hysterese=hysterese)
+        return evaluate(synthetic, cfg, EngineState(), synthetic.taken_at, Policy.REPLAY)
+
+    def condition_state(result, mode_number: int, key: str) -> ConditionState:
+        modes = {mode.mode: mode for mode in result.windows[window.window_id].modes}
+        cond = next(c for c in modes[mode_number].conditions if c.key == key)
+        return cond.state
+
+    plus = evaluate_with(25.5, 1.0)
+    assert condition_state(plus, 7, "outdoor_above_indoor_plus_hysterese") is ConditionState.TRUE
+    plus_wide = evaluate_with(25.5, 2.0)
+    assert (
+        condition_state(plus_wide, 7, "outdoor_above_indoor_plus_hysterese") is ConditionState.FALSE
+    )
+    minus = evaluate_with(22.5, 1.0)
+    assert condition_state(minus, 3, "outdoor_below_indoor_minus_hysterese") is ConditionState.TRUE
+    minus_wide = evaluate_with(22.5, 2.0)
+    assert (
+        condition_state(minus_wide, 3, "outdoor_below_indoor_minus_hysterese")
+        is ConditionState.FALSE
+    )

@@ -6,16 +6,27 @@ queried with ``timezone=UTC`` and ``wind_speed_unit=kmh`` /
 which returns km/h gust units for them). Hourly values describe the
 interval starting at the returned stamp, so each snapshot is taken at
 the interval midpoint (stamp + 30 min) with ``observed_at`` = stamp and
-every reading sourced ``Source.ARCHIVE`` - never MEASURED or FORECAST.
-Readings are resolved with the replay max_age bounds from
-:mod:`.history` (65 min for the weather keys), so a midpoint reading is
-fresh at its own taken_at and for 35 more minutes.
+every observed weather reading sourced ``Source.ARCHIVE`` - never
+MEASURED or FORECAST. Readings are resolved with the replay max_age
+bounds from :mod:`.history` (65 min for the weather keys), so a midpoint
+reading is fresh at its own taken_at and for 35 more minutes.
 
-The archive deliberately provides no indoor, forecast, daily-high,
-weather-warning or maintenance readings (O4): the thermal model never
-fills them, affected modes stay UNKNOWN, and hours absent from the
-response (including "today", which is not archived yet) simply produce
-no snapshot - gaps are never interpolated.
+Forecast keys are derived from the same archive response in hindsight,
+not measured: ``forecast_1h`` / ``forecast_2h`` are
+``temperature_2m`` at stamp + 1 h / + 2 h, and ``daily_high`` /
+``daily_high_peak_at`` are the local day's maximum ``temperature_2m``
+and the epoch seconds of its (earliest) occurrence. They occupy the
+engine's FORECAST keys, are sourced ``Source.FORECAST`` with
+``observed_at`` = snapshot stamp, and carry the loader warnings
+``archive_derived_forecast`` / ``archive_derived_daily_high``. A future
+hour or day absent from the response stays MISSING - nothing is invented.
+
+The archive deliberately provides no indoor, weather-warning or
+maintenance readings (O4): indoor temperature remains UNKNOWN because
+the thermal model is never a rule input (in any policy), and affected
+modes stay UNKNOWN unless the remaining gates decide otherwise. Hours
+absent from the response (including "today", which is not archived yet)
+simply produce no snapshot - gaps are never interpolated.
 
 Requests are chunked to at most 31 UTC days each. No HA imports at module
 level: when no ``session`` is supplied, the HA aiohttp client session is
@@ -28,6 +39,7 @@ in the installed HA 2026.12.2), using the supplied ``hass`` or
 from __future__ import annotations
 
 import inspect
+import math
 import threading
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta, tzinfo
@@ -35,7 +47,11 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .engine.model import (
+    KEY_DAILY_HIGH,
+    KEY_DAILY_HIGH_PEAK_AT,
     KEY_DHI,
+    KEY_FORECAST_1H,
+    KEY_FORECAST_2H,
     KEY_GHI,
     KEY_GUST_KMH,
     KEY_TEMP_OUTDOOR,
@@ -72,6 +88,12 @@ _VARIABLE_TO_KEY = (
     ("wind_gusts_10m", KEY_GUST_KMH),
 )
 
+_FORECAST_OFFSETS = (
+    (KEY_FORECAST_1H, timedelta(hours=1)),
+    (KEY_FORECAST_2H, timedelta(hours=2)),
+)
+DERIVED_WARNINGS = ("archive_derived_forecast", "archive_derived_daily_high")
+
 _MIDPOINT = timedelta(minutes=30)
 _MAX_CHUNK_DAYS = 31
 _MAX_ARCHIVE_POINTS = 20_000
@@ -104,7 +126,7 @@ def _payload_tz(payload: Mapping[str, Any], site_tz: Any) -> tzinfo:
     return UTC
 
 
-def _parse_stamp(raw: Any, tz: tzinfo) -> datetime | None:
+def _parse_stamp_local(raw: Any, tz: tzinfo) -> datetime | None:
     if isinstance(raw, datetime):
         parsed = raw
     elif isinstance(raw, str):
@@ -116,7 +138,7 @@ def _parse_stamp(raw: Any, tz: tzinfo) -> datetime | None:
         return None
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         parsed = parsed.replace(tzinfo=tz)
-    return parsed.astimezone(UTC)
+    return parsed.astimezone(tz)
 
 
 def _as_float(raw: Any) -> float | None:
@@ -128,18 +150,30 @@ def _as_float(raw: Any) -> float | None:
         return None
 
 
+def _hourly_value(hourly: Mapping[str, Any], variable: str, index: int) -> Any:
+    values = hourly.get(variable)
+    if isinstance(values, Sequence) and not isinstance(values, str) and index < len(values):
+        return values[index]
+    return None
+
+
 def parse_archive_response(
     payload: Mapping[str, Any], site_tz: Any = None
 ) -> tuple[TimedSnapshot, ...]:
     """Parse one Open-Meteo archive payload into midpoint snapshots.
 
     Pure transformation (no I/O): each hourly stamp becomes a snapshot at
-    stamp + 30 min with ``observed_at`` = stamp, readings sourced
-    ``Source.ARCHIVE`` and resolved through the replay specs. ``None``
-    array values become MISSING readings for that key/hour; hours absent
-    from the payload produce no snapshot. Stamps are interpreted in the
-    payload ``timezone`` when present (the loader requests UTC), else
-    ``site_tz`` (tzinfo or IANA name), else UTC.
+    stamp + 30 min with ``observed_at`` = stamp. Observed weather
+    readings are sourced ``Source.ARCHIVE``; derived forecast/daily-high
+    readings are sourced ``Source.FORECAST`` (hindsight from the same
+    response, not measured) with ``observed_at`` = snapshot stamp.
+    Forecasts use stamp + 1 h / + 2 h when present; daily high / peak use
+    the local day's maximum ``temperature_2m`` and its earliest peak
+    stamp when the day has a usable temperature. Absent values or hours
+    stay MISSING; hours absent from the payload produce no snapshot.
+    Stamps are interpreted in the payload ``timezone`` when present (the
+    loader requests UTC), else ``site_tz`` (tzinfo or IANA name), else
+    UTC.
     """
     if not isinstance(payload, Mapping):
         raise ArchiveLoadError("archive payload must be a mapping")
@@ -151,20 +185,48 @@ def parse_archive_response(
         return ()
     tz = _payload_tz(payload, site_tz)
 
-    snapshots: list[TimedSnapshot] = []
+    parsed: list[tuple[datetime, datetime] | None] = []
+    temperatures: dict[datetime, float | None] = {}
+    daily: dict[Any, tuple[float, datetime]] = {}
     for index, stamp_raw in enumerate(times):
-        stamp = _parse_stamp(stamp_raw, tz)
-        if stamp is None:
+        local = _parse_stamp_local(stamp_raw, tz)
+        if local is None:
+            parsed.append(None)
             continue
+        stamp = local.astimezone(UTC)
+        parsed.append((local, stamp))
+        temperature = _as_float(_hourly_value(hourly, "temperature_2m", index))
+        temperatures[stamp] = temperature
+        if temperature is None or not math.isfinite(temperature):
+            continue
+        day = local.date()
+        current = daily.get(day)
+        if (
+            current is None
+            or temperature > current[0]
+            or (temperature == current[0] and stamp < current[1])
+        ):
+            daily[day] = (temperature, stamp)
+
+    snapshots: list[TimedSnapshot] = []
+    for index, entry in enumerate(parsed):
+        if entry is None:
+            continue
+        local, stamp = entry
         taken_at = stamp + _MIDPOINT
         readings = {}
         for variable, key in _VARIABLE_TO_KEY:
-            values = hourly.get(variable)
-            raw = None
-            if isinstance(values, Sequence) and not isinstance(values, str):
-                if index < len(values):
-                    raw = values[index]
+            raw = _hourly_value(hourly, variable, index)
             reading = Reading(_as_float(raw), stamp, Source.ARCHIVE)
+            readings[key] = resolve(reading, REPLAY_SPECS[key], taken_at)
+        derived: dict[str, float | None] = {
+            key: temperatures.get(stamp + offset) for key, offset in _FORECAST_OFFSETS
+        }
+        day_high = daily.get(local.date())
+        derived[KEY_DAILY_HIGH] = day_high[0] if day_high is not None else None
+        derived[KEY_DAILY_HIGH_PEAK_AT] = day_high[1].timestamp() if day_high is not None else None
+        for key, value in derived.items():
+            reading = Reading(value, stamp, Source.FORECAST)
             readings[key] = resolve(reading, REPLAY_SPECS[key], taken_at)
         snapshots.append(
             TimedSnapshot(
@@ -310,6 +372,6 @@ async def load_archive_snapshots(
     snapshots.sort(key=lambda timed: timed.at)
     return LoadResult(
         snapshots=tuple(snapshots),
-        warnings=(),
+        warnings=DERIVED_WARNINGS,
         source=LoadOrigin.ARCHIVE,
     )
