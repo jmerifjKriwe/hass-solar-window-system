@@ -1414,3 +1414,162 @@ describe("panel first-import room derivation", () => {
     }
   });
 });
+
+
+describe("panel signal entity bindings", () => {
+  const SIGNAL_KEYS = [
+    "ghi",
+    "dhi",
+    "temp_outdoor",
+    "wind_kmh",
+    "gust_kmh",
+    "forecast_1h",
+    "forecast_2h",
+    "daily_high",
+    "daily_high_peak_at",
+    "weather_warning",
+    "maintenance",
+  ];
+
+  function configWithBindings(entityIds) {
+    const config = baseConfig();
+    config.entity_ids = structuredClone(entityIds);
+    return config;
+  }
+
+  test("renders every signal binding with ok and missing status chips from fake hass states", async () => {
+    const h = await createHarness({
+      config: configWithBindings({
+        ghi: "sensor.ghi",
+        temp_outdoor: "sensor.temp_outdoor",
+        wind_kmh: "sensor.gone",
+        forecast_2h: ["sensor.forecast", "in_2h"],
+      }),
+    });
+    try {
+      h.panel._hass.states = {
+        "sensor.ghi": {
+          state: "420",
+          attributes: { unit_of_measurement: "W/m²" },
+          last_reported: new Date(Date.now() - 120000).toISOString(),
+        },
+        "sensor.temp_outdoor": {
+          state: "18.5",
+          attributes: { unit_of_measurement: "°C" },
+          last_updated: new Date(Date.now() - 30000).toISOString(),
+        },
+        "sensor.forecast": {
+          state: "21.0",
+          attributes: { unit_of_measurement: "°C", in_2h: 20.4 },
+          last_updated: new Date(Date.now() - 60000).toISOString(),
+        },
+      };
+      h.panel._render();
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.ok(html.includes("Signal-Entitäten"));
+      for (const key of SIGNAL_KEYS) {
+        assert.ok(html.includes(`data-binding-entity="${key}"`), `missing binding row ${key}`);
+      }
+      assert.match(html, /data-binding-entity="ghi"[^>]*value="sensor\.ghi"/);
+      assert.match(html, /ok · 420 W\/m²/);
+      assert.match(html, /ok · 18\.5 °C/);
+      assert.match(html, /ok · 20\.4 °C/);
+      assert.match(html, /fehlt/);
+      assert.match(html, /data-binding-attribute="forecast_2h"[^>]*value="in_2h"/);
+      assert.doesNotMatch(html, /data-binding-attribute="ghi"/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("reports unknown status when hass.states is unavailable", async () => {
+    const h = await createHarness({ config: configWithBindings({ ghi: "sensor.ghi" }) });
+    try {
+      delete h.panel._hass.states;
+      h.panel._render();
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /unbekannt/);
+      assert.doesNotMatch(html, /ok ·/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("editing a binding saves it through the settings draft flow", async () => {
+    const h = await createHarness({ config: configWithBindings({ ghi: "sensor.ghi" }) });
+    try {
+      await h.panel._onBindingEntityInput("temp_outdoor", "sensor.temp_new");
+      const flushed = await h.panel._flushSettingsEditor();
+      assert.equal(flushed, true);
+      const saved = h.savedDrafts.at(-1);
+      assert.equal(saved.entity_ids.temp_outdoor, "sensor.temp_new");
+      assert.equal(saved.entity_ids.ghi, "sensor.ghi");
+      assert.equal(h.panel._settingsEdit.error, null);
+
+      await h.panel._onBindingEntityInput("forecast_2h", "sensor.forecast");
+      await h.panel._onBindingAttributeInput("forecast_2h", "in_2h");
+      assert.equal(await h.panel._flushSettingsEditor(), true);
+      const savedAttr = h.savedDrafts.at(-1);
+      assert.deepEqual(savedAttr.entity_ids.forecast_2h, ["sensor.forecast", "in_2h"]);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("clearing a binding removes the key from the saved draft and hints UNKNOWN", async () => {
+    const h = await createHarness({
+      config: configWithBindings({
+        ghi: "sensor.ghi",
+        temp_outdoor: "sensor.temp_outdoor",
+      }),
+    });
+    try {
+      await h.panel._onBindingEntityInput("temp_outdoor", "");
+      const flushed = await h.panel._flushSettingsEditor();
+      assert.equal(flushed, true);
+      const saved = h.savedDrafts.at(-1);
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(saved.entity_ids, "temp_outdoor"),
+        false,
+      );
+      assert.equal(saved.entity_ids.ghi, "sensor.ghi");
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-binding-entity="temp_outdoor"[^>]*value=""/);
+      assert.match(html, /UNKNOWN/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("backend validation error keeps the typed binding and shows the message", async () => {
+    const h = await createHarness({
+      config: configWithBindings({ ghi: "sensor.ghi" }),
+      saveDraft: (payload, ctx) => {
+        if (payload.entity_ids?.temp_outdoor === "sensor.bad") {
+          return {
+            saved: false,
+            error: "invalid_config",
+            message: "entity_ids.temp_outdoor: entity not allowed (sensor.bad)",
+          };
+        }
+        return ctx.acceptDraft(payload);
+      },
+    });
+    try {
+      await h.panel._onBindingEntityInput("temp_outdoor", "sensor.bad");
+      const flushed = await h.panel._flushSettingsEditor();
+      assert.equal(flushed, false);
+      assert.equal(
+        h.panel._settingsEdit.draftConfig.entity_ids.temp_outdoor,
+        "sensor.bad",
+      );
+      assert.match(h.panel._settingsEdit.error, /entity_ids\.temp_outdoor/);
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /entity_ids\.temp_outdoor/);
+      assert.match(html, /data-binding-entity="temp_outdoor"[^>]*value="sensor\.bad"/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+});
+

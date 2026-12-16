@@ -80,6 +80,10 @@ function loadDeps() {
         renderSimulationResultHtml: simulationView.renderSimulationResultHtml,
         LAYERED_FIELDS: roomsView.LAYERED_FIELDS,
         ORIGIN_LABELS: roomsView.ORIGIN_LABELS,
+        SIGNAL_BINDINGS: roomsView.SIGNAL_BINDINGS,
+        buildBindingRows: roomsView.buildBindingRows,
+        applyBindingEdit: roomsView.applyBindingEdit,
+        validateBindingEntityId: roomsView.validateBindingEntityId,
         buildRoomRows: roomsView.buildRoomRows,
         buildRoomOptions: roomsView.buildRoomOptions,
         validateNewWindow: roomsView.validateNewWindow,
@@ -517,6 +521,22 @@ class SolarWindowSystemPanel extends HTMLElement {
       void this._onGlobalIndoorInput(globalIndoor.value);
       return;
     }
+    const bindingEntity = event.target?.closest?.("input[data-binding-entity]");
+    if (bindingEntity) {
+      void this._onBindingEntityInput(
+        bindingEntity.getAttribute("data-binding-entity"),
+        bindingEntity.value,
+      );
+      return;
+    }
+    const bindingAttribute = event.target?.closest?.("input[data-binding-attribute]");
+    if (bindingAttribute) {
+      void this._onBindingAttributeInput(
+        bindingAttribute.getAttribute("data-binding-attribute"),
+        bindingAttribute.value,
+      );
+      return;
+    }
     const newWindowField = event.target?.closest?.("[data-new-window-field]");
     if (newWindowField && this._settingsEdit?.newWindow) {
       this._onNewWindowField(
@@ -863,6 +883,79 @@ class SolarWindowSystemPanel extends HTMLElement {
       defaults.indoor_entity_id = trimmed;
     }
     edit.draftConfig.defaults = defaults;
+    this._markSettingsDraftEdited(edit);
+    const hadError = !!edit.error;
+    edit.error = null;
+    if (!hadEdit || hadError) {
+      this._render();
+    }
+    this._scheduleSettingsRefresh();
+  }
+
+  _bindingRow(edit, key) {
+    const entityIds = edit?.draftConfig?.entity_ids;
+    const rows = this._deps.buildBindingRows(entityIds, entityIds, undefined);
+    return rows.find((row) => row.key === key) ?? null;
+  }
+
+  async _onBindingEntityInput(key, value) {
+    if (typeof key !== "string" || key === "") {
+      return;
+    }
+    const hadEdit = !!this._settingsEdit;
+    const edit = await this._ensureSettingsEdit();
+    if (!edit) {
+      return;
+    }
+    const raw = String(value ?? "").trim();
+    if (raw !== "") {
+      const validation = this._deps.validateBindingEntityId(raw);
+      if (!validation.ok) {
+        const row = this._bindingRow(edit, key);
+        edit.error = `Ungültige Entity-ID für „${row?.label ?? key}“: ${validation.error}`;
+        this._render();
+        return;
+      }
+    }
+    const current = this._bindingRow(edit, key);
+    const attribute = raw === "" ? "" : (current?.attribute ?? "");
+    edit.draftConfig = this._deps.applyBindingEdit(
+      edit.draftConfig,
+      key,
+      raw,
+      attribute,
+    );
+    this._markSettingsDraftEdited(edit);
+    const hadError = !!edit.error;
+    edit.error = null;
+    if (!hadEdit || hadError) {
+      this._render();
+    }
+    this._scheduleSettingsRefresh();
+  }
+
+  async _onBindingAttributeInput(key, value) {
+    if (typeof key !== "string" || key === "") {
+      return;
+    }
+    const hadEdit = !!this._settingsEdit;
+    const edit = await this._ensureSettingsEdit();
+    if (!edit) {
+      return;
+    }
+    const current = this._bindingRow(edit, key);
+    if (!current || current.entityId === "") {
+      edit.error =
+        `Attribut für „${current?.label ?? key}“ kann erst nach einer Entity-ID gesetzt werden.`;
+      this._render();
+      return;
+    }
+    edit.draftConfig = this._deps.applyBindingEdit(
+      edit.draftConfig,
+      key,
+      current.entityId,
+      String(value ?? "").trim(),
+    );
     this._markSettingsDraftEdited(edit);
     const hadError = !!edit.error;
     edit.error = null;
@@ -2714,6 +2807,52 @@ class SolarWindowSystemPanel extends HTMLElement {
       `<input type="text" class="oc-input" data-global-indoor placeholder="nicht gesetzt" ` +
       `value="${esc(defaults.indoor_entity_id ?? "")}"/></label>`;
     html += `</div>`;
+    const bindingRows = deps.buildBindingRows(
+      config.entity_ids,
+      this._configData?.config?.entity_ids ?? {},
+      this._hass?.states,
+    );
+    html += `<h3>Signal-Entitäten</h3>`;
+    html +=
+      `<div class="edit-hint">Globale Sensor-Bindungen der Signale. Die Quelle ist eine erwartete ` +
+      `Angabe (nur Anzeige). Der Status stammt aus hass.states, sofern verfügbar. Leeren der ` +
+      `Entity-ID entfernt die Bindung; das Backend behandelt das Signal dann als fehlend ` +
+      `(betroffene Modi bleiben ggf. UNKNOWN).</div>`;
+    html += `<div class="binding-list">`;
+    for (const row of bindingRows) {
+      const catalog = deps.SIGNAL_BINDINGS.find((entry) => entry.key === row.key);
+      const chipText =
+        row.status === "ok"
+          ? `ok · ${row.stateText}${row.ageText ? ` · ${row.ageText}` : ""}`
+          : row.status === "missing"
+            ? "fehlt"
+            : "unbekannt";
+      html +=
+        `<div class="binding-row" data-binding-row="${esc(row.key)}">` +
+        `<div class="binding-head">` +
+        `<span class="binding-label">${esc(row.label)}</span>` +
+        `<span class="window-id">${esc(row.key)}</span>` +
+        (row.sourceHint
+          ? `<span class="binding-source" data-binding-source="${esc(row.key)}">Erwartet: ${esc(row.sourceHint)} (Anzeige)</span>`
+          : "") +
+        `<span class="binding-status binding-status-${esc(row.status)}" data-binding-status="${esc(row.key)}">${esc(chipText)}</span>` +
+        `</div>` +
+        `<label class="edit-field">Entity-ID` +
+        `<input type="text" class="oc-input" data-binding-entity="${esc(row.key)}" ` +
+        `placeholder="domain.entity" value="${esc(row.entityId)}"/></label>`;
+      if (catalog?.attribute) {
+        html +=
+          `<label class="edit-field">Attribut (optional)` +
+          `<input type="text" class="oc-input" data-binding-attribute="${esc(row.key)}" ` +
+          `placeholder="${esc(catalog.attribute)}" value="${esc(row.attribute)}"/></label>`;
+      }
+      if (row.entityId === "") {
+        html +=
+          `<div class="binding-hint">Keine Bindung: Signal fehlt, betroffene Modi bleiben UNKNOWN.</div>`;
+      }
+      html += `</div>`;
+    }
+    html += `</div>`;
     html += `<h3>Räume</h3>`;
     if (roomRows.rooms.length === 0) {
       html += `<div class="empty">Keine Räume konfiguriert.</div>`;
@@ -3306,6 +3445,12 @@ class SolarWindowSystemPanel extends HTMLElement {
     }
     if (active.matches("input[data-global-indoor]")) {
       return "input[data-global-indoor]";
+    }
+    if (active.matches("input[data-binding-entity]")) {
+      return attr("data-binding-entity");
+    }
+    if (active.matches("input[data-binding-attribute]")) {
+      return attr("data-binding-attribute");
     }
     if (active.matches("input[data-room-field]")) {
       return attr("data-room-field");

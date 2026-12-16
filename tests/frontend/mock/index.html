@@ -30,13 +30,14 @@
   <button type="button" data-scene="room-forms">Räume + Fenster anlegen</button>
   <button type="button" data-scene="rooms-manage">Räume löschen/umsortieren</button>
   <button type="button" data-scene="window-origins">Fenster w1 / Herkunft</button>
+  <button type="button" data-scene="signals">Signal-Entitäten</button>
 </div>
 <button type="button" id="error-toggle">Backend-Fehler (get_state) simulieren</button>
 <p>Letzte Transport-Nachricht: <code id="last-msg">(noch keine)</code></p>
 <div id="panel-host"></div>
 
 <script type="module">
-import "../../../custom_components/solar_window_system/frontend/panel.js?v=mock-8";
+import "../../../custom_components/solar_window_system/frontend/panel.js?v=mock-9";
 
 const LOAD_W1 = { beam_wm2: 640.0, diffuse_wm2: 90.0, total_wm2: 730.0, total_w: 876.0, visible: true, shading_factor: 0.0, effective_area_m2: 1.2 };
 
@@ -296,6 +297,17 @@ function resetBackend(scene) {
     backend.active.indoor_entity_ids = {};
     backend.revision = 0;
   }
+  if (scene === "signals") {
+    // Mixed configured signals; hass.states below has values for most
+    // and omits maintenance/input_boolean -> one visible "fehlt" chip.
+    backend.active.entity_ids = {
+      ghi: "sensor.weather_station_solar_radiation",
+      temp_outdoor: "sensor.weather_station_outdoor_temperature",
+      wind_kmh: "sensor.weather_station_wind_speed",
+      forecast_2h: ["sensor.temperature_forecast_next_hour", "in_2h"],
+      maintenance: "input_boolean.solar_maintenance_mode",
+    };
+  }
 }
 
 function windowOf(config, windowId) {
@@ -522,7 +534,36 @@ const lastMsgEl = document.getElementById("last-msg");
 // The entry id reaches the panel exclusively via panel.config below,
 // exactly as Home Assistant delivers it from panel.py registration.
 
+const minutesAgoIso = (minutes) =>
+  new Date(Date.now() - minutes * 60000).toISOString();
+
 const fakeHass = {
+  states: {
+    "sensor.weather_station_solar_radiation": {
+      state: "420",
+      attributes: { unit_of_measurement: "W/m²" },
+      last_reported: minutesAgoIso(2),
+      last_updated: minutesAgoIso(2),
+    },
+    "sensor.weather_station_outdoor_temperature": {
+      state: "18.5",
+      attributes: { unit_of_measurement: "°C" },
+      last_reported: minutesAgoIso(1),
+      last_updated: minutesAgoIso(1),
+    },
+    "sensor.weather_station_wind_speed": {
+      state: "12",
+      attributes: { unit_of_measurement: "km/h" },
+      last_reported: minutesAgoIso(4),
+      last_updated: minutesAgoIso(4),
+    },
+    "sensor.temperature_forecast_next_hour": {
+      state: "21.0",
+      attributes: { unit_of_measurement: "°C", in_2h: 20.4 },
+      last_reported: minutesAgoIso(5),
+      last_updated: minutesAgoIso(5),
+    },
+  },
   connection: {
     sendMessagePromise(msg) {
       console.info("[mock] sendMessagePromise", msg);
@@ -655,16 +696,18 @@ document.getElementById("scene-bar").addEventListener("click", (event) => {
   if (
     currentScene === "rooms" ||
     currentScene === "rooms-manage" ||
-    currentScene === "window-origins"
+    currentScene === "window-origins" ||
+    currentScene === "signals"
   ) {
-    // "rooms" opens the room editor for "Wohnzimmer"; "rooms-manage" opens
-    // the settings editor to delete/reorder rooms; "window-origins" opens
-    // window w1 whose layered fields mix Fenster/Raum/Global origins. Retry
-    // until the first render has produced the button.
+    // "rooms" opens the room editor for "Wohnzimmer"; "rooms-manage" and
+    // "signals" open the settings editor (rooms / signal bindings);
+    // "window-origins" opens window w1 whose layered fields mix
+    // Fenster/Raum/Global origins. Retry until the first render has
+    // produced the button.
     const selector =
       currentScene === "rooms"
         ? '[data-edit-room="wohnzimmer"]'
-        : currentScene === "rooms-manage"
+        : currentScene === "rooms-manage" || currentScene === "signals"
           ? "[data-settings-edit]"
           : '[data-edit-window="w1"]';
     let attempts = 0;
