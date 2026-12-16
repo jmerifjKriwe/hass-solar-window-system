@@ -188,6 +188,7 @@ class StubRecorder:
         self.other_accesses: list[str] = []
         self.calls: list[tuple] = []
         self.executor_calls: list[str] = []
+        self.returned_rows: list[int] = []
         self._states = {k: list(v) for k, v in (states_by_entity or {}).items()}
         self._statistics = statistics or {}
         self._on_state_call = on_state_call
@@ -219,18 +220,23 @@ class StubRecorder:
         if self._on_state_call is not None:
             self._on_state_call(self, entity_id, start_time)
         all_rows = sorted(self._states.get(entity_id, []), key=lambda s: s.at)
-        rows: list[FakeState] = []
+        start_row: FakeState | None = None
         if include_start_time_state:
             before = [s for s in all_rows if s.at < start_time]
             if before:
-                rows.append(before[-1])
-        # Mirror real HA: main query is start < at < end (strict); the
-        # start-state row above is the latest at < start (strict).
-        rows.extend(
+                start_row = before[-1]
+        # Mirror real HA (recorder/history/__init__.py): the main query is
+        # start < at < end (strict) with LIMIT applied to that statement,
+        # and the start-state row (latest at < start) is UNIONed afterwards
+        # - so one chunk can return limit + 1 rows.
+        main_rows = [
             s for s in all_rows if start_time < s.at and (end_time is None or s.at < end_time)
-        )
+        ]
         if limit is not None:
-            rows = rows[:limit]
+            main_rows = main_rows[:limit]
+        rows = ([start_row] if start_row is not None else []) + main_rows
+        rows.sort(key=lambda s: s.at)
+        self.returned_rows.append(len(rows))
         return {entity_id: rows}
 
     def _convert_statistic_mean(self, statistic_id, mean, units):
@@ -424,6 +430,12 @@ def test_recorder_loader_over_48h_uses_statistics_directly() -> None:
     assert "no_statistics:wind_kmh" in result.warnings
     assert "no_statistics:daily_high" in result.warnings
     assert "no_statistics:ghi" not in result.warnings
+    # Non-candidates (binary, attribute-bound, peak_at) are honestly
+    # reported missing too, not silently dropped from the warnings.
+    assert "no_statistics:weather_warning" in result.warnings
+    assert "no_statistics:maintenance" in result.warnings
+    assert "no_statistics:forecast_2h" in result.warnings
+    assert "no_statistics:daily_high_peak_at" in result.warnings
     assert recorder.other_accesses == []
 
     by_at = {s.at: s.snapshot.readings for s in result.snapshots}
@@ -456,6 +468,59 @@ def test_recorder_loader_row_limit_falls_back_to_statistics() -> None:
     # Aborted on the first (ghi) fetch: exactly one full-resolution call.
     assert [c[0] for c in recorder.calls].count("state_changes") == 1
     assert [c[0] for c in recorder.calls].count("statistics") == 1
+    assert result.snapshots[0].snapshot.readings[KEY_GHI].value == pytest.approx(42.0)
+
+
+def test_recorder_loader_row_budget_bounded_by_union_probe_row() -> None:
+    # HA applies LIMIT to the main statement before UNIONing the start-state
+    # row, so a fetch can return limit + 1 rows. The sentinel must budget for
+    # that: total materialised rows stay <= MAX_HISTORY_ROWS + 1 (the probe).
+    states = [FakeState("1", BASE - timedelta(seconds=10))]
+    states += [FakeState("1", BASE + timedelta(seconds=i)) for i in range(MAX_HISTORY_ROWS + 2)]
+    recorder = StubRecorder(
+        {"sensor.ghi": states},
+        {"sensor.ghi": [_stat_row(BASE, 42.0)]},
+    )
+    result = asyncio.run(
+        load_history_snapshots(
+            FakeHass(),
+            make_snapshot_config(),
+            BASE,
+            BASE + timedelta(days=1),
+            step=timedelta(hours=6),
+            recorder_instance=recorder,
+        )
+    )
+
+    assert result.source is LoadOrigin.STATISTICS
+    assert "row_limit_fallback_statistics" in result.warnings
+    assert sum(recorder.returned_rows) <= MAX_HISTORY_ROWS + 1
+
+
+def test_recorder_loader_keeps_last_known_state_inside_query_epsilon() -> None:
+    # A state up to 1 s before the chunk start is the true last-known value,
+    # but HA's start-state query (strict < query start) cannot see it. The
+    # epsilon-overlap rows must therefore be kept, not filtered back out.
+    states = {
+        "sensor.ghi": [
+            FakeState("10", BASE - timedelta(seconds=10)),
+            FakeState("42", BASE - timedelta(seconds=0.5)),
+        ]
+    }
+    recorder = StubRecorder(states)
+    result = asyncio.run(
+        load_history_snapshots(
+            FakeHass(),
+            make_snapshot_config(),
+            BASE,
+            BASE + timedelta(days=1),
+            step=timedelta(hours=1),
+            recorder_instance=recorder,
+        )
+    )
+
+    assert result.source is LoadOrigin.RECORDER
+    assert result.snapshots[0].at == BASE
     assert result.snapshots[0].snapshot.readings[KEY_GHI].value == pytest.approx(42.0)
 
 

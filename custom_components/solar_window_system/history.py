@@ -37,7 +37,8 @@ exactly once.
 Bounds (hard Pi limits, RAM 4 GB at its limit): the grid-point count from
 range/step is preflighted before any DB work in both paths (ValueError
 over ``MAX_GRID_POINTS``). Full-resolution history is used only for ranges
-up to 48 h and at most 50_000 returned state rows in total. Longer ranges
+up to 48 h and at most 50_000 returned state rows in total (one probe row may be
+materialised to detect truncation, never more). Longer ranges
 go straight to hourly statistics (warning ``use_statistics``); exceeding
 the row budget mid-fetch aborts the full-resolution fetch and falls back
 to statistics (warning ``row_limit_fallback_statistics``; statistics
@@ -529,11 +530,12 @@ def _fetch_state_changes(
     because HA's main query uses strict (start, end) bounds and its
     start-state query is strict < start, so states exactly at
     chunk_start/chunk_end would otherwise be lost. Points are then
-    filtered client-side to [chunk_start, chunk_end] inclusive; the
-    single start-state seed (observed before the query window) is kept
-    as last-known seed for the chunk. Extraction (including LazyState
-    attribute decoding) stays in the executor; only plain
-    (key, observed_at, value) tuples cross back. Returns the raw row
+    filtered client-side to observed_at <= chunk_end (the 1-second
+    overlap before chunk_start keeps the true last-known value, which HA's
+    strict start-state query cannot see); the single start-state seed
+    (observed before the query window) is kept as last-known seed.
+    Extraction (including LazyState attribute decoding) stays in the
+    executor; only plain (key, observed_at, value) tuples cross back. Returns the raw row
     count for the 50k budget plus the extracted points.
     """
     query_start = chunk_start - _CHUNK_EPSILON
@@ -554,7 +556,13 @@ def _fetch_state_changes(
         observed_at = _observed_at(state)
         if observed_at is None:
             continue
-        if not (observed_at < query_start or chunk_start <= observed_at <= chunk_end):
+        # Keep everything up to the chunk end, including the 1-second
+        # overlap before chunk_start: HA's start-state query is strict
+        # (< query_start), so the true last-known value can sit inside
+        # that epsilon window. Rows after the chunk end belong to the
+        # next chunk (the seam duplicate is harmless: the grid builder
+        # sorts and bisects).
+        if observed_at > chunk_end:
             continue
         for bound_key, bound_attribute in key_attrs:
             value = _extract_value(bound_key, bound_attribute, state)
@@ -636,6 +644,11 @@ async def _load_statistics(
         key: [] for key, _entity_id, _attribute in bindings
     }
     warnings = list(initial_warnings)
+    # Non-candidates (binary, attribute-bound, peak_at) have no statistics
+    # series: say so per key instead of leaving them silently missing.
+    for key, _entity_id, attribute in bindings:
+        if not _is_statistic_candidate(key, attribute):
+            warnings.append(f"no_statistics:{key}")
     for key, entity_id in candidates:
         rows = stats.get(entity_id)
         if rows is None:
@@ -723,6 +736,10 @@ async def load_history_snapshots(
         key: [] for key, _entity_id, _attribute in bindings
     }
     total_rows = 0
+    # HA applies LIMIT to the main statement BEFORE unioning the start-state
+    # row, so a fetch with limit N can materialise N + 1 rows. Budget the
+    # limit as the remaining rows and treat hitting it as possible
+    # truncation: at most MAX_HISTORY_ROWS + 1 rows are ever materialised.
     # Query per distinct entity (forecast_1h/forecast_2h share one entity):
     # each fetched row is extracted once per key bound to that entity.
     entity_groups: dict[str, list[tuple[str, str | None]]] = {}
@@ -731,6 +748,19 @@ async def load_history_snapshots(
     for entity_id, key_attrs in entity_groups.items():
         for chunk_start, chunk_end in chunks:
             _check_cancel(cancel_event)
+            remaining = MAX_HISTORY_ROWS - total_rows
+            if remaining <= 0:
+                # Never pass limit=0: HA treats a falsy limit as unlimited.
+                return await _load_statistics(
+                    hass,
+                    recorder,
+                    bindings,
+                    start_utc,
+                    end_utc,
+                    step=step,
+                    cancel_event=cancel_event,
+                    initial_warnings=("row_limit_fallback_statistics",),
+                )
             row_count, points = await _run_executor(
                 recorder,
                 hass,
@@ -742,13 +772,15 @@ async def load_history_snapshots(
                 entity_id,
                 key_attrs,
                 # Start-time state included; _fetch_state_changes expands
-                # the query by 1s on both sides and filters back to
-                # [chunk_start, chunk_end] inclusive (boundary states).
+                # the query by 1s on both sides and keeps observed_at <=
+                # chunk_end (boundary states and the epsilon seed window).
                 True,
-                MAX_HISTORY_ROWS - total_rows + 1,
+                remaining,
             )
             total_rows += row_count
-            if total_rows > MAX_HISTORY_ROWS:
+            if row_count >= remaining:
+                # The query hit its limit (or the union probe pushed it
+                # over): truncation cannot be ruled out, so degrade.
                 return await _load_statistics(
                     hass,
                     recorder,
