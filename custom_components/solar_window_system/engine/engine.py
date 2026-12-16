@@ -64,7 +64,21 @@ ALBEDO = 0.2
 
 PRESET_FACTORS = (0.85, 0.90, 1.0, 1.20)
 START_HOUR_BY_AZIMUTH = {118.0: 7, 28.0: 8, 208.0: 9, 298.0: 11}
+START_HOUR_AZIMUTH_TOLERANCE_DEG = 0.5
 DEFAULT_START_HOUR = 9
+
+
+def _start_hour_for_azimuth(azimuth_deg: float) -> int:
+    """Resolve the default start hour by nearest compass bucket.
+
+    Exact float equality is too brittle for configured azimuths: a value like
+    118.4 degrees is the same facade as 118.0. The nearest bucket wins within
+    `START_HOUR_AZIMUTH_TOLERANCE_DEG`, otherwise the default applies.
+    """
+    nearest = min(START_HOUR_BY_AZIMUTH, key=lambda candidate: abs(candidate - azimuth_deg))
+    if abs(nearest - azimuth_deg) <= START_HOUR_AZIMUTH_TOLERANCE_DEG:
+        return START_HOUR_BY_AZIMUTH[nearest]
+    return DEFAULT_START_HOUR
 
 
 class Policy(StrEnum):
@@ -110,9 +124,8 @@ class WindowConfig:
             if not math.isfinite(value):
                 raise ValueError(f"{name} must be finite, got {value!r}")
         if self.start_hour is None:
-            resolved = START_HOUR_BY_AZIMUTH.get(float(self.geometry.azimuth_deg))
             object.__setattr__(
-                self, "start_hour", DEFAULT_START_HOUR if resolved is None else resolved
+                self, "start_hour", _start_hour_for_azimuth(float(self.geometry.azimuth_deg))
             )
         else:
             if (
@@ -408,9 +421,9 @@ def _compute_load(
     sun: SunPosition,
     ghi: float | None,
     dhi: float | None,
-) -> tuple[WindowLoad | None, float | None]:
+) -> tuple[WindowLoad | None, float | None, str | None]:
     if ghi is None or ghi < 0.0:
-        return None, None
+        return None, None, None
     try:
         kt = clearness_index(ghi, sun.elevation_deg)
     except ValueError:
@@ -418,7 +431,7 @@ def _compute_load(
     if dhi is not None and (dhi < 0.0 or dhi > ghi):
         # Physically inconsistent diffuse input is unusable, not silently
         # replaced by an Erbs estimate.
-        return None, kt
+        return None, kt, "dhi_exceeds_ghi" if dhi > ghi else "dhi_negative"
     surface = Surface(
         azimuth_deg=window.geometry.azimuth_deg,
         tilt_deg=window.geometry.tilt_deg,
@@ -433,8 +446,8 @@ def _compute_load(
         )
         load = window_load(window.geometry, sun, poa, g_value=G_VALUE)
     except ValueError:
-        return None, kt
-    return load, kt
+        return None, kt, "load_invalid"
+    return load, kt, None
 
 
 def evaluate(
@@ -537,13 +550,15 @@ def evaluate(
         situation_reasons = dict(reasons)
         if indoor_reason is not None:
             situation_reasons["indoor"] = indoor_reason
-        load, kt = _compute_load(
+        load, kt, load_reason = _compute_load(
             snapshot,
             window,
             sun,
             readings["ghi"],
             readings["dhi"],
         )
+        if load_reason is not None and "ghi" not in situation_reasons:
+            situation_reasons["ghi"] = load_reason
         situation = WindowSituation(
             window_id=window.window_id,
             local_hour=local_hour,
@@ -634,5 +649,7 @@ def evaluate(
         engine_state=new_state,
         windows=window_results,
         not_live_equivalent=policy is Policy.REPLAY,
+        # A single evaluation has no series spacing; run_series() replaces this
+        # with the resolution verdict derived from the snapshot spacing.
         resolution_limited=False,
     )
