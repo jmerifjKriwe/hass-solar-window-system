@@ -200,19 +200,22 @@ existiert nicht (Backlog, §11). Die Übernahme läuft über den Import:
    **kein automatisches Übernehmen** — der Entwurf wird angezeigt und
    erst mit „Übernehmen“ (§5.3) aktiv. Das wörtliche CLI-JSON wird ohne
    diesen Merge fail-closed abgelehnt.
-3. Entity-Bindings sind im Panel **nicht** editierbar: Sie kommen aus
-   den Config-Flow-Defaults (§2) und werden in jeden Draft aus der
-   aktuellen Config übernommen. Der Per-Windows-Editor („Bearbeiten“)
-   editiert nur Schwellen/Geometrie bestehender Fenster.
+3. Die Sensor-Entity-Bindings (`entity_ids` aus `DEFAULT_ENTITY_IDS`, §2)
+   sind im Panel **nicht** editierbar: Sie kommen aus den
+   Config-Flow-Defaults und werden in jeden Draft aus der aktuellen
+   Config übernommen. Der Per-Windows-Editor („Bearbeiten“) editiert
+   Schwellen/Temperaturwerte/Overrides, Geometrie und die
+   Fenster-Innentemperatur; globale Defaults, Raum-Overrides und
+   Raum-Innentemperatur liegen in der Sektion „Einstellungen“ (§5.2a).
 
 ### 5.2a Räume, globale Defaults und Fenster-Overrides
 
-Die Konfiguration ist geschichtet: globale `defaults` → optionale `rooms` (mit `overrides` je Raum) → Overrides am einzelnen Fenster. Jedes Feld wird in dieser Reihenfolge aufgelöst (Fenster > Raum > Global); fehlt ein Feld auf allen Ebenen, lehnt das Backend die Konfiguration mit Feld- und Fensterpfad ab. `schutzraum` und `start_hour` bleiben fensterspezifisch; Geometrie und `window_id` sind Pflicht. Grenzen: höchstens 64 Räume, 512 Fenster.
+Die Konfiguration ist geschichtet: globale `defaults` → optionale `rooms` (mit `overrides` je Raum) → Overrides am einzelnen Fenster. Jedes Feld wird in dieser Reihenfolge aufgelöst (Fenster > Raum > Global); fehlt ein Regelwert auf allen Ebenen, lehnt das Backend die Konfiguration mit Feld- und Fensterpfad ab. Eine fehlende Innentemperatur-Bindung auf allen Ebenen ist dagegen gültig und ergibt keine Innentemperatur für das Fenster (Modi bleiben `UNKNOWN`). `schutzraum` und `start_hour` bleiben fensterspezifisch; Geometrie und `window_id` sind Pflicht. Grenzen: höchstens 64 Räume, 512 Fenster.
 
 Bearbeitung im Panel (Sidebar **„Solar Window System“**, Sektion **„Einstellungen“**):
 
 - **Globale Standardwerte**: Regelwerte als Zahlen und Innentemperatur (Entity-ID) editieren. Ein leeres Feld löscht den Default (wird er dadurch für ein Fenster unauflösbar, meldet das Backend den Fehler und der Wert bleibt erhalten); „Einstellungen bearbeiten“ öffnet den Draft, „Übernehmen“ wendet ihn an, „Verwerfen“ verwirft ihn.
-- **Räume**: Raum anlegen („Raum hinzufügen“) und über „Bearbeiten“ Name, Raum-Innentemperatur sowie Raum-Overrides pflegen. Die Raumliste zeigt Fensterzahl und Anzahl Overrides; Fenster ohne Raumzuordnung werden gezählt. Die Zuordnung eines Fensters zu einem Raum erfolgt über `room_id` in den Fensterdaten und muss auf eine vorhandene Raum-ID zeigen.
+- **Räume**: Raum anlegen („Raum hinzufügen“) und über „Bearbeiten“ Name, Raum-Innentemperatur sowie Raum-Overrides pflegen. Die Raumliste zeigt Fensterzahl und Anzahl Overrides; Fenster ohne Raumzuordnung werden gezählt. Das Panel bietet **keine** UI zur Raumzuordnung eines Fensters; die Zuordnung erfolgt über `room_id` in den Fensterdaten und muss auf eine vorhandene Raum-ID zeigen.
 - **Fenster-Overrides**: Im Fenster-Editor („Bearbeiten“ eines Fensters) zeigt jeder Regelwert den effektiven Wert samt Herkunfts-Badge (`Fenster`/`Raum`/`Global`); das Override-Feld setzt einen Fensterwert. Die Innentemperatur zeigt alle drei Ebenen (Global, Raum, Fenster) mit effektivem Wert und Herkunft. Leeren eines Override-/Indoor-Feldes heißt **„erben“** — der Eintrag wird aus dem Draft entfernt, die nächste Ebene greift. Herkunft und effektive Innentemperatur werden vom Backend aus der aktuellen Konfiguration abgeleitet und nie gespeichert.
 
 Die Shadow-Mode-Regeln bleiben unverändert: Empfehlungsentitäten bleiben `solar_*`, der Blueprint zeigt weiter auf die alten `beschattung_*`-IDs, und nichts wird automatisch übernommen oder umgeschaltet. Änderungen an Defaults, Räumen, Innentemperatur oder Fenster-Overrides sind **nicht-strukturell** und werden per `apply_draft` **ohne Reload** live ersetzt; `reload_required` erscheint nur bei strukturellen Änderungen am Fenster-Set (Fenster hinzugefügt/entfernt, inklusive Erst-Import).
@@ -359,11 +362,14 @@ deaktivierten Template-Block). Jede Teiländerung einzeln testen.
   serialisiert, aber nirgends in die Berechnung einbezogen (kein
   Höhen-Effekt im Sonnen-/Clear-Sky-Modell). Als rein informative Angabe
   behandeln; Final Review entscheidet über Durchziehen oder Kennzeichnung.
-- **Keine Binding-Bearbeitung und kein Add-Window-Formular im Panel**:
-  Entity-Bindings kommen ausschließlich aus den Config-Flow-Defaults
-  (`DEFAULT_ENTITY_IDS`, §2) und werden in jeden Draft aus der aktuellen
-  Config übernommen; das Panel editiert pro Fenster nur Schwellen/Geometrie.
-  Ein manuelles Fenster-Formular existiert nicht — die Erstübernahme läuft
+- **Keine Bearbeitung der Sensor-Bindings und kein Add-Window-/Raumzuordnungs-Formular im Panel**:
+  Sensor-Entity-Bindings (`entity_ids` aus `DEFAULT_ENTITY_IDS`, §2) kommen
+  ausschließlich aus den Config-Flow-Defaults und werden in jeden Draft aus
+  der aktuellen Config übernommen. Das Panel editiert Schwellen, Overrides,
+  Innentemperatur (global/Raum/Fenster) und Geometrie sowie globale Defaults
+  und Räume in den Einstellungen, bietet aber **kein** Formular zum
+  Hinzufügen/Entfernen von Fenstern und **keine** UI zur Raumzuordnung eines
+  Fensters (`room_id` nur über Fensterdaten/Import). Die Erstübernahme läuft
   über den Null-Fenster-Import (§5.2). Beides ist vertagter Backlog, kein
   Blocker für diese Instanz (Defaults verifiziert).
 - **Archiv-Loader ohne Gesamt-Akkumulationsgrenze**: Der Handler-Preflight
