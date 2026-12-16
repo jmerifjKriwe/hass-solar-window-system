@@ -89,7 +89,7 @@ class WindowConfig:
     temp_aussen_b: float
     temp_aussen_c: float
     temp_prognose_c: float
-    schutzraum: bool = False
+    kinderschutz: bool = False
     start_hour: int | None = None
 
     def __post_init__(self) -> None:
@@ -283,9 +283,9 @@ def threshold_factor(config: SystemConfig) -> float:
 
 
 def effective_threshold(base: float, config: SystemConfig, window: WindowConfig) -> float:
-    """round(base * preset/sensitivity * children_factor-if-schutzraum)."""
-    schutzraum_factor = config.children_factor if window.schutzraum else 1.0
-    return float(round(base * threshold_factor(config) * schutzraum_factor))
+    """round(base * preset/sensitivity * children_factor-if-kinderschutz)."""
+    kinderschutz_factor = config.children_factor if window.kinderschutz else 1.0
+    return float(round(base * threshold_factor(config) * kinderschutz_factor))
 
 
 def effective_thresholds(config: SystemConfig, window: WindowConfig) -> tuple[float, float, float]:

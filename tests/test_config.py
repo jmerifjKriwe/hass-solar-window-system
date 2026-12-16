@@ -45,7 +45,7 @@ def make_window_dict(window_id: str = "w1", **overrides) -> dict:
         "temp_aussen_b": 15.0,
         "temp_aussen_c": 15.0,
         "temp_prognose_c": 28.0,
-        "schutzraum": False,
+        "kinderschutz": False,
         "start_hour": None,
     }
     window.update(overrides)
@@ -121,8 +121,13 @@ def test_parse_entry_data_full_shape() -> None:
     assert parsed.revision == 3
     site = parsed.engine_config.site
     assert site == SiteConfig(
-        latitude_deg=50.29123, longitude_deg=8.87123, timezone_name="Europe/Berlin"
+        latitude_deg=50.29123,
+        longitude_deg=8.87123,
+        timezone_name="Europe/Berlin",
+        elevation_m=123.0,
     )
+    assert site.elevation_m == 123.0
+    assert parsed.snapshot_config.site.elevation_m == 123.0
     assert parsed.elevation_m == 123.0
     assert parsed.site is site
 
@@ -216,6 +221,9 @@ def test_initial_entry_data_shape() -> None:
     assert data["site"]["elevation_m"] == 100
     parsed = parse_entry_data(data)
     assert parsed.engine_config.windows == ()
+    assert parsed.engine_config.site.elevation_m == 100.0
+    assert parsed.snapshot_config.site.elevation_m == 100.0
+    assert parsed.elevation_m == 100.0
 
 
 def _mutated(mutator) -> dict:
@@ -246,6 +254,10 @@ def _mutated(mutator) -> dict:
         (lambda d: d["site"].update(latitude_deg=91.0), "latitude_deg"),
         (lambda d: d["site"].update(longitude_deg=-181.0), "longitude_deg"),
         (lambda d: d["site"].update(elevation_m="high"), "elevation_m"),
+        (lambda d: d["site"].update(elevation_m=-501.0), "site.elevation_m"),
+        (lambda d: d["site"].update(elevation_m=9001.0), "site.elevation_m"),
+        (lambda d: d["site"].update(elevation_m=float("nan")), "elevation_m"),
+        (lambda d: d["site"].update(elevation_m=float("inf")), "elevation_m"),
         (lambda d: d["site"].update(timezone_name="Not/AZone"), "timezone_name"),
         (lambda d: d["site"].update(timezone_name=""), "timezone_name"),
         (lambda d: d.update(revision=-1), "revision"),
@@ -267,6 +279,63 @@ def _mutated(mutator) -> dict:
 def test_parse_entry_data_validation_errors(mutator, match: str) -> None:
     with pytest.raises(ConfigError, match=match):
         parse_entry_data(_mutated(mutator))
+
+
+def test_kinderschutz_serializes_new_key_and_accepts_schutzraum_alias() -> None:
+    data = make_entry_data()
+    window = data["windows"][0]
+    window.pop("kinderschutz", None)
+    window.pop("schutzraum", None)
+    window["kinderschutz"] = True
+    parsed = parse_entry_data(data)
+    assert parsed.engine_config.windows[0].kinderschutz is True
+    out = entry_data(parsed.name, parsed)
+    assert out["windows"][0]["kinderschutz"] is True
+    assert "schutzraum" not in out["windows"][0]
+
+    legacy = make_entry_data()
+    legacy_window = legacy["windows"][0]
+    legacy_window.pop("kinderschutz", None)
+    legacy_window.pop("schutzraum", None)
+    legacy_window["schutzraum"] = True
+    parsed_legacy = parse_entry_data(legacy)
+    assert parsed_legacy.engine_config.windows[0].kinderschutz is True
+    out_legacy = entry_data(parsed_legacy.name, parsed_legacy)
+    assert out_legacy["windows"][0]["kinderschutz"] is True
+    assert "schutzraum" not in out_legacy["windows"][0]
+
+
+@pytest.mark.parametrize(
+    ("new_value", "old_value", "expected"),
+    [
+        (False, True, False),
+        (True, False, True),
+        (True, True, True),
+        (False, False, False),
+    ],
+)
+def test_kinderschutz_takes_precedence_over_schutzraum_alias(
+    new_value: bool, old_value: bool, expected: bool
+) -> None:
+    data = make_entry_data()
+    window = data["windows"][0]
+    window["kinderschutz"] = new_value
+    window["schutzraum"] = old_value
+    parsed = parse_entry_data(data)
+    assert parsed.engine_config.windows[0].kinderschutz is expected
+    out = entry_data(parsed.name, parsed)
+    assert out["windows"][0]["kinderschutz"] is expected
+    assert "schutzraum" not in out["windows"][0]
+
+
+def test_schutzraum_alias_rejects_non_boolean() -> None:
+    data = make_entry_data()
+    window = data["windows"][0]
+    window.pop("kinderschutz", None)
+    window.pop("schutzraum", None)
+    window["schutzraum"] = "yes"
+    with pytest.raises(ConfigError, match="schutzraum"):
+        parse_entry_data(data)
 
 
 def test_parse_entry_data_rejects_non_mapping() -> None:
@@ -513,6 +582,7 @@ def test_room_ids_unique_valid_and_capped() -> None:
     [
         (lambda d: d.update(defaults=[]), "defaults"),
         (lambda d: d.update(defaults={"unknown_field": 1}), "unknown_field"),
+        (lambda d: d.update(defaults={"kinderschutz": True}), "kinderschutz"),
         (lambda d: d.update(defaults={"schutzraum": True}), "schutzraum"),
         (lambda d: d.update(defaults={"start_hour": 8}), "start_hour"),
         (
@@ -586,8 +656,8 @@ def test_window_minimal_uses_defaults_name_fallback_and_window_only_fields() -> 
     assert window.name == "w1"
     assert window.schwelle_poa_an == 310.0
     assert window.temp_prognose_c == 27.0
-    # schutzraum/start_hour stay window-only with their existing optional defaults
-    assert window.schutzraum is False
+    # kinderschutz/start_hour stay window-only with their existing optional defaults
+    assert window.kinderschutz is False
     assert window.start_hour == 9
     assert parsed.origins["w1"] == dict.fromkeys(LAYERED_FIELDS, "default")
     assert parsed.effective_indoor == {"w1": None}

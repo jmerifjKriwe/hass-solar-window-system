@@ -210,7 +210,7 @@ existiert nicht (Backlog, §11). Die Übernahme läuft über den Import:
 
 ### 5.2a Räume, globale Defaults und Fenster-Overrides
 
-Die Konfiguration ist geschichtet: globale `defaults` → optionale `rooms` (mit `overrides` je Raum) → Overrides am einzelnen Fenster. Jedes Feld wird in dieser Reihenfolge aufgelöst (Fenster > Raum > Global); fehlt ein Regelwert auf allen Ebenen, lehnt das Backend die Konfiguration mit Feld- und Fensterpfad ab. Eine fehlende Innentemperatur-Bindung auf allen Ebenen ist dagegen gültig und ergibt keine Innentemperatur für das Fenster (Modi bleiben `UNKNOWN`). `schutzraum` und `start_hour` bleiben fensterspezifisch; Geometrie und `window_id` sind Pflicht. Grenzen: höchstens 64 Räume, 512 Fenster.
+Die Konfiguration ist geschichtet: globale `defaults` → optionale `rooms` (mit `overrides` je Raum) → Overrides am einzelnen Fenster. Jedes Feld wird in dieser Reihenfolge aufgelöst (Fenster > Raum > Global); fehlt ein Regelwert auf allen Ebenen, lehnt das Backend die Konfiguration mit Feld- und Fensterpfad ab. Eine fehlende Innentemperatur-Bindung auf allen Ebenen ist dagegen gültig und ergibt keine Innentemperatur für das Fenster (Modi bleiben `UNKNOWN`). `kinderschutz` (alter Schlüssel `schutzraum` wird beim Parsen als Alias akzeptiert, serialisiert wird nur `kinderschutz`) und `start_hour` bleiben fensterspezifisch; Geometrie und `window_id` sind Pflicht. Grenzen: höchstens 64 Räume, 512 Fenster.
 
 Bearbeitung im Panel (Sidebar **„Solar Window System“**, Sektion **„Einstellungen“**):
 
@@ -358,10 +358,12 @@ deaktivierten Template-Block). Jede Teiländerung einzeln testen.
 
 ## 11. Bekannte Einschränkungen
 
-- **`elevation_m` ist inert**: Das Feld wird im Config Flow erhoben und
-  serialisiert, aber nirgends in die Berechnung einbezogen (kein
-  Höhen-Effekt im Sonnen-/Clear-Sky-Modell). Als rein informative Angabe
-  behandeln; Final Review entscheidet über Durchziehen oder Kennzeichnung.
+- **`elevation_m` wirkt auf die Clear-Sky-Plausibilität**: Das Feld geht in
+  `SiteConfig.elevation_m` ein und skaliert in der GHI-Clear-Sky-Prüfung die
+  relative Luftmasse mit dem einfachen Standardatmosphären-Druckverhältnis
+  `p/1013.25 = exp(-elevation_m/8434.5)` (höhere Lage → kleinere absolute
+  Luftmasse → höhere Clear-Sky-Grenze). Die Sonnenstandsberechnung bleibt
+  unverändert; es ist keine Refraktions- oder Strahlungstransportmodellierung.
 - **Keine Bearbeitung der Sensor-Bindings und kein Add-Window-/Raumzuordnungs-Formular im Panel**:
   Sensor-Entity-Bindings (`entity_ids` aus `DEFAULT_ENTITY_IDS`, §2) kommen
   ausschließlich aus den Config-Flow-Defaults und werden in jeden Draft aus

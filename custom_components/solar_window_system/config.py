@@ -33,12 +33,15 @@ Layered configuration (precedence window > room > defaults):
   the window field when present, else the window's room override (when
   room_id is set), else the top-level default. Missing everywhere is a
   ConfigError naming the field and the window.
-- schutzraum and start_hour stay window-only (not accepted in defaults
+- kinderschutz and start_hour stay window-only (not accepted in defaults
   or room overrides): they are optional at the window with the existing
   engine defaults (False, and start_hour derived from the window's
   azimuth), and keeping them unlayered preserves flat-format entries
-  that omit them. window_id, name and geometry are window-level too;
-  name falls back to window_id when omitted.
+  that omit them. The legacy JSON key "schutzraum" is accepted as a parse
+  alias only when "kinderschutz" is absent (kinderschutz wins when both
+  are present); serialization always writes "kinderschutz". window_id,
+  name and geometry are window-level too; name falls back to window_id
+  when omitted.
 - defaults and room overrides accept only those ten layered fields;
   defaults additionally accepts indoor_entity_id. Each layered value is
   validated with WindowConfig's own range/finiteness checks, wrapped
@@ -202,6 +205,8 @@ _WINDOW_KEYS = frozenset(
         "temp_aussen_c",
         "temp_prognose_c",
         "room_id",
+        "kinderschutz",
+        # Legacy parse alias for kinderschutz; never serialized.
         "schutzraum",
         "start_hour",
     }
@@ -216,7 +221,7 @@ _WINDOW_TEMP_FIELDS = (
     "temp_aussen_c",
     "temp_prognose_c",
 )
-# Layered rule fields (window > room > defaults). schutzraum/start_hour are
+# Layered rule fields (window > room > defaults). kinderschutz/start_hour are
 # deliberately window-only; see the module docstring.
 _LAYERED_WINDOW_FIELDS = _WINDOW_THRESHOLD_FIELDS + _WINDOW_TEMP_FIELDS
 _ROOM_KEYS = frozenset({"id", "name", "indoor_entity_id", "overrides"})
@@ -378,7 +383,7 @@ def _layered_value(key: str, raw: Any, field: str) -> float:
         "window_id": "layered",
         "name": "layered",
         "geometry": _LAYERED_VALIDATION_GEOMETRY,
-        "schutzraum": False,
+        "kinderschutz": False,
         "start_hour": 9,
     }
     candidate.update(_LAYERED_VALIDATION_BASELINE)
@@ -388,6 +393,20 @@ def _layered_value(key: str, raw: Any, field: str) -> float:
     except ValueError as err:
         _fail(field, str(err))
     return value
+
+
+def _build_site(
+    *, latitude_deg: float, longitude_deg: float, timezone_name: str, elevation_m: float
+) -> SiteConfig:
+    try:
+        return SiteConfig(
+            latitude_deg=latitude_deg,
+            longitude_deg=longitude_deg,
+            timezone_name=timezone_name,
+            elevation_m=elevation_m,
+        )
+    except ValueError as err:
+        _fail("site.elevation_m", str(err))
 
 
 def _parse_site(raw: Any) -> tuple[SiteConfig, float]:
@@ -413,7 +432,12 @@ def _parse_site(raw: Any) -> tuple[SiteConfig, float]:
         _fail("site.timezone_name", f"unknown time zone {timezone_name!r}")
 
     return (
-        SiteConfig(latitude_deg=latitude, longitude_deg=longitude, timezone_name=timezone_name),
+        _build_site(
+            latitude_deg=latitude,
+            longitude_deg=longitude,
+            timezone_name=timezone_name,
+            elevation_m=elevation,
+        ),
         elevation,
     )
 
@@ -600,11 +624,12 @@ def _parse_window(
         numbers[key] = value
         origins[key] = origin
 
-    schutzraum = (
-        _bool_value(window["schutzraum"], f"{field}.schutzraum")
-        if "schutzraum" in window
-        else False
-    )
+    if "kinderschutz" in window:
+        kinderschutz = _bool_value(window["kinderschutz"], f"{field}.kinderschutz")
+    elif "schutzraum" in window:
+        kinderschutz = _bool_value(window["schutzraum"], f"{field}.schutzraum")
+    else:
+        kinderschutz = False
     start_hour_raw = window.get("start_hour")
     if start_hour_raw is None:
         start_hour: int | None = None
@@ -618,7 +643,7 @@ def _parse_window(
             window_id=window_id,
             name=name,
             geometry=geometry,
-            schutzraum=schutzraum,
+            kinderschutz=kinderschutz,
             start_hour=start_hour,
             **numbers,
         )
@@ -836,7 +861,7 @@ def _window_to_dict(
         for field_name in _LAYERED_WINDOW_FIELDS:
             if field_name in explicit_fields:
                 data[field_name] = float(explicit_fields[field_name])
-    data["schutzraum"] = bool(window.schutzraum)
+    data["kinderschutz"] = bool(window.kinderschutz)
     data["start_hour"] = window.start_hour
     return data
 
@@ -918,10 +943,12 @@ def initial_entry_data(
     timezone_name: str = "UTC",
 ) -> dict[str, Any]:
     """Build and validate the config-flow starting entry data (revision 0)."""
-    site = SiteConfig(
+    elevation = _number(elevation_m, "site.elevation_m")
+    site = _build_site(
         latitude_deg=float(latitude_deg),
         longitude_deg=float(longitude_deg),
         timezone_name=timezone_name,
+        elevation_m=elevation,
     )
     parsed = ParsedConfig(
         engine_config=SystemConfig(site=site, windows=()),
@@ -933,7 +960,7 @@ def initial_entry_data(
         thermal={},
         revision=0,
         name=name,
-        elevation_m=float(elevation_m),
+        elevation_m=elevation,
     )
     data = entry_data(name, parsed)
     parse_entry_data(data)  # validate site ranges / timezone before returning

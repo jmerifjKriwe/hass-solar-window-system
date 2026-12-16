@@ -79,7 +79,7 @@ def make_window(*, azimuth_deg: float = 180.0, **overrides: object) -> WindowCon
         "temp_aussen_b": 35.0,
         "temp_aussen_c": 35.0,
         "temp_prognose_c": 35.0,
-        "schutzraum": False,
+        "kinderschutz": False,
         "start_hour": None,
     }
     values.update(overrides)
@@ -264,29 +264,42 @@ def test_start_hour_explicit_and_invalid() -> None:
         make_window(schwelle_poa_an=-1.0)
 
 
-def test_threshold_factor_effective_threshold_and_schutzraum() -> None:
-    normal = make_window(schwelle_poa_an=400.0, schwelle_poa_diffus=300.0, schwelle_poa_c=250.0)
-    schutzraum = make_window(
+def test_kinderschutz_flag_uses_children_factor() -> None:
+    protected = make_window(
         window_id="kind",
         schwelle_poa_an=400.0,
         schwelle_poa_diffus=300.0,
         schwelle_poa_c=250.0,
-        schutzraum=True,
+        kinderschutz=True,
+    )
+    assert protected.kinderschutz is True
+    config = make_config(protected, children_factor=0.8)
+    assert effective_threshold(400.0, config, protected) == round(400.0 * 0.8)
+
+
+def test_threshold_factor_effective_threshold_and_kinderschutz() -> None:
+    normal = make_window(schwelle_poa_an=400.0, schwelle_poa_diffus=300.0, schwelle_poa_c=250.0)
+    kinderschutz = make_window(
+        window_id="kind",
+        schwelle_poa_an=400.0,
+        schwelle_poa_diffus=300.0,
+        schwelle_poa_c=250.0,
+        kinderschutz=True,
     )
     config = make_config(
-        normal, schutzraum, preset_factor=1.2, sensitivity=0.8, children_factor=0.8
+        normal, kinderschutz, preset_factor=1.2, sensitivity=0.8, children_factor=0.8
     )
 
     assert threshold_factor(config) == pytest.approx(1.5)
     assert effective_threshold(400.0, config, normal) == round(400.0 * 1.5)
-    assert effective_threshold(400.0, config, schutzraum) == round(400.0 * 1.5 * 0.8)
-    direct, diffuse, heat = effective_thresholds(config, schutzraum)
+    assert effective_threshold(400.0, config, kinderschutz) == round(400.0 * 1.5 * 0.8)
+    direct, diffuse, heat = effective_thresholds(config, kinderschutz)
     assert direct == round(400.0 * 1.5 * 0.8)
     assert diffuse == round(300.0 * 1.5 * 0.8)
     assert heat == round(250.0 * 1.5 * 0.8)
 
 
-def test_schutzraum_effective_threshold_changes_mode4_result() -> None:
+def test_kinderschutz_effective_threshold_changes_mode4_result() -> None:
     window_regular = make_window(
         schwelle_poa_an=400.0,
         temp_innen_a=22.0,
@@ -297,7 +310,7 @@ def test_schutzraum_effective_threshold_changes_mode4_result() -> None:
         schwelle_poa_an=400.0,
         temp_innen_a=22.0,
         temp_aussen_a=30.0,
-        schutzraum=True,
+        kinderschutz=True,
     )
     config_regular = make_config(
         window_regular, preset_factor=1.2, sensitivity=0.8, children_factor=0.8
@@ -314,7 +327,7 @@ def test_schutzraum_effective_threshold_changes_mode4_result() -> None:
     assert mode_of(regular, 4).state is F
     assert regular.windows[WINDOW_ID].rules[RuleKind.SHADING].raw_decision is OFF
 
-    # Schutzraum effective threshold round(480) W/m2 passes via the 60% secondary branch.
+    # Kinderschutz effective threshold round(480) W/m2 passes via the 60% secondary branch.
     protected = step(snapshot_schutz, config_schutz)
     assert mode_of(protected, 4, "kind").state is T
 

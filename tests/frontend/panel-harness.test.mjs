@@ -111,7 +111,7 @@ function baseConfig() {
         room_id: "wohnzimmer",
         schwelle_poa_an: 310,
         temp_innen_c: 27,
-        schutzraum: false,
+        kinderschutz: false,
         start_hour: null,
       },
       {
@@ -128,7 +128,7 @@ function baseConfig() {
           shade_offset_m: 0.1,
         },
         room_id: "kueche",
-        schutzraum: false,
+        kinderschutz: false,
         start_hour: null,
       },
     ],

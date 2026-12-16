@@ -22,6 +22,12 @@ system until the next toggle. A missing, unavailable or non-binary helper
 state still resolves MISSING (never a silent off). weather_warning is not
 exempt: it is fed by a periodic integration and keeps the seen gate plus
 its 6h bound.
+
+Clear-sky altitude correction: the Kasten-Young relative air mass is scaled
+by a simple standard-atmosphere pressure ratio `p / 1013.25` with
+`p = 1013.25 * exp(-elevation_m / 8434.5)` (sea-level pressure 1013.25 hPa,
+scale height 8434.5 m). This is only a density correction for the plausibility
+bound; it makes no refraction or radiative-transfer claims.
 """
 
 from __future__ import annotations
@@ -206,18 +212,23 @@ def _as_utc(value: datetime) -> datetime:
 def clear_sky_ghi(site: SiteConfig, now: datetime) -> float | None:
     """Clear-sky GHI in W/m2 from the specification formula.
 
-    ``ghi_clear = 1353 * 0.7 ** (am ** 0.678) * sin(el)`` with
-    ``am = 1 / (sin(el) + 0.50572 * (6.07995 + el_deg) ** -1.6364)``.
-    Returns ``None`` below 3 degrees elevation, where no clear-sky
-    plausibility verdict is meaningful.
+    ``ghi_clear = 1353 * 0.7 ** (am_abs ** 0.678) * sin(el)`` with relative
+    air mass ``am_rel = 1 / (sin(el) + 0.50572 * (6.07995 + el_deg) ** -1.6364)``
+    and absolute air mass ``am_abs = am_rel * pressure / 1013.25``, where
+    ``pressure = 1013.25 * exp(-site.elevation_m / 8434.5)`` (simple
+    standard-atmosphere pressure; no refraction claims). Returns ``None``
+    below 3 degrees elevation, where no clear-sky plausibility verdict is
+    meaningful.
     """
     sun = sun_position(site, _as_utc(now))
     elevation_deg = sun.elevation_deg
     if elevation_deg < 3.0:
         return None
     sin_el = math.sin(math.radians(elevation_deg))
-    air_mass = 1.0 / (sin_el + 0.50572 * (6.07995 + elevation_deg) ** -1.6364)
-    return 1353.0 * 0.7 ** (air_mass**0.678) * sin_el
+    air_mass_relative = 1.0 / (sin_el + 0.50572 * (6.07995 + elevation_deg) ** -1.6364)
+    pressure = 1013.25 * math.exp(-site.elevation_m / 8434.5)
+    air_mass_absolute = air_mass_relative * pressure / 1013.25
+    return 1353.0 * 0.7 ** (air_mass_absolute**0.678) * sin_el
 
 
 def _is_temperature_key(key: str) -> bool:

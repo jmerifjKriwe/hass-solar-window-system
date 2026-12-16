@@ -103,12 +103,30 @@ class SiteConfig:
     """Geographic site of the installation.
 
     `timezone_name` is informational for callers; solar calculations accept any
-    timezone-aware datetime and convert it internally.
+    timezone-aware datetime and convert it internally. `elevation_m` is the
+    site elevation above sea level in metres (finite, -500..9000), used for
+    the clear-sky GHI pressure correction; it is the last field so existing
+    positional construction keeps working.
     """
 
     latitude_deg: float
     longitude_deg: float
     timezone_name: str = "UTC"
+    elevation_m: float = 0.0
+
+    def __post_init__(self) -> None:
+        if isinstance(self.elevation_m, bool):
+            raise ValueError(f"elevation_m must be a finite number, got {self.elevation_m!r}")
+        try:
+            elevation = float(self.elevation_m)
+        except TypeError, ValueError:
+            raise ValueError(
+                f"elevation_m must be a finite number, got {self.elevation_m!r}"
+            ) from None
+        if not math.isfinite(elevation) or not -500.0 <= elevation <= 9000.0:
+            raise ValueError(
+                f"elevation_m must be finite and in [-500, 9000], got {self.elevation_m!r}"
+            )
 
 
 @dataclass(frozen=True, slots=True)

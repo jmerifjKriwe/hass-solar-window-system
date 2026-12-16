@@ -47,7 +47,7 @@ EXPECTED_21 = frozenset(
         "og_sz_ost",
     }
 )
-SCHUTZRAUM_FIVE = frozenset(
+KINDERSCHUTZ_FIVE = frozenset(
     {"og_kind1_sued", "og_kind1_west", "og_kind2_ost", "og_kind2_sued", "og_sz_ost"}
 )
 
@@ -82,8 +82,15 @@ def test_expected_ids_exact_21() -> None:
     assert len(imp.EXPECTED_WINDOW_IDS) == 21
 
 
-def test_schutzraum_ids_exact_five() -> None:
-    assert frozenset(imp.SCHUTZRAUM_IDS) == SCHUTZRAUM_FIVE
+def test_import_emits_kinderschutz_only() -> None:
+    draft = imp.parse_legacy_windows(_fixture_text(), expected_ids=FIXTURE_IDS)
+    assert all("kinderschutz" in w and "schutzraum" not in w for w in draft["windows"])
+    by_id = {w["window_id"]: w for w in draft["windows"]}
+    assert by_id["og_kind1_sued"]["kinderschutz"] is True
+
+
+def test_kinderschutz_ids_exact_five() -> None:
+    assert frozenset(imp.KINDERSCHUTZ_IDS) == KINDERSCHUTZ_FIVE
 
 
 def test_both_forms_identical() -> None:
@@ -134,11 +141,11 @@ def test_mapping_values() -> None:
     assert w["temp_prognose_c"] == 28.5
 
 
-def test_schutzraum_exact_subset_in_fixture() -> None:
+def test_kinderschutz_exact_subset_in_fixture() -> None:
     draft = imp.parse_legacy_windows(_fixture_text(), expected_ids=FIXTURE_IDS)
-    flagged = {w["window_id"] for w in draft["windows"] if w["schutzraum"]}
+    flagged = {w["window_id"] for w in draft["windows"] if w["kinderschutz"]}
     assert flagged == {"og_kind1_sued"}
-    assert all(isinstance(w["schutzraum"], bool) for w in draft["windows"])
+    assert all(isinstance(w["kinderschutz"], bool) for w in draft["windows"])
 
 
 def test_unknown_keys_land_in_legacy_reference() -> None:
@@ -229,8 +236,8 @@ def test_output_windows_pass_config_validation() -> None:
     parsed = parse_entry_data(entry)
     assert set(parsed.window_ids) == set(FIXTURE_IDS)
     by_id = {w.window_id: w for w in parsed.engine_config.windows}
-    assert by_id["og_kind1_sued"].schutzraum is True
-    assert by_id["eg_atelier_sued"].schutzraum is False
+    assert by_id["og_kind1_sued"].kinderschutz is True
+    assert by_id["eg_atelier_sued"].kinderschutz is False
 
 
 def _run_cli_json(capsys, monkeypatch) -> dict:
@@ -273,7 +280,7 @@ def test_cli_json_merged_for_save_draft_accepted(capsys, monkeypatch) -> None:
     parsed = parse_entry_data(merged)
     assert set(parsed.window_ids) == set(FIXTURE_IDS)
     by_id = {w.window_id: w for w in parsed.engine_config.windows}
-    assert by_id["og_kind1_sued"].schutzraum is True
+    assert by_id["og_kind1_sued"].kinderschutz is True
     assert parsed.snapshot_config.indoor_entity_ids["eg_flur_ost"] == (
         "sensor.innentemperatur_erdgeschoss_durchschnitt"
     )

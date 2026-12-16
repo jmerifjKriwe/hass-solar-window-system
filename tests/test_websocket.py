@@ -51,7 +51,7 @@ def make_window_dict(window_id: str = "w1", **overrides) -> dict:
         "temp_aussen_b": 35.0,
         "temp_aussen_c": 35.0,
         "temp_prognose_c": 35.0,
-        "schutzraum": False,
+        "kinderschutz": False,
         "start_hour": None,
     }
     window.update(overrides)

@@ -82,7 +82,7 @@ def test_reference_windows_fixture_parses_to_six_windows() -> None:
     assert config.site.longitude_deg == 8.87
     for window in config.windows:
         assert window.geometry.tilt_deg == 90.0
-        assert window.schutzraum is ("kind" in window.window_id)
+        assert window.kinderschutz is ("kind" in window.window_id)
     for window_id in expected_ids:
         assert fixture["metadata"]["window_sources"][window_id].startswith("lines ")
 

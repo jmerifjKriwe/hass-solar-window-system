@@ -45,6 +45,7 @@ from custom_components.solar_window_system.snapshot import (
     DEFAULT_SPECS,
     SnapshotBuilder,
     SnapshotConfig,
+    clear_sky_ghi,
 )
 
 SITE = SiteConfig(latitude_deg=50.29, longitude_deg=8.87, timezone_name="Europe/Berlin")
@@ -138,11 +139,12 @@ def make_builder(
     specs: dict | None = None,
     indoor: dict | None = None,
     entity_ids: dict | None = None,
+    site: SiteConfig | None = None,
 ) -> SnapshotBuilder:
     config = SnapshotConfig(
         entity_ids=dict(DEFAULT_ENTITY_IDS) if entity_ids is None else entity_ids,
         indoor_entity_ids={"w1": ENTITY_INDOOR_W1} if indoor is None else indoor,
-        site=SITE,
+        site=SITE if site is None else site,
         specs=specs,
         started_at=started_at,
     )
@@ -505,6 +507,44 @@ def test_radiation_far_above_clear_sky_is_suspicious_plausible_is_ok() -> None:
     assert readings[KEY_GHI].quality is Quality.OK
 
 
+def test_clear_sky_ghi_is_higher_at_altitude() -> None:
+    sea = SITE
+    high = replace(SITE, elevation_m=2000.0)
+    ghi_sea = clear_sky_ghi(sea, NOW)
+    ghi_high = clear_sky_ghi(high, NOW)
+    assert ghi_sea is not None and ghi_high is not None
+    assert ghi_high > ghi_sea
+    assert clear_sky_ghi(high, NOW) == pytest.approx(ghi_high)
+    # Below 3 degrees elevation there is still no clear-sky bound at altitude.
+    night = datetime(2026, 6, 21, 22, 0, tzinfo=UTC)
+    assert clear_sky_ghi(high, night) is None
+
+
+def test_clear_sky_plausibility_tolerance_uses_altitude_corrected_value() -> None:
+    sea = SITE
+    high = replace(SITE, elevation_m=2000.0)
+    clear_sea = clear_sky_ghi(sea, NOW)
+    clear_high = clear_sky_ghi(high, NOW)
+    assert clear_sea is not None and clear_high is not None
+    assert clear_sea < clear_high
+    # Reading between the sea-level and 2000 m clear-sky bounds is OK at
+    # altitude but SUSPICIOUS at sea level: same 1.3 tolerance factor.
+    reading_value = 1.3 * clear_sea + 10.0
+    assert reading_value < 1.3 * clear_high
+    states = fresh_states(
+        **{ENTITY_GHI: fake_state(repr(reading_value), reported=FRESH, unit="W/m\u00b2")}
+    )
+    assert make_builder(states, site=sea).build(NOW).readings[KEY_GHI].quality is Quality.SUSPICIOUS
+    assert make_builder(states, site=high).build(NOW).readings[KEY_GHI].quality is Quality.OK
+
+    at_bound_states = fresh_states(
+        **{ENTITY_GHI: fake_state(repr(1.3 * clear_high), reported=FRESH, unit="W/m\u00b2")}
+    )
+    assert (
+        make_builder(at_bound_states, site=high).build(NOW).readings[KEY_GHI].quality is Quality.OK
+    )
+
+
 def test_unit_conversions() -> None:
     def build_with(entity_id: str, value: str, unit: str | None):
         states = fresh_states(**{entity_id: fake_state(value, unit=unit)})
@@ -782,7 +822,7 @@ def layered_window(window_id: str, room_id: str | None = None) -> dict:
             "shade_depth_m": 0.0,
             "shade_offset_m": 0.0,
         },
-        "schutzraum": False,
+        "kinderschutz": False,
         "start_hour": None,
     }
     if room_id is not None:
