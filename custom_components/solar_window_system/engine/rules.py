@@ -447,7 +447,7 @@ def evaluate_stability_raw(
 
 
 def _solar_load_low(
-    situation: WindowSituation, settings: RuleSettings
+    situation: WindowSituation,
 ) -> tuple[ConditionState, tuple[ConditionResult, ...]]:
     poa_total = situation.load.total_wm2 if situation.load is not None else None
     poa_low = _lt(
@@ -681,7 +681,7 @@ def _wind_opportunity(
         return ConditionState.FALSE, raw_state, tuple(conditions)
 
     conditions.append(ConditionResult(key="wind_cooling_stable", state=ConditionState.TRUE))
-    solar_state, solar_conditions = _solar_load_low(situation, settings)
+    solar_state, solar_conditions = _solar_load_low(situation)
     soon_state, soon_conditions = _forecast_bald_passend(situation, settings)
     time_state, time_conditions = _wind_time_condition(situation)
     conditions.extend(solar_conditions)

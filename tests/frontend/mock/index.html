@@ -28,14 +28,16 @@
   <button type="button" data-scene="first">Erst-Import (0 Fenster)</button>
   <button type="button" data-scene="rooms">Räume / Herkunft</button>
   <button type="button" data-scene="room-forms">Räume + Fenster anlegen</button>
+  <button type="button" data-scene="rooms-manage">Räume löschen/umsortieren</button>
   <button type="button" data-scene="window-origins">Fenster w1 / Herkunft</button>
+  <button type="button" data-scene="signals">Signal-Entitäten</button>
 </div>
 <button type="button" id="error-toggle">Backend-Fehler (get_state) simulieren</button>
 <p>Letzte Transport-Nachricht: <code id="last-msg">(noch keine)</code></p>
 <div id="panel-host"></div>
 
 <script type="module">
-import "../../../custom_components/solar_window_system/frontend/panel.js?v=mock-7";
+import "../../../custom_components/solar_window_system/frontend/panel.js?v=mock-9";
 
 const LOAD_W1 = { beam_wm2: 640.0, diffuse_wm2: 90.0, total_wm2: 730.0, total_w: 876.0, visible: true, shading_factor: 0.0, effective_area_m2: 1.2 };
 
@@ -109,6 +111,7 @@ FIXTURES.draft = FIXTURES.normal;
 FIXTURES.first = structuredClone(FIXTURES.empty);
 FIXTURES.rooms = FIXTURES.normal;
 FIXTURES["room-forms"] = FIXTURES.normal;
+FIXTURES["rooms-manage"] = FIXTURES.normal;
 FIXTURES["window-origins"] = FIXTURES.normal;
 
 const LAYERED_FIELDS = [
@@ -125,7 +128,7 @@ function mockWindow(window_id, name, azimuth_deg, room_id, layered = {}) {
       width_m: 1.8, height_m: 1.4, frame_width_m: 0.125,
       shade_depth_m: 0.6, shade_offset_m: 0.1,
     },
-    schutzraum: false, start_hour: null,
+    kinderschutz: false, start_hour: null,
   };
   if (room_id) {
     win.room_id = room_id;
@@ -293,6 +296,17 @@ function resetBackend(scene) {
     backend.active.rooms = [];
     backend.active.indoor_entity_ids = {};
     backend.revision = 0;
+  }
+  if (scene === "signals") {
+    // Mixed configured signals; hass.states below has values for most
+    // and omits maintenance/input_boolean -> one visible "fehlt" chip.
+    backend.active.entity_ids = {
+      ghi: "sensor.weather_station_solar_radiation",
+      temp_outdoor: "sensor.weather_station_outdoor_temperature",
+      wind_kmh: "sensor.weather_station_wind_speed",
+      forecast_2h: ["sensor.temperature_forecast_next_hour", "in_2h"],
+      maintenance: "input_boolean.solar_maintenance_mode",
+    };
   }
 }
 
@@ -520,7 +534,36 @@ const lastMsgEl = document.getElementById("last-msg");
 // The entry id reaches the panel exclusively via panel.config below,
 // exactly as Home Assistant delivers it from panel.py registration.
 
+const minutesAgoIso = (minutes) =>
+  new Date(Date.now() - minutes * 60000).toISOString();
+
 const fakeHass = {
+  states: {
+    "sensor.weather_station_solar_radiation": {
+      state: "420",
+      attributes: { unit_of_measurement: "W/m²" },
+      last_reported: minutesAgoIso(2),
+      last_updated: minutesAgoIso(2),
+    },
+    "sensor.weather_station_outdoor_temperature": {
+      state: "18.5",
+      attributes: { unit_of_measurement: "°C" },
+      last_reported: minutesAgoIso(1),
+      last_updated: minutesAgoIso(1),
+    },
+    "sensor.weather_station_wind_speed": {
+      state: "12",
+      attributes: { unit_of_measurement: "km/h" },
+      last_reported: minutesAgoIso(4),
+      last_updated: minutesAgoIso(4),
+    },
+    "sensor.temperature_forecast_next_hour": {
+      state: "21.0",
+      attributes: { unit_of_measurement: "°C", in_2h: 20.4 },
+      last_reported: minutesAgoIso(5),
+      last_updated: minutesAgoIso(5),
+    },
+  },
   connection: {
     sendMessagePromise(msg) {
       console.info("[mock] sendMessagePromise", msg);
@@ -617,6 +660,27 @@ const fakeHass = {
         case "solar_window_system/cancel_simulation":
           backend.cancelledJobs.add(msg.job_id);
           return Promise.resolve({ cancelled: true });
+        case "solar_window_system/calibrate_thermal": {
+          const win = (backend.active.windows ?? []).find((w) => w.window_id === msg.window_id);
+          if (!win) {
+            return Promise.resolve({ error: "unknown_window", window_id: msg.window_id, feeds_rules: false });
+          }
+          const roomKey = win.room_id || msg.window_id;
+          const calibration = {
+            h_w_per_k: 82, c_kwh_per_k: 3.8, rmse_c: 0.42, valid: true, n_samples: 96,
+          };
+          backend.active.thermal = { ...(backend.active.thermal ?? {}), [roomKey]: calibration };
+          return Promise.resolve({
+            entry_id: "mock_entry",
+            window_id: msg.window_id,
+            room_key: roomKey,
+            ...calibration,
+            stored: true,
+            revision: backend.revision,
+            feeds_rules: false,
+            note: "O4: Die Kalibrierung ist kein Regeleingang und wird von keiner Regel gelesen.",
+          });
+        }
         default:
           console.error("[mock] unexpected message shape", msg);
           return Promise.resolve({ error: "unsupported_command" });
@@ -650,14 +714,23 @@ document.getElementById("scene-bar").addEventListener("click", (event) => {
   panel.remove();
   host.appendChild(panel);
   panel.hass = fakeHass;
-  if (currentScene === "rooms" || currentScene === "window-origins") {
-    // "rooms" opens the room editor for "Wohnzimmer"; "window-origins" opens
-    // window w1 whose layered fields mix Fenster/Raum/Global origins. Retry
-    // until the first render has produced the button.
+  if (
+    currentScene === "rooms" ||
+    currentScene === "rooms-manage" ||
+    currentScene === "window-origins" ||
+    currentScene === "signals"
+  ) {
+    // "rooms" opens the room editor for "Wohnzimmer"; "rooms-manage" and
+    // "signals" open the settings editor (rooms / signal bindings);
+    // "window-origins" opens window w1 whose layered fields mix
+    // Fenster/Raum/Global origins. Retry until the first render has
+    // produced the button.
     const selector =
       currentScene === "rooms"
         ? '[data-edit-room="wohnzimmer"]'
-        : '[data-edit-window="w1"]';
+        : currentScene === "rooms-manage" || currentScene === "signals"
+          ? "[data-settings-edit]"
+          : '[data-edit-window="w1"]';
     let attempts = 0;
     const openEditor = () => {
       attempts += 1;

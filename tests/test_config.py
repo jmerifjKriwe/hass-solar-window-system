@@ -45,7 +45,7 @@ def make_window_dict(window_id: str = "w1", **overrides) -> dict:
         "temp_aussen_b": 15.0,
         "temp_aussen_c": 15.0,
         "temp_prognose_c": 28.0,
-        "schutzraum": False,
+        "kinderschutz": False,
         "start_hour": None,
     }
     window.update(overrides)
@@ -121,8 +121,13 @@ def test_parse_entry_data_full_shape() -> None:
     assert parsed.revision == 3
     site = parsed.engine_config.site
     assert site == SiteConfig(
-        latitude_deg=50.29123, longitude_deg=8.87123, timezone_name="Europe/Berlin"
+        latitude_deg=50.29123,
+        longitude_deg=8.87123,
+        timezone_name="Europe/Berlin",
+        elevation_m=123.0,
     )
+    assert site.elevation_m == 123.0
+    assert parsed.snapshot_config.site.elevation_m == 123.0
     assert parsed.elevation_m == 123.0
     assert parsed.site is site
 
@@ -216,6 +221,9 @@ def test_initial_entry_data_shape() -> None:
     assert data["site"]["elevation_m"] == 100
     parsed = parse_entry_data(data)
     assert parsed.engine_config.windows == ()
+    assert parsed.engine_config.site.elevation_m == 100.0
+    assert parsed.snapshot_config.site.elevation_m == 100.0
+    assert parsed.elevation_m == 100.0
 
 
 def _mutated(mutator) -> dict:
@@ -246,6 +254,10 @@ def _mutated(mutator) -> dict:
         (lambda d: d["site"].update(latitude_deg=91.0), "latitude_deg"),
         (lambda d: d["site"].update(longitude_deg=-181.0), "longitude_deg"),
         (lambda d: d["site"].update(elevation_m="high"), "elevation_m"),
+        (lambda d: d["site"].update(elevation_m=-501.0), "site.elevation_m"),
+        (lambda d: d["site"].update(elevation_m=9001.0), "site.elevation_m"),
+        (lambda d: d["site"].update(elevation_m=float("nan")), "elevation_m"),
+        (lambda d: d["site"].update(elevation_m=float("inf")), "elevation_m"),
         (lambda d: d["site"].update(timezone_name="Not/AZone"), "timezone_name"),
         (lambda d: d["site"].update(timezone_name=""), "timezone_name"),
         (lambda d: d.update(revision=-1), "revision"),
@@ -267,6 +279,63 @@ def _mutated(mutator) -> dict:
 def test_parse_entry_data_validation_errors(mutator, match: str) -> None:
     with pytest.raises(ConfigError, match=match):
         parse_entry_data(_mutated(mutator))
+
+
+def test_kinderschutz_serializes_new_key_and_accepts_schutzraum_alias() -> None:
+    data = make_entry_data()
+    window = data["windows"][0]
+    window.pop("kinderschutz", None)
+    window.pop("schutzraum", None)
+    window["kinderschutz"] = True
+    parsed = parse_entry_data(data)
+    assert parsed.engine_config.windows[0].kinderschutz is True
+    out = entry_data(parsed.name, parsed)
+    assert out["windows"][0]["kinderschutz"] is True
+    assert "schutzraum" not in out["windows"][0]
+
+    legacy = make_entry_data()
+    legacy_window = legacy["windows"][0]
+    legacy_window.pop("kinderschutz", None)
+    legacy_window.pop("schutzraum", None)
+    legacy_window["schutzraum"] = True
+    parsed_legacy = parse_entry_data(legacy)
+    assert parsed_legacy.engine_config.windows[0].kinderschutz is True
+    out_legacy = entry_data(parsed_legacy.name, parsed_legacy)
+    assert out_legacy["windows"][0]["kinderschutz"] is True
+    assert "schutzraum" not in out_legacy["windows"][0]
+
+
+@pytest.mark.parametrize(
+    ("new_value", "old_value", "expected"),
+    [
+        (False, True, False),
+        (True, False, True),
+        (True, True, True),
+        (False, False, False),
+    ],
+)
+def test_kinderschutz_takes_precedence_over_schutzraum_alias(
+    new_value: bool, old_value: bool, expected: bool
+) -> None:
+    data = make_entry_data()
+    window = data["windows"][0]
+    window["kinderschutz"] = new_value
+    window["schutzraum"] = old_value
+    parsed = parse_entry_data(data)
+    assert parsed.engine_config.windows[0].kinderschutz is expected
+    out = entry_data(parsed.name, parsed)
+    assert out["windows"][0]["kinderschutz"] is expected
+    assert "schutzraum" not in out["windows"][0]
+
+
+def test_schutzraum_alias_rejects_non_boolean() -> None:
+    data = make_entry_data()
+    window = data["windows"][0]
+    window.pop("kinderschutz", None)
+    window.pop("schutzraum", None)
+    window["schutzraum"] = "yes"
+    with pytest.raises(ConfigError, match="schutzraum"):
+        parse_entry_data(data)
 
 
 def test_parse_entry_data_rejects_non_mapping() -> None:
@@ -400,6 +469,20 @@ def test_layered_precedence_window_room_default_and_origins() -> None:
     assert parsed.rooms[0].overrides["schwelle_poa_an"] == 320.0
 
 
+def test_window_override_wins_over_room_override_for_same_field() -> None:
+    data = make_layered_entry_data()
+    data["windows"][0]["schwelle_poa_an"] = 340.0
+    parsed = parse_entry_data(data)
+    # The window field beats the room override for the same layered field;
+    # untouched fields still resolve from the room.
+    assert parsed.engine_config.windows[0].schwelle_poa_an == 340.0
+    assert parsed.origins["w1"]["schwelle_poa_an"] == "window"
+    assert parsed.origins["w1"]["temp_innen_a"] == "room"
+    reparsed = parse_entry_data(entry_data(parsed.name, parsed))
+    assert reparsed.engine_config.windows[0].schwelle_poa_an == 340.0
+    assert reparsed.origins == parsed.origins
+
+
 def test_layered_round_trip_preserves_raw_form_and_origins() -> None:
     parsed = parse_entry_data(make_layered_entry_data())
     out = entry_data(parsed.name, parsed)
@@ -468,6 +551,18 @@ def test_indoor_missing_everywhere_leaves_no_entry() -> None:
     assert parsed.snapshot_config.indoor_entity_ids == {}
 
 
+def test_defaults_indoor_null_is_treated_as_absent() -> None:
+    data = make_entry_data()
+    data["defaults"] = {"indoor_entity_id": None}
+    data["indoor_entity_ids"] = {}
+    parsed = parse_entry_data(data)
+    assert parsed.defaults == {}
+    assert parsed.effective_indoor == {"w1": None}
+    assert parsed.indoor_origins == {"w1": None}
+    # Same null semantics as a room, which already accepted null.
+    assert "defaults" not in entry_data(parsed.name, parsed)
+
+
 def test_missing_layered_field_everywhere_names_field_and_window() -> None:
     data = make_entry_data()
     del data["windows"][0]["temp_innen_b"]
@@ -495,6 +590,8 @@ def test_room_ids_unique_valid_and_capped() -> None:
     ]
     with pytest.raises(ConfigError, match="duplicate room id"):
         parse_entry_data(data)
+    with pytest.raises(ConfigError, match=r"rooms\[1\]\.id"):
+        parse_entry_data(data)
 
     for bad_id in ("", " ", "-bad", "has space", "a/b"):
         data = make_entry_data()
@@ -513,6 +610,7 @@ def test_room_ids_unique_valid_and_capped() -> None:
     [
         (lambda d: d.update(defaults=[]), "defaults"),
         (lambda d: d.update(defaults={"unknown_field": 1}), "unknown_field"),
+        (lambda d: d.update(defaults={"kinderschutz": True}), "kinderschutz"),
         (lambda d: d.update(defaults={"schutzraum": True}), "schutzraum"),
         (lambda d: d.update(defaults={"start_hour": 8}), "start_hour"),
         (
@@ -586,9 +684,46 @@ def test_window_minimal_uses_defaults_name_fallback_and_window_only_fields() -> 
     assert window.name == "w1"
     assert window.schwelle_poa_an == 310.0
     assert window.temp_prognose_c == 27.0
-    # schutzraum/start_hour stay window-only with their existing optional defaults
-    assert window.schutzraum is False
+    # kinderschutz/start_hour stay window-only with their existing optional defaults
+    assert window.kinderschutz is False
     assert window.start_hour == 9
     assert parsed.origins["w1"] == dict.fromkeys(LAYERED_FIELDS, "default")
     assert parsed.effective_indoor == {"w1": None}
     assert parsed.snapshot_config.indoor_entity_ids == {}
+
+
+def test_parsed_layer_maps_are_bounded_at_window_and_room_caps() -> None:
+    from custom_components.solar_window_system.config import MAX_ROOMS, MAX_WINDOWS
+
+    data = make_entry_data()
+    data["rooms"] = [{"id": f"r{i}", "name": f"Room {i}"} for i in range(MAX_ROOMS)]
+    data["windows"] = [
+        make_window_dict(f"w{i}", room_id=f"r{i % MAX_ROOMS}") for i in range(MAX_WINDOWS)
+    ]
+    data["indoor_entity_ids"] = {}
+    parsed = parse_entry_data(data)
+    # get_config returns exactly these maps: one origins row per window with
+    # one entry per layered field, bounded by the parser caps.
+    assert len(parsed.origins) == MAX_WINDOWS
+    assert all(len(origins) == len(LAYERED_FIELDS) for origins in parsed.origins.values())
+    assert len(parsed.effective_indoor) == MAX_WINDOWS
+    assert len(parsed.indoor_origins) == MAX_WINDOWS
+    assert len(parsed.rooms) == MAX_ROOMS
+
+
+def test_engine_defaults_follow_system_config_field_defaults() -> None:
+    from dataclasses import fields
+
+    from custom_components.solar_window_system.engine.engine import SystemConfig
+
+    parsed = parse_entry_data(
+        {"name": "Defaults", "site": {"latitude_deg": 50.0, "longitude_deg": 8.0}}
+    )
+    expected = {
+        spec.name: spec.default
+        for spec in fields(SystemConfig)
+        if spec.name not in ("site", "windows")
+    }
+    assert expected  # guard: the dataclass actually exposes engine defaults
+    for name, value in expected.items():
+        assert getattr(parsed.engine_config, name) == value, name

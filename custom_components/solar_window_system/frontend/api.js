@@ -15,6 +15,7 @@ export const GET_DAY_CHART_TYPE = "solar_window_system/get_day_chart";
 export const RELOAD_INTEGRATION_TYPE = "solar_window_system/reload_integration";
 export const RUN_SIMULATION_TYPE = "solar_window_system/run_simulation";
 export const CANCEL_SIMULATION_TYPE = "solar_window_system/cancel_simulation";
+export const CALIBRATE_THERMAL_TYPE = "solar_window_system/calibrate_thermal";
 export const DEFAULT_POLL_INTERVAL_MS = 5000;
 
 /**
@@ -105,6 +106,10 @@ export function createApi(transport) {
   }
   let pollTimer = null;
   let pollInFlight = false;
+  // Generation token: stopPolling/startPolling bumps it, so a response
+  // from an older (stopped or replaced) poll can never reach the new
+  // callbacks or clear the new poll's in-flight flag.
+  let pollGeneration = 0;
 
   function send(msg) {
     // Defer through a promise so a synchronously throwing transport
@@ -176,6 +181,18 @@ export function createApi(transport) {
     return send({ type: CANCEL_SIMULATION_TYPE, entry_id: entryId, job_id: jobId });
   }
 
+  function calibrateThermal(entryId, windowId, days) {
+    const msg = {
+      type: CALIBRATE_THERMAL_TYPE,
+      entry_id: entryId,
+      window_id: windowId,
+    };
+    if (days !== undefined) {
+      msg.days = days;
+    }
+    return send(msg);
+  }
+
   /**
    * Poll getState every intervalMs (default 5s) while started.
    * Fetches immediately, skips ticks while a fetch is in flight, and
@@ -184,6 +201,7 @@ export function createApi(transport) {
    */
   function startPolling(entryId, onState, options = {}) {
     stopPolling();
+    const generation = pollGeneration;
     const intervalMs = options.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     const onError = options.onError;
     const tick = () => {
@@ -193,15 +211,19 @@ export function createApi(transport) {
       pollInFlight = true;
       getState(entryId)
         .then((state) => {
-          onState(state);
+          if (generation === pollGeneration) {
+            onState(state);
+          }
         })
         .catch((err) => {
-          if (typeof onError === "function") {
+          if (generation === pollGeneration && typeof onError === "function") {
             onError(err);
           }
         })
         .finally(() => {
-          pollInFlight = false;
+          if (generation === pollGeneration) {
+            pollInFlight = false;
+          }
         });
     };
     tick();
@@ -210,6 +232,7 @@ export function createApi(transport) {
   }
 
   function stopPolling() {
+    pollGeneration += 1;
     if (pollTimer !== null) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -228,6 +251,7 @@ export function createApi(transport) {
     reloadIntegration,
     runSimulation,
     cancelSimulation,
+    calibrateThermal,
     startPolling,
     stopPolling,
   };

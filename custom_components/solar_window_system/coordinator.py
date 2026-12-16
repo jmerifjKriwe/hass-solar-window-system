@@ -5,6 +5,13 @@ the sole owner. Entities restore their confirmed decisions into the
 runtime during platform setup; ``async_step`` waits for that restore
 barrier (bounded by ``restore_timeout_s``) before the first evaluation so
 a restored ON is never rewritten by a premature OFF.
+
+Refresh path: the entry update listener is registered by the integration
+setup (``__init__._async_update_listener``), not here. After the platforms
+are forwarded and entities restored, setup calls
+``async_config_entry_first_refresh``; ``async_refresh`` re-runs
+``async_step`` on demand (e.g. from the panel reload command). ``async_step``
+registers no listener of its own and is safe to await directly in tests.
 """
 
 from __future__ import annotations
@@ -42,6 +49,16 @@ class SolarCoordinator(DataUpdateCoordinator[StepResult]):
             config_entry=config_entry,
             update_interval=update_interval,
         )
+        if runtime is not None and runtime.config != engine_config:
+            raise ValueError(
+                "runtime config does not match the coordinator engine_config; "
+                "construct both from the same parsed config"
+            )
+        if runtime is not None and runtime.config != engine_config:
+            raise ValueError(
+                "runtime config does not match the coordinator engine_config; "
+                "construct both from the same parsed config"
+            )
         self.engine_config = engine_config
         self.snapshot_builder = SnapshotBuilder(hass, snapshot_config)
         self.runtime = runtime if runtime is not None else DecisionRuntime(engine_config)
@@ -96,7 +113,7 @@ class SolarCoordinator(DataUpdateCoordinator[StepResult]):
                     "proceeding with evaluation without restored state",
                     self.restore_timeout_s,
                 )
-        effective_now = now if now is not None else datetime.now(UTC)
+        effective_now = self._as_utc(now) if now is not None else datetime.now(UTC)
         snapshot = self.snapshot_builder.build(effective_now)
         result = evaluate(
             snapshot,
@@ -108,6 +125,18 @@ class SolarCoordinator(DataUpdateCoordinator[StepResult]):
         self.runtime.apply_result(result)
         self.last_result = result
         return result
+
+    @staticmethod
+    def _as_utc(value: datetime) -> datetime:
+        """Normalize one instant: naive is UTC, aware is converted to UTC.
+
+        The snapshot builder normalizes internally, but ``evaluate`` also
+        compares ``now`` against reading timestamps; passing the same
+        normalized instant to both keeps a naive caller value consistent.
+        """
+        if value.tzinfo is None or value.utcoffset() is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
 
     async def _async_update_data(self) -> StepResult:
         try:

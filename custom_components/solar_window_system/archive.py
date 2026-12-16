@@ -6,16 +6,30 @@ queried with ``timezone=UTC`` and ``wind_speed_unit=kmh`` /
 which returns km/h gust units for them). Hourly values describe the
 interval starting at the returned stamp, so each snapshot is taken at
 the interval midpoint (stamp + 30 min) with ``observed_at`` = stamp and
-every reading sourced ``Source.ARCHIVE`` - never MEASURED or FORECAST.
-Readings are resolved with the replay max_age bounds from
-:mod:`.history` (65 min for the weather keys), so a midpoint reading is
-fresh at its own taken_at and for 35 more minutes.
+every observed weather reading sourced ``Source.ARCHIVE`` - never
+MEASURED or FORECAST. Readings are resolved with the replay max_age
+bounds from :mod:`.history` (65 min for the weather keys), so a midpoint
+reading is fresh at its own taken_at and for 35 more minutes.
 
-The archive deliberately provides no indoor, forecast, daily-high,
-weather-warning or maintenance readings (O4): the thermal model never
-fills them, affected modes stay UNKNOWN, and hours absent from the
-response (including "today", which is not archived yet) simply produce
-no snapshot - gaps are never interpolated.
+Forecast keys are derived from the same archive response in hindsight,
+not measured: ``forecast_1h`` / ``forecast_2h`` are
+``temperature_2m`` at stamp + 1 h / + 2 h, and ``daily_high`` /
+``daily_high_peak_at`` are the maximum ``temperature_2m`` of the
+SITE-LOCAL day and the epoch seconds of its (earliest) occurrence. Stamps
+are parsed in the payload timezone (the loader requests UTC) and forecast
+offsets stay UTC; the daily bucket is the site-local calendar day
+(SiteConfig.timezone_name passed by the loader). They occupy the engine's
+FORECAST keys, are sourced ``Source.FORECAST`` with ``observed_at`` =
+snapshot stamp, and carry the loader warnings ``archive_derived_forecast``
+/ ``archive_derived_daily_high``. A future hour or day absent from the
+response stays MISSING - nothing is invented.
+
+The archive deliberately provides no indoor, weather-warning or
+maintenance readings (O4): indoor temperature remains UNKNOWN because
+the thermal model is never a rule input (in any policy), and affected
+modes stay UNKNOWN unless the remaining gates decide otherwise. Hours
+absent from the response (including "today", which is not archived yet)
+simply produce no snapshot - gaps are never interpolated.
 
 Requests are chunked to at most 31 UTC days each. No HA imports at module
 level: when no ``session`` is supplied, the HA aiohttp client session is
@@ -28,6 +42,7 @@ in the installed HA 2026.12.2), using the supplied ``hass`` or
 from __future__ import annotations
 
 import inspect
+import math
 import threading
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta, tzinfo
@@ -35,7 +50,11 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .engine.model import (
+    KEY_DAILY_HIGH,
+    KEY_DAILY_HIGH_PEAK_AT,
     KEY_DHI,
+    KEY_FORECAST_1H,
+    KEY_FORECAST_2H,
     KEY_GHI,
     KEY_GUST_KMH,
     KEY_TEMP_OUTDOOR,
@@ -72,6 +91,12 @@ _VARIABLE_TO_KEY = (
     ("wind_gusts_10m", KEY_GUST_KMH),
 )
 
+_FORECAST_OFFSETS = (
+    (KEY_FORECAST_1H, timedelta(hours=1)),
+    (KEY_FORECAST_2H, timedelta(hours=2)),
+)
+DERIVED_WARNINGS = ("archive_derived_forecast", "archive_derived_daily_high")
+
 _MIDPOINT = timedelta(minutes=30)
 _MAX_CHUNK_DAYS = 31
 _MAX_ARCHIVE_POINTS = 20_000
@@ -104,7 +129,18 @@ def _payload_tz(payload: Mapping[str, Any], site_tz: Any) -> tzinfo:
     return UTC
 
 
-def _parse_stamp(raw: Any, tz: tzinfo) -> datetime | None:
+def _site_day_tz(site_tz: Any) -> tzinfo:
+    if isinstance(site_tz, tzinfo):
+        return site_tz
+    if isinstance(site_tz, str) and site_tz:
+        try:
+            return ZoneInfo(site_tz)
+        except Exception:  # noqa: BLE001 - unknown site zone falls back to UTC
+            return UTC
+    return UTC
+
+
+def _parse_stamp_local(raw: Any, tz: tzinfo) -> datetime | None:
     if isinstance(raw, datetime):
         parsed = raw
     elif isinstance(raw, str):
@@ -116,7 +152,7 @@ def _parse_stamp(raw: Any, tz: tzinfo) -> datetime | None:
         return None
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         parsed = parsed.replace(tzinfo=tz)
-    return parsed.astimezone(UTC)
+    return parsed.astimezone(tz)
 
 
 def _as_float(raw: Any) -> float | None:
@@ -128,18 +164,82 @@ def _as_float(raw: Any) -> float | None:
         return None
 
 
+def _hourly_value(hourly: Mapping[str, Any], variable: str, index: int) -> Any:
+    values = hourly.get(variable)
+    if isinstance(values, Sequence) and not isinstance(values, str) and index < len(values):
+        return values[index]
+    return None
+
+
+def _merge_archive_payloads(
+    payloads: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Merge chunk payloads into one parser payload (time-sorted, deduped).
+
+    Each chunk's hourly arrays are aligned by timestamp; duplicate timestamps
+    keep the first row. Timestamps are sorted by their parsed UTC instant
+    (unparseable rows sort after them as text). The first payload's timezone
+    is kept so the merged stamps parse in the archive response timezone.
+    """
+    merged: dict[str, Any] = {}
+    columns: list[str] = []
+    rows: dict[tuple[int, Any], tuple[Any, dict[str, Any]]] = {}
+    for payload in payloads:
+        if not isinstance(payload, Mapping):
+            raise ArchiveLoadError("archive payload must be a mapping")
+        if "timezone" in payload and "timezone" not in merged:
+            merged["timezone"] = payload["timezone"]
+        hourly = payload.get("hourly")
+        if not isinstance(hourly, Mapping):
+            continue
+        times = hourly.get("time")
+        if not isinstance(times, Sequence) or isinstance(times, str):
+            continue
+        stamp_tz = _payload_tz(payload, None)
+        for column in hourly:
+            if column != "time" and column not in columns:
+                columns.append(column)
+        for index, raw_time in enumerate(times):
+            parsed = _parse_stamp_local(raw_time, stamp_tz)
+            if parsed is not None:
+                key: tuple[int, Any] = (0, parsed.astimezone(UTC))
+            else:
+                key = (1, str(raw_time))
+            if key in rows:
+                continue
+            values = {
+                column: _hourly_value(hourly, column, index)
+                for column in hourly
+                if column != "time"
+            }
+            rows[key] = (raw_time, values)
+    ordered = [rows[key] for key in sorted(rows)]
+    merged_hourly: dict[str, list[Any]] = {
+        "time": [raw_time for raw_time, _ in ordered],
+    }
+    for column in columns:
+        merged_hourly[column] = [values.get(column) for _, values in ordered]
+    merged["hourly"] = merged_hourly
+    return merged
+
+
 def parse_archive_response(
     payload: Mapping[str, Any], site_tz: Any = None
 ) -> tuple[TimedSnapshot, ...]:
     """Parse one Open-Meteo archive payload into midpoint snapshots.
 
     Pure transformation (no I/O): each hourly stamp becomes a snapshot at
-    stamp + 30 min with ``observed_at`` = stamp, readings sourced
-    ``Source.ARCHIVE`` and resolved through the replay specs. ``None``
-    array values become MISSING readings for that key/hour; hours absent
-    from the payload produce no snapshot. Stamps are interpreted in the
-    payload ``timezone`` when present (the loader requests UTC), else
-    ``site_tz`` (tzinfo or IANA name), else UTC.
+    stamp + 30 min with ``observed_at`` = stamp. Observed weather
+    readings are sourced ``Source.ARCHIVE``; derived forecast/daily-high
+    readings are sourced ``Source.FORECAST`` (hindsight from the same
+    response, not measured) with ``observed_at`` = snapshot stamp.
+    Forecasts use stamp + 1 h / + 2 h (UTC offsets) when present. Daily
+    high / peak use the maximum ``temperature_2m`` of the SITE-LOCAL day
+    (``site_tz`` as tzinfo or IANA name, else UTC) and its earliest peak
+    stamp when that day has a usable temperature. Absent values or hours
+    stay MISSING; hours absent from the payload produce no snapshot.
+    Stamps are parsed in the payload ``timezone`` when present (the loader
+    requests UTC), else UTC; the daily bucket is always site-local.
     """
     if not isinstance(payload, Mapping):
         raise ArchiveLoadError("archive payload must be a mapping")
@@ -149,22 +249,51 @@ def parse_archive_response(
     times = hourly.get("time")
     if not isinstance(times, Sequence) or isinstance(times, str):
         return ()
-    tz = _payload_tz(payload, site_tz)
+    stamp_tz = _payload_tz(payload, None)
+    day_tz = _site_day_tz(site_tz)
+
+    parsed: list[tuple[datetime, Any] | None] = []
+    temperatures: dict[datetime, float | None] = {}
+    daily: dict[Any, tuple[float, datetime]] = {}
+    for index, stamp_raw in enumerate(times):
+        parsed_stamp = _parse_stamp_local(stamp_raw, stamp_tz)
+        if parsed_stamp is None:
+            parsed.append(None)
+            continue
+        stamp = parsed_stamp.astimezone(UTC)
+        local_day = stamp.astimezone(day_tz).date()
+        parsed.append((stamp, local_day))
+        temperature = _as_float(_hourly_value(hourly, "temperature_2m", index))
+        temperatures[stamp] = temperature
+        if temperature is None or not math.isfinite(temperature):
+            continue
+        current = daily.get(local_day)
+        if (
+            current is None
+            or temperature > current[0]
+            or (temperature == current[0] and stamp < current[1])
+        ):
+            daily[local_day] = (temperature, stamp)
 
     snapshots: list[TimedSnapshot] = []
-    for index, stamp_raw in enumerate(times):
-        stamp = _parse_stamp(stamp_raw, tz)
-        if stamp is None:
+    for index, entry in enumerate(parsed):
+        if entry is None:
             continue
+        stamp, local_day = entry
         taken_at = stamp + _MIDPOINT
         readings = {}
         for variable, key in _VARIABLE_TO_KEY:
-            values = hourly.get(variable)
-            raw = None
-            if isinstance(values, Sequence) and not isinstance(values, str):
-                if index < len(values):
-                    raw = values[index]
+            raw = _hourly_value(hourly, variable, index)
             reading = Reading(_as_float(raw), stamp, Source.ARCHIVE)
+            readings[key] = resolve(reading, REPLAY_SPECS[key], taken_at)
+        derived: dict[str, float | None] = {
+            key: temperatures.get(stamp + offset) for key, offset in _FORECAST_OFFSETS
+        }
+        day_high = daily.get(local_day)
+        derived[KEY_DAILY_HIGH] = day_high[0] if day_high is not None else None
+        derived[KEY_DAILY_HIGH_PEAK_AT] = day_high[1].timestamp() if day_high is not None else None
+        for key, value in derived.items():
+            reading = Reading(value, stamp, Source.FORECAST)
             readings[key] = resolve(reading, REPLAY_SPECS[key], taken_at)
         snapshots.append(
             TimedSnapshot(
@@ -264,13 +393,15 @@ async def load_archive_snapshots(
     """Load bounded Open-Meteo archive snapshots for [start, end] (read-only).
 
     ``site`` supplies latitude/longitude. Requests cover the UTC dates
-    around the range in chunks of at most 31 days; returned snapshots
-    are filtered to ``start <= taken_at <= end``. ``session`` is an
-    aiohttp-style client session; when omitted, the HA client session is
-    resolved lazily from ``hass`` (or the current HA instance).
-    ``cancel_event`` is checked between chunks and raises
-    :class:`~.history.CancelledLoad`. HTTP errors raise
-    :class:`ArchiveLoadError`.
+    around the range in chunks of at most 31 days; the chunk hourly arrays
+    are merged (time-sorted, duplicates deduplicated) and parsed exactly
+    once, so site-local daily maxima and forecast look-ahead stay correct
+    across chunk boundaries. Returned snapshots are filtered to
+    ``start <= taken_at <= end``. ``session`` is an aiohttp-style client
+    session; when omitted, the HA client session is resolved lazily from
+    ``hass`` (or the current HA instance). ``cancel_event`` is checked
+    between chunks and raises :class:`~.history.CancelledLoad`. HTTP
+    errors raise :class:`ArchiveLoadError`.
     """
     start_utc = _as_utc(start)
     end_utc = _as_utc(end)
@@ -287,7 +418,7 @@ async def load_archive_snapshots(
     if session is None:
         session = _resolve_session(hass)
 
-    snapshots: list[TimedSnapshot] = []
+    payloads: list[Mapping[str, Any]] = []
     for start_date, end_date in _date_chunks(start_utc, end_utc):
         _check_cancel(cancel_event)
         params = {
@@ -302,14 +433,20 @@ async def load_archive_snapshots(
         }
         payload = await _fetch_json(session, params)
         _check_cancel(cancel_event)
-        for timed in parse_archive_response(payload):
-            if start_utc <= timed.at <= end_utc:
-                snapshots.append(timed)
+        if not isinstance(payload, Mapping):
+            raise ArchiveLoadError("archive payload must be a mapping")
+        payloads.append(payload)
         _check_cancel(cancel_event)
 
+    merged_payload = _merge_archive_payloads(payloads)
+    snapshots = [
+        timed
+        for timed in parse_archive_response(merged_payload, site_tz=site.timezone_name)
+        if start_utc <= timed.at <= end_utc
+    ]
     snapshots.sort(key=lambda timed: timed.at)
     return LoadResult(
         snapshots=tuple(snapshots),
-        warnings=(),
+        warnings=DERIVED_WARNINGS,
         source=LoadOrigin.ARCHIVE,
     )

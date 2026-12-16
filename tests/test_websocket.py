@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
+import math
 import threading
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 pytest.importorskip("homeassistant")
 
-from pytest_homeassistant.common import MockConfigEntry  # noqa: E402
+from pytest_homeassistant.common import MockConfigEntry, MockUser  # noqa: E402
 
 from custom_components.solar_window_system.config import initial_entry_data  # noqa: E402
 from custom_components.solar_window_system.const import DOMAIN  # noqa: E402
@@ -50,7 +53,7 @@ def make_window_dict(window_id: str = "w1", **overrides) -> dict:
         "temp_aussen_b": 35.0,
         "temp_aussen_c": 35.0,
         "temp_prognose_c": 35.0,
-        "schutzraum": False,
+        "kinderschutz": False,
         "start_hour": None,
     }
     window.update(overrides)
@@ -506,6 +509,51 @@ async def test_run_simulation_manual_diff(hass, hass_ws_client) -> None:
     assert interval["after"] == "off"
     assert interval["start"] == "2026-06-21T12:30:00+00:00"
     assert interval["end"] == "2026-06-21T13:30:00+00:00"
+
+
+def test_run_chunked_stops_between_engine_chunks(monkeypatch) -> None:
+    import custom_components.solar_window_system.websocket_api as ws_api
+    from custom_components.solar_window_system.config import parse_entry_data
+    from custom_components.solar_window_system.engine.model import Snapshot
+
+    config = parse_entry_data(make_data()).engine_config
+    base = datetime(2026, 6, 21, 0, 0, tzinfo=UTC)
+    snapshots = tuple(
+        Snapshot(taken_at=base + timedelta(minutes=15 * index), readings={}) for index in range(201)
+    )
+    cancel_event = threading.Event()
+    chunk_sizes: list[int] = []
+    real_run_series = ws_api.run_series
+
+    def run_and_cancel(chunk, *args, **kwargs):
+        chunk_sizes.append(len(chunk))
+        cancel_event.set()
+        return real_run_series(chunk, *args, **kwargs)
+
+    monkeypatch.setattr(ws_api, "run_series", run_and_cancel)
+    with pytest.raises(ws_api._SimulationCancelledError):
+        ws_api._run_chunked(snapshots, config, cancel_event)
+    # First 200-snapshot chunk ran; the cancel check stopped chunk two.
+    assert chunk_sizes == [200]
+
+
+async def test_run_simulation_single_point_unknown_share_is_null(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "manual",
+            "job_id": "job_single",
+            "snapshots": _manual_snapshots()[:1],
+            "config": "active",
+        },
+    )
+    assert result["points"] == 1
+    # Zero held duration: the share is undefined, not a count-based 0/1.
+    assert result["runs"]["active"]["w1"]["shading"]["unknown_share"] is None
 
 
 async def test_run_simulation_unsupported_source_and_too_large(hass, hass_ws_client) -> None:
@@ -1226,7 +1274,7 @@ async def test_preview_current_honors_draft_entity_bindings(
     hass, hass_ws_client, monkeypatch
 ) -> None:
     # Fixed clear-sky value: the test is about draft bindings, and a real sun
-    # position would make GHI 800 plausible in summer but SUSPICIOUS on a
+    # position would make GHI 100 plausible in summer but SUSPICIOUS on a
     # winter morning.
     monkeypatch.setattr(
         "custom_components.solar_window_system.snapshot.clear_sky_ghi",
@@ -1262,7 +1310,7 @@ async def test_preview_current_honors_draft_entity_bindings(
         {"type": f"{DOMAIN}/preview_current", "entry_id": ENTRY_ID, "draft": repointed_draft},
     )
     # Live binding has no usable GHI (load unknown); the repointed draft
-    # resolves GHI 800 through its own binding (load present).
+    # resolves GHI 100 through its own binding (load present).
     assert active_preview["result"]["windows"]["w1"]["load"] is None
     assert repoint_preview["result"]["windows"]["w1"]["load"] is not None
     assert builder.seen == seen_before
@@ -1794,3 +1842,769 @@ async def test_apply_draft_room_and_default_edits_are_non_structural(
     assert after2["origins"]["w2"]["temp_innen_a"] == "room"
     assert after2["effective_indoor"]["w2"] == "sensor.indoor_kueche"
     assert after2["indoor_origins"]["w2"] == "room"
+
+
+# --- calibrate_thermal (F5) ---
+
+
+def _thermal_snapshots(
+    start: datetime,
+    count: int = 50,
+    *,
+    window_id: str = "w1",
+    h_w_per_k: float = 85.0,
+    c_kwh_per_k: float = 3.7,
+    gain_w_per_wm2: float = 0.5 * 0.95 * 0.75,
+):
+    """Synthetic 15-min recorder grid following the 1R1C model exactly."""
+    from custom_components.solar_window_system.history import build_grid_snapshots
+
+    step = timedelta(minutes=15)
+    times = [start + index * step for index in range(count)]
+    ghi = []
+    outdoor = []
+    room = []
+    for index in range(count):
+        g = max(0.0, 650.0 * math.sin(index / 9.0) + 120.0)
+        o = 18.0 + 6.0 * math.sin(index / 14.0)
+        ghi.append((times[index], g))
+        outdoor.append((times[index], o))
+        if index == 0:
+            room.append((times[index], 22.0))
+        else:
+            previous = room[-1][1]
+            solar_w = max(0.0, 650.0 * math.sin((index - 1) / 9.0) + 120.0) * gain_w_per_wm2
+            factor = (step.total_seconds() / 3600.0) / (c_kwh_per_k * 1000.0)
+            room.append(
+                (
+                    times[index],
+                    previous + (solar_w - h_w_per_k * (previous - outdoor[index - 1][1])) * factor,
+                )
+            )
+    series = {
+        "ghi": ghi,
+        "temp_outdoor": outdoor,
+        f"indoor_temp:{window_id}": room,
+    }
+    return build_grid_snapshots(series, start, times[-1], step=step)
+
+
+def _patch_thermal_loader(monkeypatch, factory):
+    from custom_components.solar_window_system import websocket_api as ws_api
+
+    calls = []
+
+    async def fake_history(hass, snapshot_config, start, end, **kwargs):
+        calls.append((snapshot_config, start, end, kwargs))
+        return factory(start, end)
+
+    monkeypatch.setattr(ws_api, "load_history_snapshots", fake_history, raising=False)
+    return calls
+
+
+async def test_calibrate_thermal_valid_stores_room_calibration_without_reload(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    from custom_components.solar_window_system.history import LoadOrigin, LoadResult
+
+    await setup_entry(hass)
+    store = store_of(hass)
+    reload_spy = AsyncMock(return_value=True)
+    monkeypatch.setattr(hass.config_entries, "async_reload", reload_spy)
+
+    def factory(start, end):
+        return LoadResult(
+            snapshots=_thermal_snapshots(start, 50),
+            warnings=(),
+            source=LoadOrigin.RECORDER,
+        )
+
+    calls = _patch_thermal_loader(monkeypatch, factory)
+    client = await hass_ws_client()
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/calibrate_thermal",
+            "entry_id": ENTRY_ID,
+            "window_id": "w1",
+        },
+    )
+
+    assert len(calls) == 1
+    _snapshot_config, start, end, kwargs = calls[0]
+    assert end - start == timedelta(days=14)
+    assert kwargs.get("step") == timedelta(minutes=15)
+
+    assert "error" not in result
+    assert result["valid"] is True
+    assert result["stored"] is True
+    assert result["room_key"] == "w1"
+    assert result["h_w_per_k"] == pytest.approx(85.0, abs=1.5)
+    assert result["c_kwh_per_k"] == pytest.approx(3.7, abs=0.15)
+    assert result["rmse_c"] is not None and result["rmse_c"] <= 1e-5
+    assert result["n_samples"] == 49
+    assert result["feeds_rules"] is False
+    assert "kein Regeleingang" in result["note"]
+    assert result["revision"] == 1
+
+    # Persisted entry data, live parsed config and runtime revision all agree.
+    entry = hass.config_entries.async_get_entry(ENTRY_ID)
+    stored = entry.data["thermal"]["w1"]
+    assert stored["valid"] is True
+    assert stored["h_w_per_k"] == pytest.approx(result["h_w_per_k"])
+    assert stored["c_kwh_per_k"] == pytest.approx(result["c_kwh_per_k"])
+    assert stored["n_samples"] == 49
+    assert entry.data["revision"] == 1
+    assert store["runtime"].config_revision == 1
+    assert store["parsed"].thermal["w1"].h_w_per_k == pytest.approx(result["h_w_per_k"])
+
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    assert config_result["revision"] == 1
+    assert config_result["config"]["thermal"]["w1"]["valid"] is True
+    assert config_result["config"]["thermal"]["w1"]["n_samples"] == 49
+
+    await hass.async_block_till_done()
+    reload_spy.assert_not_awaited()
+
+
+async def test_calibrate_thermal_stores_under_window_room_id(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    from custom_components.solar_window_system.history import LoadOrigin, LoadResult
+
+    data = make_data()
+    data["rooms"] = [{"id": "wohnzimmer", "name": "Wohnzimmer", "indoor_entity_id": None}]
+    data["windows"][0]["room_id"] = "wohnzimmer"
+    data["thermal"] = {}
+    await setup_entry(hass, data)
+
+    def factory(start, end):
+        return LoadResult(
+            snapshots=_thermal_snapshots(start, 50),
+            warnings=(),
+            source=LoadOrigin.RECORDER,
+        )
+
+    _patch_thermal_loader(monkeypatch, factory)
+    client = await hass_ws_client()
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/calibrate_thermal",
+            "entry_id": ENTRY_ID,
+            "window_id": "w1",
+        },
+    )
+    assert result["valid"] is True
+    assert result["room_key"] == "wohnzimmer"
+    entry = hass.config_entries.async_get_entry(ENTRY_ID)
+    assert "wohnzimmer" in entry.data["thermal"]
+    assert "w1" not in entry.data["thermal"]
+
+
+async def test_calibrate_thermal_invalid_does_not_overwrite_existing_store(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    from custom_components.solar_window_system.history import LoadOrigin, LoadResult
+
+    entry = await setup_entry(hass)
+    before = copy.deepcopy(entry.data["thermal"])
+    store = store_of(hass)
+
+    def factory(start, end):
+        return LoadResult(
+            snapshots=_thermal_snapshots(start, 10),
+            warnings=(),
+            source=LoadOrigin.RECORDER,
+        )
+
+    _patch_thermal_loader(monkeypatch, factory)
+    client = await hass_ws_client()
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/calibrate_thermal",
+            "entry_id": ENTRY_ID,
+            "window_id": "w1",
+            "days": 3,
+        },
+    )
+    assert result.get("error") is None
+    assert result["valid"] is False
+    assert result["stored"] is False
+    assert result["h_w_per_k"] == pytest.approx(70.0)
+    assert result["c_kwh_per_k"] == pytest.approx(4.0)
+    assert result["rmse_c"] is None
+    assert result["n_samples"] == 9
+    assert result["revision"] == 0
+    assert result["feeds_rules"] is False
+    assert "kein Regeleingang" in result["note"]
+
+    entry_after = hass.config_entries.async_get_entry(ENTRY_ID)
+    assert entry_after.data["thermal"] == before
+    assert entry_after.data["revision"] == 0
+    assert store["runtime"].config_revision == 0
+
+
+async def test_calibrate_thermal_missing_bindings_and_unknown_window(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+    calls = _patch_thermal_loader(
+        monkeypatch,
+        lambda start, end: (_ for _ in ()).throw(AssertionError("loader must not run")),
+    )
+
+    unknown = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/calibrate_thermal",
+            "entry_id": ENTRY_ID,
+            "window_id": "does_not_exist",
+        },
+    )
+    assert unknown["error"] == "unknown_window"
+    assert unknown["feeds_rules"] is False
+
+    # Re-create the entry without each binding in turn.
+    entry = hass.config_entries.async_get_entry(ENTRY_ID)
+    original = copy.deepcopy(dict(entry.data))
+
+    # no_indoor: remove explicit indoor map and ensure no defaults indoor.
+    no_indoor = copy.deepcopy(original)
+    no_indoor["indoor_entity_ids"] = {}
+    if isinstance(no_indoor.get("defaults"), dict):
+        no_indoor["defaults"].pop("indoor_entity_id", None)
+    hass.config_entries.async_update_entry(entry, data=no_indoor)
+    await hass.async_block_till_done()
+    # Update the parsed layer directly in case the listener did not reload a
+    # same-revision config change.
+    from custom_components.solar_window_system.config import parse_entry_data
+
+    store = store_of(hass)
+    store["parsed"] = parse_entry_data(no_indoor)
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/calibrate_thermal",
+            "entry_id": ENTRY_ID,
+            "window_id": "w1",
+        },
+    )
+    assert result["error"] == "no_indoor"
+
+    no_outdoor = copy.deepcopy(original)
+    no_outdoor["entity_ids"].pop("temp_outdoor")
+    hass.config_entries.async_update_entry(entry, data=no_outdoor)
+    store["parsed"] = parse_entry_data(no_outdoor)
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/calibrate_thermal",
+            "entry_id": ENTRY_ID,
+            "window_id": "w1",
+        },
+    )
+    assert result["error"] == "no_outdoor"
+
+    no_ghi = copy.deepcopy(original)
+    no_ghi["entity_ids"].pop("ghi")
+    hass.config_entries.async_update_entry(entry, data=no_ghi)
+    store["parsed"] = parse_entry_data(no_ghi)
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/calibrate_thermal",
+            "entry_id": ENTRY_ID,
+            "window_id": "w1",
+        },
+    )
+    assert result["error"] == "no_ghi"
+    assert calls == []
+
+
+async def test_calibrate_thermal_days_bounds_validated(hass, hass_ws_client, monkeypatch) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+    calls = _patch_thermal_loader(
+        monkeypatch,
+        lambda start, end: (_ for _ in ()).throw(AssertionError("loader must not run")),
+    )
+    for days in (0, 31, -1, True, "14", 1.5):
+        result = await ws_result(
+            client,
+            {
+                "type": f"{DOMAIN}/calibrate_thermal",
+                "entry_id": ENTRY_ID,
+                "window_id": "w1",
+                "days": days,
+            },
+        )
+        assert result["error"] == "invalid_days", days
+        assert result["feeds_rules"] is False
+    assert calls == []
+
+
+async def test_calibrate_thermal_recorder_unavailable_and_not_enough_data(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    from custom_components.solar_window_system.history import LoadOrigin, LoadResult
+
+    await setup_entry(hass)
+    client = await hass_ws_client()
+
+    async def failing_loader(hass, snapshot_config, start, end, **kwargs):
+        raise RuntimeError("recorder offline")
+
+    from custom_components.solar_window_system import websocket_api as ws_api
+
+    monkeypatch.setattr(ws_api, "load_history_snapshots", failing_loader, raising=False)
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/calibrate_thermal",
+            "entry_id": ENTRY_ID,
+            "window_id": "w1",
+        },
+    )
+    assert result["error"] == "recorder_unavailable"
+    assert result["feeds_rules"] is False
+
+    _patch_thermal_loader(
+        monkeypatch,
+        lambda start, end: LoadResult(snapshots=(), warnings=(), source=LoadOrigin.RECORDER),
+    )
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/calibrate_thermal",
+            "entry_id": ENTRY_ID,
+            "window_id": "w1",
+        },
+    )
+    assert result["error"] == "not_enough_data"
+    assert result["feeds_rules"] is False
+
+
+async def test_calibrate_thermal_handles_tuple_ghi_binding(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    from custom_components.solar_window_system.history import LoadOrigin, LoadResult
+
+    data = make_data()
+    data["entity_ids"]["ghi"] = ["sensor.ghi_source", "irradiance"]
+    await setup_entry(hass, data)
+
+    def factory(start, end):
+        return LoadResult(
+            snapshots=_thermal_snapshots(start, 50),
+            warnings=(),
+            source=LoadOrigin.RECORDER,
+        )
+
+    _patch_thermal_loader(monkeypatch, factory)
+    client = await hass_ws_client()
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/calibrate_thermal",
+            "entry_id": ENTRY_ID,
+            "window_id": "w1",
+        },
+    )
+    assert result["valid"] is True
+    assert result["stored"] is True
+
+
+def _thermal_stat_snapshots(
+    start: datetime,
+    hours: int = 40,
+    *,
+    window_id: str = "w1",
+    h_w_per_k: float = 85.0,
+    c_kwh_per_k: float = 3.7,
+    gain_w_per_wm2: float = 0.5 * 0.95 * 0.75,
+):
+    """Statistics-style 15-min grid fed by hourly statistic points (UTC hour)."""
+    from custom_components.solar_window_system.history import build_grid_snapshots
+
+    hour_start = start.replace(minute=0, second=0, microsecond=0)
+    hour = timedelta(hours=1)
+    times = [hour_start + index * hour for index in range(hours)]
+    ghi = []
+    outdoor = []
+    room = []
+    factor = (3600.0 / 3600.0) / (c_kwh_per_k * 1000.0)
+    for index in range(hours):
+        g = max(0.0, 650.0 * math.sin(index / 3.0) + 120.0)
+        o = 18.0 + 6.0 * math.sin(index / 4.0)
+        ghi.append((times[index], g))
+        outdoor.append((times[index], o))
+        if index == 0:
+            room.append((times[index], 22.0))
+        else:
+            previous = room[-1][1]
+            solar_w = max(0.0, 650.0 * math.sin((index - 1) / 3.0) + 120.0) * gain_w_per_wm2
+            room.append(
+                (
+                    times[index],
+                    previous + (solar_w - h_w_per_k * (previous - outdoor[index - 1][1])) * factor,
+                )
+            )
+    series = {"ghi": ghi, "temp_outdoor": outdoor, f"indoor_temp:{window_id}": room}
+    end = start + timedelta(days=2)
+    return build_grid_snapshots(series, start, end, step=timedelta(minutes=15))
+
+
+async def test_calibrate_thermal_recovers_across_elapsed_gap(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    from custom_components.solar_window_system.history import LoadOrigin, LoadResult
+
+    await setup_entry(hass)
+
+    def factory(start, end):
+        snapshots = _thermal_snapshots(start, 90)
+        # Remove a contiguous 3 h block in the middle: 12 samples at 15 min.
+        with_gap = snapshots[:35] + snapshots[47:]
+        return LoadResult(snapshots=with_gap, warnings=(), source=LoadOrigin.RECORDER)
+
+    _patch_thermal_loader(monkeypatch, factory)
+    client = await hass_ws_client()
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/calibrate_thermal",
+            "entry_id": ENTRY_ID,
+            "window_id": "w1",
+        },
+    )
+    assert "error" not in result
+    assert result["valid"] is True
+    # 78 retained snapshots split into 2 contiguous runs: 34 + 42 valid pairs.
+    assert result["n_samples"] == 76
+    assert result["h_w_per_k"] == pytest.approx(85.0, abs=1.5)
+    assert result["c_kwh_per_k"] == pytest.approx(3.7, abs=0.15)
+    assert result["source"] == "recorder"
+    assert result["truncated"] is False
+    assert result["resolution_limited"] is False
+    assert result["warnings"] == []
+
+
+async def test_calibrate_thermal_statistics_uses_deduped_hourly_grid(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    from custom_components.solar_window_system.history import LoadOrigin, LoadResult
+
+    await setup_entry(hass)
+
+    def factory(start, end):
+        return LoadResult(
+            snapshots=_thermal_stat_snapshots(start, hours=40),
+            warnings=("use_statistics",),
+            source=LoadOrigin.STATISTICS,
+            truncated=True,
+        )
+
+    calls = _patch_thermal_loader(monkeypatch, factory)
+    client = await hass_ws_client()
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/calibrate_thermal",
+            "entry_id": ENTRY_ID,
+            "window_id": "w1",
+            "days": 14,
+        },
+    )
+    assert "error" not in result
+    assert result["valid"] is True
+    assert result["h_w_per_k"] == pytest.approx(85.0, abs=1.5)
+    assert result["c_kwh_per_k"] == pytest.approx(3.7, abs=0.15)
+    # Deduplicated hourly statistics grid: 40 hourly samples -> 39 pairs,
+    # not the roughly 4x repeated 15-min expansion grid.
+    assert result["n_samples"] == 39
+    assert result["source"] == "statistics"
+    assert result["truncated"] is True
+    assert result["resolution_limited"] is True
+    assert result["warnings"] == ["use_statistics"]
+    assert len(calls) == 1
+
+
+async def test_calibrate_thermal_missing_statistics_names_the_key(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    from custom_components.solar_window_system.history import LoadOrigin, LoadResult
+
+    await setup_entry(hass)
+    from custom_components.solar_window_system.history import build_grid_snapshots
+
+    def factory(start, end):
+        snapshots = build_grid_snapshots(
+            {"ghi": [(start, 400.0)], "indoor_temp:w1": [(start, 21.0)]},
+            start,
+            start + timedelta(hours=4),
+            step=timedelta(minutes=15),
+        )
+        return LoadResult(
+            snapshots=snapshots,
+            warnings=("use_statistics", "no_statistics:temp_outdoor"),
+            source=LoadOrigin.STATISTICS,
+            truncated=True,
+        )
+
+    _patch_thermal_loader(monkeypatch, factory)
+    client = await hass_ws_client()
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/calibrate_thermal",
+            "entry_id": ENTRY_ID,
+            "window_id": "w1",
+        },
+    )
+    assert result["error"] == "not_enough_data"
+    assert "no_statistics:temp_outdoor" in result["message"]
+    assert result["source"] == "statistics"
+    assert result["truncated"] is True
+    assert result["resolution_limited"] is True
+    assert result["warnings"] == ["use_statistics", "no_statistics:temp_outdoor"]
+
+
+async def test_calibrate_thermal_conflicts_with_concurrent_draft_apply(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    import asyncio
+
+    from custom_components.solar_window_system.history import LoadOrigin, LoadResult
+
+    entry = await setup_entry(hass)
+    original_thermal = copy.deepcopy(dict(entry.data["thermal"]))
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed_loader(hass, snapshot_config, start, end, **kwargs):
+        started.set()
+        await release.wait()
+        return LoadResult(
+            snapshots=_thermal_snapshots(start, 50),
+            warnings=(),
+            source=LoadOrigin.RECORDER,
+        )
+
+    from custom_components.solar_window_system import websocket_api as ws_api
+
+    monkeypatch.setattr(ws_api, "load_history_snapshots", delayed_loader, raising=False)
+
+    cal_client = await hass_ws_client()
+    apply_client = await hass_ws_client()
+    cal_task = asyncio.create_task(
+        ws_call(
+            cal_client,
+            {
+                "type": f"{DOMAIN}/calibrate_thermal",
+                "entry_id": ENTRY_ID,
+                "window_id": "w1",
+            },
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    config_result = await ws_result(
+        apply_client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID}
+    )
+    draft = draft_from_config(config_result["config"])
+    draft["windows"][0]["schwelle_poa_an"] = 512.0
+    draft["thermal"]["w1"] = {
+        "h_w_per_k": 91.0,
+        "c_kwh_per_k": 4.2,
+        "rmse_c": 0.3,
+        "valid": True,
+        "n_samples": 44,
+    }
+    await ws_result(
+        apply_client,
+        {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": draft},
+    )
+    applied = await ws_result(
+        apply_client,
+        {
+            "type": f"{DOMAIN}/apply_draft",
+            "entry_id": ENTRY_ID,
+            "expected_revision": 0,
+        },
+    )
+    assert applied["applied"] is True
+    assert applied["revision"] == 1
+
+    release.set()
+    cal_msg = await asyncio.wait_for(cal_task, timeout=5)
+    assert cal_msg["type"] == "result" and cal_msg["success"] is True
+    result = cal_msg["result"]
+    assert result["error"] == "revision_conflict"
+    assert result["expected_revision"] == 0
+    assert result["current_revision"] == 1
+    assert result["stored"] is False
+    assert result["feeds_rules"] is False
+
+    entry_after = hass.config_entries.async_get_entry(ENTRY_ID)
+    store = store_of(hass)
+    assert entry_after.data["revision"] == 1
+    assert entry_after.data["windows"][0]["schwelle_poa_an"] == pytest.approx(512.0)
+    assert entry_after.data["thermal"]["w1"]["h_w_per_k"] == pytest.approx(91.0)
+    assert entry_after.data["thermal"]["w1"]["n_samples"] == 44
+    assert entry_after.data["thermal"] != original_thermal
+    assert store["runtime"].config_revision == 1
+    assert store["parsed"].revision == 1
+    assert store["parsed"].engine_config.windows[0].schwelle_poa_an == pytest.approx(512.0)
+    assert store["parsed"].thermal["w1"].h_w_per_k == pytest.approx(91.0)
+
+
+async def test_run_simulation_manual_rejects_unknown_keys(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+
+    async def run(snapshots):
+        return await ws_result(
+            client,
+            {
+                "type": f"{DOMAIN}/run_simulation",
+                "entry_id": ENTRY_ID,
+                "source": "manual",
+                "job_id": "job_unknown_keys",
+                "snapshots": snapshots,
+                "config": "active",
+            },
+        )
+
+    snapshots = _manual_snapshots()
+    snapshots[0]["readings"]["bogus"] = {"value": 1.0}
+    result = await run(snapshots)
+    assert result["error"] == "invalid_snapshots"
+    assert "bogus" in result["message"]
+
+    snapshots = _manual_snapshots()
+    snapshots[0]["extra"] = 1
+    result = await run(snapshots)
+    assert result["error"] == "invalid_snapshots"
+    assert "extra" in result["message"]
+
+    snapshots = _manual_snapshots()
+    snapshots[0]["readings"]["ghi"]["extra"] = 1
+    result = await run(snapshots)
+    assert result["error"] == "invalid_snapshots"
+    assert "extra" in result["message"]
+
+
+async def test_chunked_simulation_does_not_re_adapt_per_chunk(hass, monkeypatch) -> None:
+    from custom_components.solar_window_system import websocket_api as ws_module
+    from custom_components.solar_window_system.engine import simulation as sim_module
+    from custom_components.solar_window_system.engine.model import Snapshot
+
+    await setup_entry(hass)
+    config = store_of(hass)["config"]
+
+    # 401 snapshots: first two chunks are uniform (15 min, then 60 min), so the
+    # full-series median is 37.5 min while the second chunk's own median is
+    # 60 min. Re-adapting inside run_series would raise the interval for that
+    # chunk and could diverge from the unchunked run.
+    start = datetime(2026, 6, 21, tzinfo=UTC)
+    times = []
+    at = start
+    for index in range(401):
+        times.append(at)
+        at += timedelta(minutes=15 if index < 199 else 60)
+
+    calls = []
+    real_adapted = sim_module.adapted_config
+
+    def spy(config_in, spacing):
+        calls.append(spacing)
+        return real_adapted(config_in, spacing)
+
+    monkeypatch.setattr(sim_module, "adapted_config", spy)
+    ws_module._run_chunked(
+        tuple(Snapshot(taken_at=taken, readings={}) for taken in times),
+        config,
+        threading.Event(),
+    )
+    # The only adaptation is the full-series one in _run_chunked; the chunked
+    # run_series calls must not adapt again.
+    assert calls == []
+
+
+async def test_drafts_are_per_user_and_cas_conflicts_across_clients(hass, hass_ws_client) -> None:
+    from homeassistant.auth.const import GROUP_ID_ADMIN
+
+    await setup_entry(hass)
+    admin_group = await hass.auth.async_get_group(GROUP_ID_ADMIN)
+    second = MockUser(name="Second Admin", groups=[admin_group]).add_to_hass(hass)
+    refresh = await hass.auth.async_create_refresh_token(second, "https://example.com/app")
+    second_token = hass.auth.async_create_access_token(refresh)
+
+    client_a = await hass_ws_client()
+    client_b = await hass_ws_client(access_token=second_token)
+
+    config_result = await ws_result(
+        client_a, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID}
+    )
+    draft_a = draft_from_config(config_result["config"])
+    draft_a["windows"][0]["schwelle_poa_an"] = 500.0
+    await ws_result(
+        client_a, {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": draft_a}
+    )
+
+    # B neither sees nor overwrites A's draft; each user has their own slot.
+    config_b = await ws_result(client_b, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    assert config_b["draft"] is None
+    draft_b = draft_from_config(config_b["config"])
+    draft_b["windows"][0]["schwelle_poa_an"] = 600.0
+    await ws_result(
+        client_b, {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": draft_b}
+    )
+    config_a = await ws_result(client_a, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    assert config_a["draft"]["windows"][0]["schwelle_poa_an"] == 500.0
+
+    # Both clients saw revision 0; B applies first and A's CAS apply loses.
+    applied_b = await ws_result(
+        client_b, {"type": f"{DOMAIN}/apply_draft", "entry_id": ENTRY_ID, "expected_revision": 0}
+    )
+    assert applied_b["applied"] is True
+    conflict_a = await ws_result(
+        client_a, {"type": f"{DOMAIN}/apply_draft", "entry_id": ENTRY_ID, "expected_revision": 0}
+    )
+    assert conflict_a["error"] == "revision_conflict"
+    assert conflict_a["current_revision"] == 1
+
+
+async def test_update_listener_waits_for_apply_event(hass, monkeypatch) -> None:
+    from custom_components.solar_window_system import _async_update_listener
+
+    entry = await setup_entry(hass)
+    store = store_of(hass)
+    runtime = store["runtime"]
+    reload_spy = AsyncMock(return_value=True)
+    monkeypatch.setattr(hass.config_entries, "async_reload", reload_spy)
+
+    # Own apply still in flight: the listener must wait, then ignore the
+    # equal revisions instead of reloading.
+    event = asyncio.Event()
+    store["own_write_event"] = event
+    task = hass.async_create_task(_async_update_listener(hass, entry))
+    await asyncio.sleep(0)
+    assert not task.done()
+    event.set()
+    await task
+    reload_spy.assert_not_called()
+
+    # Failed live swap: entry revision is ahead, the listener reloads.
+    # A fake entry keeps the real registered listener out of this unit test.
+    ahead = SimpleNamespace(entry_id=entry.entry_id, data={"revision": runtime.config_revision + 1})
+    store["own_write_event"] = asyncio.Event()
+    task = hass.async_create_task(_async_update_listener(hass, ahead))
+    await asyncio.sleep(0)
+    assert not task.done()
+    store["own_write_event"].set()
+    await task
+    reload_spy.assert_called_once_with(entry.entry_id)

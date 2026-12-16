@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,6 +23,7 @@ from custom_components.solar_window_system.engine.engine import Policy, evaluate
 from custom_components.solar_window_system.engine.model import (
     KEY_DAILY_HIGH,
     KEY_DAILY_HIGH_PEAK_AT,
+    KEY_DHI,
     KEY_FORECAST_1H,
     KEY_FORECAST_2H,
     KEY_GHI,
@@ -43,8 +45,10 @@ from custom_components.solar_window_system.engine.rules import (
 )
 from custom_components.solar_window_system.snapshot import (
     DEFAULT_SPECS,
+    INDOOR_TEMP_TEMPLATE_KEY,
     SnapshotBuilder,
     SnapshotConfig,
+    clear_sky_ghi,
 )
 
 SITE = SiteConfig(latitude_deg=50.29, longitude_deg=8.87, timezone_name="Europe/Berlin")
@@ -53,15 +57,21 @@ NOW = datetime(2026, 6, 21, 11, 30, tzinfo=UTC)
 FRESH = NOW - timedelta(minutes=2)
 PEAK_DT = datetime(2026, 6, 21, 13, 0, tzinfo=UTC)
 
-ENTITY_GHI = "sensor.weather_station_solar_radiation"
-ENTITY_TEMP_OUTDOOR = "sensor.weather_station_outdoor_temperature"
-ENTITY_WIND = "sensor.weather_station_wind_speed"
-ENTITY_GUST = "sensor.weather_station_wind_gust_speed"
-ENTITY_DAILY_HIGH = "sensor.pirateweather_daytime_high_temperature_0d"
-ENTITY_PEAK_AT = "sensor.pirateweather_daytime_high_temperature_time_0d"
-ENTITY_FORECAST = "sensor.temperature_forecast_next_hour"
-ENTITY_WARNING = "binary_sensor.wetter_schlechtes_wetter"
-ENTITY_MAINTENANCE = "input_boolean.solar_maintenance_mode"
+
+def _default_entity(key: str) -> str:
+    value = DEFAULT_ENTITY_IDS[key]
+    return value[0] if isinstance(value, tuple) else value
+
+
+ENTITY_GHI = _default_entity("ghi")
+ENTITY_TEMP_OUTDOOR = _default_entity("temp_outdoor")
+ENTITY_WIND = _default_entity("wind_kmh")
+ENTITY_GUST = _default_entity("gust_kmh")
+ENTITY_DAILY_HIGH = _default_entity("daily_high")
+ENTITY_PEAK_AT = _default_entity("daily_high_peak_at")
+ENTITY_FORECAST = _default_entity("forecast_1h")
+ENTITY_WARNING = _default_entity("weather_warning")
+ENTITY_MAINTENANCE = _default_entity("maintenance")
 ENTITY_INDOOR_W1 = "sensor.indoor_w1"
 ENTITY_INDOOR_W2 = "sensor.indoor_w2"
 
@@ -120,8 +130,10 @@ def fresh_states(**overrides: FakeState) -> dict:
         ENTITY_GUST: fake_state("15", unit="km/h"),
         ENTITY_DAILY_HIGH: fake_state("26", unit="°C"),
         ENTITY_PEAK_AT: fake_state("2026-06-21T13:00:00+00:00"),
+        # State deliberately differs from in_1h: the v1 binding maps
+        # forecast_1h to the state, so the fixture must distinguish them.
         ENTITY_FORECAST: fake_state(
-            "22", unit="°C", attrs={"in_1h": 22.0, "in_2h": 23.5, "in_3h": 24.0}
+            "21.0", unit="°C", attrs={"in_1h": 22.0, "in_2h": 23.5, "in_3h": 24.0}
         ),
         ENTITY_WARNING: fake_state("off"),
         ENTITY_MAINTENANCE: fake_state("on"),
@@ -138,11 +150,12 @@ def make_builder(
     specs: dict | None = None,
     indoor: dict | None = None,
     entity_ids: dict | None = None,
+    site: SiteConfig | None = None,
 ) -> SnapshotBuilder:
     config = SnapshotConfig(
         entity_ids=dict(DEFAULT_ENTITY_IDS) if entity_ids is None else entity_ids,
         indoor_entity_ids={"w1": ENTITY_INDOOR_W1} if indoor is None else indoor,
-        site=SITE,
+        site=SITE if site is None else site,
         specs=specs,
         started_at=started_at,
     )
@@ -238,7 +251,7 @@ def test_all_signals_resolve_ok_with_sources_and_values() -> None:
     forecast_1h = readings[KEY_FORECAST_1H]
     assert forecast_1h.quality is Quality.OK
     assert forecast_1h.source is Source.FORECAST
-    assert forecast_1h.value == pytest.approx(22.0)
+    assert forecast_1h.value == pytest.approx(21.0)
 
     forecast_2h = readings[KEY_FORECAST_2H]
     assert forecast_2h.quality is Quality.OK
@@ -505,6 +518,43 @@ def test_radiation_far_above_clear_sky_is_suspicious_plausible_is_ok() -> None:
     assert readings[KEY_GHI].quality is Quality.OK
 
 
+def test_clear_sky_ghi_is_higher_at_altitude() -> None:
+    sea = SITE
+    high = replace(SITE, elevation_m=2000.0)
+    ghi_sea = clear_sky_ghi(sea, NOW)
+    ghi_high = clear_sky_ghi(high, NOW)
+    assert ghi_sea is not None and ghi_high is not None
+    assert ghi_high > ghi_sea
+    # Below 3 degrees elevation there is still no clear-sky bound at altitude.
+    night = datetime(2026, 6, 21, 22, 0, tzinfo=UTC)
+    assert clear_sky_ghi(high, night) is None
+
+
+def test_clear_sky_plausibility_tolerance_uses_altitude_corrected_value() -> None:
+    sea = SITE
+    high = replace(SITE, elevation_m=2000.0)
+    clear_sea = clear_sky_ghi(sea, NOW)
+    clear_high = clear_sky_ghi(high, NOW)
+    assert clear_sea is not None and clear_high is not None
+    assert clear_sea < clear_high
+    # Reading between the sea-level and 2000 m clear-sky bounds is OK at
+    # altitude but SUSPICIOUS at sea level: same 1.3 tolerance factor.
+    reading_value = 1.3 * clear_sea + 10.0
+    assert reading_value < 1.3 * clear_high
+    states = fresh_states(
+        **{ENTITY_GHI: fake_state(repr(reading_value), reported=FRESH, unit="W/m\u00b2")}
+    )
+    assert make_builder(states, site=sea).build(NOW).readings[KEY_GHI].quality is Quality.SUSPICIOUS
+    assert make_builder(states, site=high).build(NOW).readings[KEY_GHI].quality is Quality.OK
+
+    at_bound_states = fresh_states(
+        **{ENTITY_GHI: fake_state(repr(1.3 * clear_high), reported=FRESH, unit="W/m\u00b2")}
+    )
+    assert (
+        make_builder(at_bound_states, site=high).build(NOW).readings[KEY_GHI].quality is Quality.OK
+    )
+
+
 def test_unit_conversions() -> None:
     def build_with(entity_id: str, value: str, unit: str | None):
         states = fresh_states(**{entity_id: fake_state(value, unit=unit)})
@@ -559,7 +609,7 @@ def test_forecast_2h_attribute_binding_missing_attribute_and_state_fallback() ->
     entity_ids[KEY_FORECAST_2H] = (ENTITY_FORECAST, None)
     readings = make_builder(fresh_states(), entity_ids=entity_ids).build(NOW).readings
     assert readings[KEY_FORECAST_2H].quality is Quality.OK
-    assert readings[KEY_FORECAST_2H].value == pytest.approx(22.0)
+    assert readings[KEY_FORECAST_2H].value == pytest.approx(21.0)
 
 
 @pytest.mark.parametrize(
@@ -747,6 +797,114 @@ def test_clone_for_config_shares_started_at_and_copies_seen() -> None:
     assert builder.seen == seen_before
 
 
+def test_dhi_spec_uses_key_dhi_and_clear_sky_factor() -> None:
+    assert KEY_DHI in DEFAULT_SPECS
+    assert DEFAULT_SPECS[KEY_DHI].key == KEY_DHI
+    # dhi alone (no ghi binding) still gets the clear-sky plausibility bound.
+    entity_ids = {KEY_DHI: "sensor.dhi"}
+    # Above 1.3 * clear-sky at NOW (~821 W/m2) but inside the spec's range
+    # bound, so the clear-sky factor is what marks it SUSPICIOUS.
+    states = {"sensor.dhi": fake_state("1200", unit="W/m²")}
+    readings = make_builder(states, entity_ids=entity_ids).build(NOW).readings
+    assert readings[KEY_DHI].quality is Quality.SUSPICIOUS
+    assert readings[KEY_DHI].value == pytest.approx(1200.0)
+
+
+def test_forecast_fixture_state_and_attribute_are_distinguishable() -> None:
+    readings = make_builder(fresh_states()).build(NOW).readings
+    assert readings[KEY_FORECAST_1H].value == pytest.approx(21.0)
+    assert readings[KEY_FORECAST_2H].value == pytest.approx(23.5)
+
+    entity_ids = dict(DEFAULT_ENTITY_IDS)
+    entity_ids[KEY_FORECAST_1H] = (ENTITY_FORECAST, "in_1h")
+    readings = make_builder(fresh_states(), entity_ids=entity_ids).build(NOW).readings
+    assert readings[KEY_FORECAST_1H].value == pytest.approx(22.0)
+
+
+def test_unknown_bound_key_is_a_constructor_error() -> None:
+    with pytest.raises(ValueError, match="no sensor spec"):
+        make_builder(fresh_states(), entity_ids={"mystery": "sensor.x"})
+
+    custom = SensorSpec(
+        key="mystery",
+        unit="",
+        source=Source.MEASURED,
+        max_age=timedelta(minutes=15),
+        min_value=0.0,
+        max_value=10.0,
+    )
+    states = {"sensor.x": fake_state("1.0")}
+    builder = make_builder(states, entity_ids={"mystery": "sensor.x"}, specs={"mystery": custom})
+    assert builder.build(NOW).readings["mystery"].quality is Quality.OK
+
+    # update_bindings validates before assigning: the old config survives
+    # even when the same call drops the custom spec that covered the key.
+    with pytest.raises(ValueError, match="no sensor spec"):
+        builder.update_bindings({"mystery": "sensor.x"}, {}, specs={})
+    assert builder.config.entity_ids == {"mystery": "sensor.x"}
+    assert builder.config.specs == {"mystery": custom}
+
+
+def test_clear_sky_ghi_golden_value_shared_with_irradiance() -> None:
+    from custom_components.solar_window_system.engine.irradiance import (
+        clear_sky_ghi as irradiance_clear_sky_ghi,
+    )
+    from custom_components.solar_window_system.engine.solar import sun_position
+
+    # Pinned golden value: the snapshot plausibility bound must not drift.
+    assert clear_sky_ghi(SITE, NOW) == pytest.approx(821.1181622360376, rel=1e-12)
+    sun = sun_position(SITE, NOW)
+    assert clear_sky_ghi(SITE, NOW) == pytest.approx(
+        irradiance_clear_sky_ghi(sun.elevation_deg, elevation_m=SITE.elevation_m)
+    )
+
+
+def test_binary_key_attribute_binding_reads_attribute() -> None:
+    states = fresh_states(**{ENTITY_WARNING: fake_state("off", attrs={"active": "on"})})
+    entity_ids = dict(DEFAULT_ENTITY_IDS)
+    entity_ids[KEY_WEATHER_WARNING] = (ENTITY_WARNING, "active")
+    readings = make_builder(states, entity_ids=entity_ids).build(NOW).readings
+    assert readings[KEY_WEATHER_WARNING].value == pytest.approx(1.0)
+    assert readings[KEY_WEATHER_WARNING].quality is Quality.OK
+
+    entity_ids[KEY_WEATHER_WARNING] = (ENTITY_WARNING, "missing")
+    readings = make_builder(states, entity_ids=entity_ids).build(NOW).readings
+    assert readings[KEY_WEATHER_WARNING].quality is Quality.MISSING
+
+
+def test_indoor_custom_spec_template_and_exact_override() -> None:
+    reported = NOW - timedelta(minutes=10)
+    states = fresh_states(**{ENTITY_INDOOR_W1: fake_state("22.0", reported=reported, unit="°C")})
+    template = SensorSpec(
+        key=INDOOR_TEMP_TEMPLATE_KEY,
+        unit="°C",
+        source=Source.MEASURED,
+        max_age=timedelta(minutes=5),
+        min_value=-40.0,
+        max_value=70.0,
+    )
+    readings = make_builder(states, specs={INDOOR_TEMP_TEMPLATE_KEY: template}).build(NOW).readings
+    assert readings[indoor_temp_key("w1")].quality is Quality.STALE
+
+    exact = SensorSpec(
+        key=indoor_temp_key("w1"),
+        unit="°C",
+        source=Source.MEASURED,
+        max_age=timedelta(minutes=30),
+        min_value=-40.0,
+        max_value=70.0,
+    )
+    readings = (
+        make_builder(
+            states,
+            specs={INDOOR_TEMP_TEMPLATE_KEY: template, indoor_temp_key("w1"): exact},
+        )
+        .build(NOW)
+        .readings
+    )
+    assert readings[indoor_temp_key("w1")].quality is Quality.OK
+
+
 # ---------------------------------------------------------------------------
 # Integration chain: layered entry -> parse_entry_data -> real SnapshotBuilder
 # against real hass states -> engine. These use the pytest-homeassistant hass
@@ -768,7 +926,7 @@ _LAYERED_DEFAULTS = {
 }
 
 
-def layered_window(window_id: str, room_id: str | None = None) -> dict:
+def _layered_window(window_id: str, room_id: str | None = None) -> dict:
     window = {
         "window_id": window_id,
         "name": f"Window {window_id}",
@@ -782,7 +940,7 @@ def layered_window(window_id: str, room_id: str | None = None) -> dict:
             "shade_depth_m": 0.0,
             "shade_offset_m": 0.0,
         },
-        "schutzraum": False,
+        "kinderschutz": False,
         "start_hour": None,
     }
     if room_id is not None:
@@ -790,7 +948,7 @@ def layered_window(window_id: str, room_id: str | None = None) -> dict:
     return window
 
 
-def layered_entry(
+def _layered_entry(
     *,
     defaults: dict,
     rooms: list[dict] | None = None,
@@ -810,11 +968,11 @@ def layered_entry(
     return data
 
 
-def set_indoor_state(hass, entity_id: str, value: str = "21.0") -> None:
+def _set_indoor_state(hass, entity_id: str, value: str = "21.0") -> None:
     hass.states.async_set(entity_id, value, {"unit_of_measurement": "°C"})
 
 
-def parse_and_build(hass, data: dict):
+def _parse_and_build(hass, data: dict):
     parsed = parse_entry_data(data)
     now = datetime.now(UTC)
     config = replace(
@@ -825,7 +983,19 @@ def parse_and_build(hass, data: dict):
     return parsed, snapshot, now
 
 
-def set_default_input_states(hass) -> None:
+def _put_site_at_local_noon(data: dict, now: datetime) -> None:
+    """Place the site so the sun is at local solar noon at ``now``."""
+    site_now_hours = now.hour + now.minute / 60.0
+    longitude = ((12.0 - site_now_hours) * 15.0 + 180.0) % 360.0 - 180.0
+    data["site"] = {
+        "latitude_deg": 0.0,
+        "longitude_deg": longitude,
+        "elevation_m": 0.0,
+        "timezone_name": "UTC",
+    }
+
+
+def _set_default_input_states(hass) -> None:
     values = {
         "sensor.weather_station_solar_radiation": ("500", {"unit_of_measurement": "W/m²"}),
         "sensor.weather_station_outdoor_temperature": ("21.5", {"unit_of_measurement": "°C"}),
@@ -851,12 +1021,12 @@ def set_default_input_states(hass) -> None:
 
 
 async def test_global_indoor_default_reaches_snapshot_reading(hass) -> None:
-    set_indoor_state(hass, "sensor.indoor_global", "21.0")
-    data = layered_entry(
+    _set_indoor_state(hass, "sensor.indoor_global", "21.0")
+    data = _layered_entry(
         defaults={**_LAYERED_DEFAULTS, "indoor_entity_id": "sensor.indoor_global"},
-        windows=[layered_window("w1")],
+        windows=[_layered_window("w1")],
     )
-    parsed, snapshot, _ = parse_and_build(hass, data)
+    parsed, snapshot, _ = _parse_and_build(hass, data)
 
     assert parsed.snapshot_config.indoor_entity_ids == {"w1": "sensor.indoor_global"}
     reading = snapshot.readings[indoor_temp_key("w1")]
@@ -866,9 +1036,9 @@ async def test_global_indoor_default_reaches_snapshot_reading(hass) -> None:
 
 
 async def test_room_indoor_overrides_global_default(hass) -> None:
-    set_indoor_state(hass, "sensor.indoor_global", "20.0")
-    set_indoor_state(hass, "sensor.indoor_room", "24.5")
-    data = layered_entry(
+    _set_indoor_state(hass, "sensor.indoor_global", "20.0")
+    _set_indoor_state(hass, "sensor.indoor_room", "24.5")
+    data = _layered_entry(
         defaults={**_LAYERED_DEFAULTS, "indoor_entity_id": "sensor.indoor_global"},
         rooms=[
             {
@@ -878,9 +1048,9 @@ async def test_room_indoor_overrides_global_default(hass) -> None:
                 "overrides": {},
             }
         ],
-        windows=[layered_window("w_room", room_id="r1"), layered_window("w_global")],
+        windows=[_layered_window("w_room", room_id="r1"), _layered_window("w_global")],
     )
-    parsed, snapshot, _ = parse_and_build(hass, data)
+    parsed, snapshot, _ = _parse_and_build(hass, data)
 
     assert parsed.snapshot_config.indoor_entity_ids == {
         "w_room": "sensor.indoor_room",
@@ -897,10 +1067,10 @@ async def test_room_indoor_overrides_global_default(hass) -> None:
 
 
 async def test_window_indoor_overrides_room(hass) -> None:
-    set_indoor_state(hass, "sensor.indoor_global", "20.0")
-    set_indoor_state(hass, "sensor.indoor_room", "24.5")
-    set_indoor_state(hass, "sensor.indoor_window", "26.0")
-    data = layered_entry(
+    _set_indoor_state(hass, "sensor.indoor_global", "20.0")
+    _set_indoor_state(hass, "sensor.indoor_room", "24.5")
+    _set_indoor_state(hass, "sensor.indoor_window", "26.0")
+    data = _layered_entry(
         defaults={**_LAYERED_DEFAULTS, "indoor_entity_id": "sensor.indoor_global"},
         rooms=[
             {
@@ -910,10 +1080,13 @@ async def test_window_indoor_overrides_room(hass) -> None:
                 "overrides": {},
             }
         ],
-        windows=[layered_window("w_window", room_id="r1"), layered_window("w_room", room_id="r1")],
+        windows=[
+            _layered_window("w_window", room_id="r1"),
+            _layered_window("w_room", room_id="r1"),
+        ],
         indoor={"w_window": "sensor.indoor_window"},
     )
-    parsed, snapshot, _ = parse_and_build(hass, data)
+    parsed, snapshot, _ = _parse_and_build(hass, data)
 
     assert parsed.snapshot_config.indoor_entity_ids == {
         "w_window": "sensor.indoor_window",
@@ -930,27 +1103,30 @@ async def test_window_indoor_overrides_room(hass) -> None:
 
 
 async def test_window_without_indoor_anywhere_has_no_reading_and_engine_unknown(hass) -> None:
-    set_default_input_states(hass)
-    data = layered_entry(
+    _set_default_input_states(hass)
+    _set_indoor_state(hass, "sensor.indoor_sibling", "25.0")
+    data = _layered_entry(
         defaults=dict(_LAYERED_DEFAULTS),
         rooms=[{"id": "r1", "name": "Room 1", "overrides": {}}],
-        windows=[layered_window("w_none"), layered_window("w_room", room_id="r1")],
+        windows=[
+            _layered_window("w_none"),
+            _layered_window("w_room", room_id="r1"),
+            _layered_window("w_indoor", room_id="r1"),
+        ],
+        indoor={"w_indoor": "sensor.indoor_sibling"},
     )
     # Put the configured site at local solar noon so the evaluation is daytime.
-    now_utc = datetime.now(UTC)
-    site_now_hours = now_utc.hour + now_utc.minute / 60.0
-    longitude = ((12.0 - site_now_hours) * 15.0 + 180.0) % 360.0 - 180.0
-    data["site"] = {
-        "latitude_deg": 0.0,
-        "longitude_deg": longitude,
-        "elevation_m": 0.0,
-        "timezone_name": "UTC",
-    }
-    parsed, snapshot, now = parse_and_build(hass, data)
+    _put_site_at_local_noon(data, datetime.now(UTC))
+    parsed, snapshot, now = _parse_and_build(hass, data)
 
-    assert parsed.snapshot_config.indoor_entity_ids == {}
+    # The configured sibling must not leak its indoor reading to windows
+    # that have no indoor entity anywhere in the chain.
+    assert parsed.snapshot_config.indoor_entity_ids == {"w_indoor": "sensor.indoor_sibling"}
     for window_id in ("w_none", "w_room"):
         assert indoor_temp_key(window_id) not in snapshot.readings
+    sibling = snapshot.readings[indoor_temp_key("w_indoor")]
+    assert sibling.quality is Quality.OK
+    assert sibling.value == pytest.approx(25.0)
 
     result = evaluate(snapshot, parsed.engine_config, None, now, Policy.LIVE)
     window = result.windows["w_none"]
@@ -973,14 +1149,57 @@ async def test_missing_or_unavailable_indoor_entity_resolves_missing(
     entity_id = "sensor.indoor_configured"
     if state_value is not None:
         hass.states.async_set(entity_id, state_value, {"unit_of_measurement": "°C"})
-    data = layered_entry(
+    data = _layered_entry(
         defaults={**_LAYERED_DEFAULTS, "indoor_entity_id": entity_id},
-        windows=[layered_window("w1")],
+        windows=[_layered_window("w1")],
     )
-    parsed, snapshot, _ = parse_and_build(hass, data)
+    now = datetime.now(UTC)
+    _put_site_at_local_noon(data, now)
+    parsed, snapshot, _ = _parse_and_build(hass, data)
 
     assert parsed.snapshot_config.indoor_entity_ids == {"w1": entity_id}
     reading = snapshot.readings[indoor_temp_key("w1")]
     assert reading.quality is Quality.MISSING
     assert reading.value is None
     assert reading.source is Source.MEASURED
+
+    # A missing configured indoor entity must reach the engine as UNKNOWN,
+    # never as a confirmed decision.
+    result = evaluate(snapshot, parsed.engine_config, None, now, Policy.LIVE)
+    window = result.windows["w1"]
+    mode5 = next(mode for mode in window.modes if mode.mode == 5)
+    assert mode5.state is ConditionState.UNKNOWN
+    assert any(
+        condition.key == "indoor_above_ziel_b" and condition.state is ConditionState.UNKNOWN
+        for condition in mode5.conditions
+    )
+
+
+ROOMS_VIEW_JS = (
+    Path(__file__).resolve().parent.parent
+    / "custom_components"
+    / "solar_window_system"
+    / "frontend"
+    / "rooms-view.js"
+)
+
+
+def test_frontend_signal_catalog_matches_backend_specs() -> None:
+    """The panel's SIGNAL_BINDINGS catalog must not drift from DEFAULT_SPECS."""
+    js = ROOMS_VIEW_JS.read_text(encoding="utf-8")
+    block = js.split("export const SIGNAL_BINDINGS = [", 1)[1].split("\n];", 1)[0]
+    entries: dict[str, dict[str, object]] = {}
+    for part in re.split(r'\n  \{\n    key: "', block)[1:]:
+        key = part.split('"', 1)[0]
+        body = part.split("  },", 1)[0]
+        source = re.search(r'sourceHint: "([^"]+)"', body)
+        assert source is not None, f"missing sourceHint for {key}"
+        entries[key] = {
+            "sourceHint": source.group(1),
+            "optional": "optional: true" in body,
+        }
+    expected = set(DEFAULT_SPECS) - {INDOOR_TEMP_TEMPLATE_KEY}
+    assert set(entries) == expected
+    for key, entry in entries.items():
+        assert entry["sourceHint"] == DEFAULT_SPECS[key].source.value.upper(), key
+        assert entry["optional"] == (key == KEY_DHI), key

@@ -480,3 +480,16 @@ def test_replace_config_barrier_complete_is_awaitable() -> None:
         assert await runtime.wait_restored(0.5) is True
 
     asyncio.run(_run())
+
+
+def test_restore_and_barrier_reject_keys_outside_config() -> None:
+    runtime = DecisionRuntime(make_config())
+    with pytest.raises(ValueError, match="not part of the current config"):
+        runtime.restore("ghost", RuleKind.SHADING, ON, DAY)
+    with pytest.raises(ValueError, match="not part of the current config"):
+        runtime.mark_restored("ghost", RuleKind.SHADING)
+    assert runtime.state.rules == {}
+
+    runtime.replace_config(make_config("w2"))
+    with pytest.raises(ValueError, match="not part of the current config"):
+        runtime.restore("w1", RuleKind.SHADING, ON, DAY)

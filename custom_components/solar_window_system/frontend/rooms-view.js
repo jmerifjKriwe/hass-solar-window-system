@@ -87,6 +87,298 @@ export const ORIGIN_LABELS = {
 };
 
 /**
+ * Canonical signal binding catalog for the "Signal-Entitäten" editor.
+ *
+ * Source of truth for the key set and source hints:
+ * custom_components/solar_window_system/snapshot.py DEFAULT_SPECS
+ * (and engine.model.Source); dhi has a backend spec but no default
+ * entity id and is therefore optional. Labels are German UI text.
+ *
+ * Default entity ids are deliberately NOT duplicated here: get_config
+ * carries the configured entity_ids map, and those values seed the
+ * defaults argument of buildBindingRows. When the backend response
+ * only carries configured keys, this catalog ensures every known key
+ * still appears as an unbound (missing) row instead of disappearing.
+ */
+export const SIGNAL_BINDINGS = [
+  {
+    key: "ghi",
+    label: "Globalstrahlung (GHI)",
+    sourceHint: "MEASURED",
+    optional: false,
+  },
+  {
+    key: "dhi",
+    label: "Diffusstrahlung (DHI, optional)",
+    sourceHint: "MEASURED",
+    optional: true,
+  },
+  {
+    key: "temp_outdoor",
+    label: "Außentemperatur",
+    sourceHint: "MEASURED",
+    optional: false,
+  },
+  {
+    key: "wind_kmh",
+    label: "Windgeschwindigkeit",
+    sourceHint: "MEASURED",
+    optional: false,
+  },
+  {
+    key: "gust_kmh",
+    label: "Windböen",
+    sourceHint: "MEASURED",
+    optional: false,
+  },
+  {
+    key: "forecast_1h",
+    label: "Temperaturprognose (1 h)",
+    sourceHint: "FORECAST",
+    optional: false,
+  },
+  {
+    key: "forecast_2h",
+    label: "Temperaturprognose (2 h)",
+    sourceHint: "FORECAST",
+    optional: false,
+    attribute: "in_2h",
+  },
+  {
+    key: "daily_high",
+    label: "Tageshöchsttemperatur",
+    sourceHint: "FORECAST",
+    optional: false,
+  },
+  {
+    key: "daily_high_peak_at",
+    label: "Zeitpunkt Tageshöchstwert",
+    sourceHint: "FORECAST",
+    optional: false,
+  },
+  {
+    key: "weather_warning",
+    label: "Wetterwarnung",
+    sourceHint: "EXTERNAL",
+    optional: false,
+  },
+  {
+    key: "maintenance",
+    label: "Wartungsmodus",
+    sourceHint: "EXTERNAL",
+    optional: false,
+  },
+];
+
+const BINDING_ENTITY_ID_PATTERN = /^[a-z_]+\.[a-z0-9_]+$/;
+
+function bindingCatalogEntry(key) {
+  return SIGNAL_BINDINGS.find((entry) => entry.key === key) ?? null;
+}
+
+function bindingSupportsAttribute(key) {
+  const entry = bindingCatalogEntry(key);
+  return typeof entry?.attribute === "string" && entry.attribute !== "";
+}
+
+function parseBindingValue(raw, supportsAttribute) {
+  if (Array.isArray(raw)) {
+    const entityId = typeof raw[0] === "string" ? raw[0].trim() : "";
+    const rawAttribute = typeof raw[1] === "string" ? raw[1].trim() : "";
+    return {
+      entityId,
+      attribute: supportsAttribute ? rawAttribute : "",
+    };
+  }
+  if (typeof raw === "string") {
+    return { entityId: raw.trim(), attribute: "" };
+  }
+  return { entityId: "", attribute: "" };
+}
+
+function readSignalState(statesLookup, entityId) {
+  if (entityId === "" || statesLookup === null || statesLookup === undefined) {
+    return undefined;
+  }
+  if (typeof statesLookup === "function") {
+    return statesLookup(entityId);
+  }
+  if (
+    typeof statesLookup === "object" &&
+    !(statesLookup instanceof Map) &&
+    Object.prototype.hasOwnProperty.call(statesLookup, entityId)
+  ) {
+    return statesLookup[entityId];
+  }
+  if (typeof statesLookup.get === "function") {
+    return statesLookup.get(entityId);
+  }
+  return undefined;
+}
+
+function formatRelativeAge(timestamp, nowMs) {
+  if (typeof timestamp !== "string" && typeof timestamp !== "number") {
+    return "";
+  }
+  const parsed = typeof timestamp === "number" ? timestamp : Date.parse(timestamp);
+  if (!Number.isFinite(parsed)) {
+    return "";
+  }
+  const diffSeconds = Math.max(0, Math.floor((nowMs - parsed) / 1000));
+  if (diffSeconds < 60) {
+    return `vor ${diffSeconds} s`;
+  }
+  const minutes = Math.floor(diffSeconds / 60);
+  if (minutes < 60) {
+    return `vor ${minutes} min`;
+  }
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) {
+    return `vor ${hours} h`;
+  }
+  const days = Math.floor(hours / 24);
+  return `vor ${days} ${days === 1 ? "Tag" : "Tagen"}`;
+}
+
+/**
+ * Build display rows for the signal binding editor.
+ *
+ * entityIds is the draft entity_ids map (absent/null falls back to
+ * defaults exactly like backend _parse_entity_ids(None)). defaults is
+ * the configured map from get_config and also supplies extra keys to
+ * list; a key absent from entityIds is shown as unbound (empty input,
+ * status missing), never silently filled with a default value. states
+ * is hass.states (plain object, Map, or lookup function); when absent
+ * every status is "unknown". Returns [{key, label, entityId,
+ * attribute, sourceHint, status, stateText, ageText}].
+ */
+export function buildBindingRows(entityIds, defaults, statesLookup, nowMs = Date.now()) {
+  const defaultsMap = isPlainObject(defaults) ? defaults : {};
+  const bindingMap = isPlainObject(entityIds) ? entityIds : defaultsMap;
+  const keys = SIGNAL_BINDINGS.map((entry) => entry.key);
+  for (const source of [defaultsMap, bindingMap]) {
+    for (const key of Object.keys(source)) {
+      if (!keys.includes(key)) {
+        keys.push(key);
+      }
+    }
+  }
+  const statesAvailable =
+    statesLookup !== null &&
+    statesLookup !== undefined &&
+    (typeof statesLookup === "object" || typeof statesLookup === "function");
+  const now = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+  return keys.map((key) => {
+    const catalog = bindingCatalogEntry(key);
+    const supportsAttribute = bindingSupportsAttribute(key);
+    const rawValue = Object.prototype.hasOwnProperty.call(bindingMap, key)
+      ? bindingMap[key]
+      : undefined;
+    const { entityId, attribute } = parseBindingValue(rawValue, supportsAttribute);
+    const row = {
+      key,
+      label: catalog?.label ?? key,
+      entityId,
+      attribute,
+      hasAttribute: supportsAttribute,
+      attributePlaceholder: catalog?.attribute ?? "",
+      optional: catalog?.optional === true,
+      sourceHint: catalog?.sourceHint ?? "",
+      status: "unknown",
+      stateText: "",
+      ageText: "",
+    };
+    if (!statesAvailable) {
+      row.status = "unknown";
+      return row;
+    }
+    if (entityId === "") {
+      row.status = "missing";
+      return row;
+    }
+    const stateObject = readSignalState(statesLookup, entityId);
+    if (stateObject === null || stateObject === undefined) {
+      row.status = "missing";
+      return row;
+    }
+    const attributes = isPlainObject(stateObject.attributes) ? stateObject.attributes : {};
+    const value = attribute === "" ? stateObject.state : attributes[attribute];
+    const normalizedValue =
+      typeof value === "string" ? value.trim().toLowerCase() : null;
+    if (
+      value === undefined ||
+      value === null ||
+      value === "" ||
+      normalizedValue === "unavailable" ||
+      normalizedValue === "unknown"
+    ) {
+      row.status = "unknown";
+      return row;
+    }
+    const unit =
+      typeof attributes.unit_of_measurement === "string" &&
+      attributes.unit_of_measurement !== ""
+        ? ` ${attributes.unit_of_measurement}`
+        : "";
+    row.status = "ok";
+    row.stateText = `${String(value)}${unit}`;
+    const timestamp =
+      stateObject.last_reported !== undefined && stateObject.last_reported !== null
+        ? stateObject.last_reported
+        : stateObject.last_updated;
+    row.ageText = formatRelativeAge(timestamp, now);
+    return row;
+  });
+}
+
+/**
+ * Client-side shape check for a signal binding entity id. The backend
+ * save_draft/parse_entry_data remains authoritative.
+ * Returns {ok: true} or {ok: false, error}.
+ */
+export function validateBindingEntityId(value) {
+  if (typeof value !== "string") {
+    return { ok: false, error: "Entity-ID ist erforderlich." };
+  }
+  const trimmed = value.trim();
+  if (trimmed === "") {
+    return { ok: false, error: "Entity-ID ist erforderlich." };
+  }
+  if (!BINDING_ENTITY_ID_PATTERN.test(trimmed)) {
+    return {
+      ok: false,
+      error: "Entity-ID muss die Form domain.entity haben (z. B. sensor.temperatur).",
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Apply one binding edit to a draft config without mutating draft.
+ * An empty entityId deletes the key from entity_ids (backend treats the
+ * signal as missing). The attribute is stored only for keys whose
+ * catalog entry supports one (forecast_2h); an empty attribute stores a
+ * plain entity_id string. Returns a fresh draft object.
+ */
+export function applyBindingEdit(draft, key, entityId, attribute) {
+  const next = isPlainObject(draft) ? clonePlainData(draft) : {};
+  const current = isPlainObject(next.entity_ids) ? next.entity_ids : {};
+  const nextIds = { ...current };
+  const entity = typeof entityId === "string" ? entityId.trim() : "";
+  if (entity === "") {
+    delete nextIds[key];
+  } else if (bindingSupportsAttribute(key)) {
+    const attr = typeof attribute === "string" ? attribute.trim() : "";
+    nextIds[key] = attr === "" ? entity : [entity, attr];
+  } else {
+    nextIds[key] = entity;
+  }
+  next.entity_ids = nextIds;
+  return next;
+}
+
+
+/**
  * Derive the per-field window/room/default origins from a raw layered
  * window config and the room list (used for editable drafts, where the
  * backend origins reflect the saved active config, not the client copy).
@@ -118,10 +410,11 @@ export function deriveOriginsForWindow(windowConfig, rooms) {
  * Build the room list rows plus the count of unassigned windows.
  *
  * config is the entry-shaped config ({rooms, windows}, or the get_config
- * response with a nested config). Rooms are sorted by name; a window
- * without a room_id or referencing an unknown room counts as unassigned.
- * Returns { rooms: [{id, name, indoorEntityId, windowCount,
- * overrideCount}], unassignedWindowCount }.
+ * response with a nested config). Rooms keep the entry's rooms array order
+ * (the backend preserves that order, and the panel reorders/deletes rooms
+ * in place); a window without a room_id or referencing an unknown room
+ * counts as unassigned. Returns { rooms: [{id, name, indoorEntityId,
+ * windowCount, overrideCount}], unassignedWindowCount }.
  */
 export function buildRoomRows(config) {
   let source = {};
@@ -181,10 +474,6 @@ export function buildRoomRows(config) {
   for (const room of rooms) {
     room.windowCount = counts.get(room.id) ?? 0;
   }
-  rooms.sort((a, b) => {
-    const byName = a.name.localeCompare(b.name, "de");
-    return byName !== 0 ? byName : a.id.localeCompare(b.id);
-  });
   return { rooms, unassignedWindowCount };
 }
 
@@ -630,4 +919,221 @@ export function applyNewWindowToDraft(draft, fields) {
   }
   next.windows.push(win);
   return next;
+}
+
+
+/**
+ * Remove one window from a draft config without mutating draft.
+ * Drops the window (with its room_id assignment) and the matching
+ * indoor_entity_ids override. Duplicate or unknown ids are a no-op with
+ * an error. Removing the last window is allowed (the list may be empty)
+ * and returns a warning that the window list is now empty and the indoor
+ * binding for that window is gone (global defaults are untouched; the
+ * backend rejects indoor_entity_ids keys without a matching window).
+ * Returns { ok, draft, warnings, error? }.
+ */
+export function removeWindowFromDraft(draft, windowId) {
+  const next = isPlainObject(draft) ? clonePlainData(draft) : {};
+  const id = typeof windowId === "string" ? windowId : "";
+  const windows = Array.isArray(next.windows) ? next.windows : [];
+  const matches = windows.filter(
+    (win) => isPlainObject(win) && win.window_id === id,
+  );
+  if (id === "" || matches.length === 0) {
+    return {
+      ok: false,
+      draft: next,
+      warnings: [],
+      error: `Fenster „${id}“ ist im Entwurf nicht vorhanden.`,
+    };
+  }
+  if (matches.length > 1) {
+    return {
+      ok: false,
+      draft: next,
+      warnings: [],
+      error: `Fenster-ID „${id}“ ist im Entwurf mehrfach vorhanden und kann nicht eindeutig entfernt werden.`,
+    };
+  }
+  next.windows = windows.filter(
+    (win) => !(isPlainObject(win) && win.window_id === id),
+  );
+  if (
+    isPlainObject(next.indoor_entity_ids) &&
+    Object.prototype.hasOwnProperty.call(next.indoor_entity_ids, id)
+  ) {
+    delete next.indoor_entity_ids[id];
+  }
+  const warnings = [];
+  if (next.windows.length === 0) {
+    warnings.push(
+      "Es war das letzte Fenster: Die Fensterliste ist danach leer; die Indoor-Bindung und die fensterspezifischen Werte dieses Fensters entfallen (globale Standardwerte bleiben erhalten).",
+    );
+  }
+  return { ok: true, draft: next, warnings };
+}
+
+/**
+ * Delete a room from a draft config without mutating draft. The room is
+ * removed from rooms; every window whose room_id references it keeps all
+ * of its data and simply loses room_id (it becomes roomless, never
+ * deleted). Unknown rooms are a no-op with an error.
+ * Returns { ok, draft, error? }.
+ */
+export function deleteRoom(draft, roomId) {
+  const next = isPlainObject(draft) ? clonePlainData(draft) : {};
+  const rooms = Array.isArray(next.rooms) ? next.rooms : [];
+  const id = typeof roomId === "string" ? roomId : "";
+  if (id === "" || !rooms.some((room) => isPlainObject(room) && room.id === id)) {
+    return {
+      ok: false,
+      draft: next,
+      error: `Raum „${id}“ ist im Entwurf nicht vorhanden.`,
+    };
+  }
+  next.rooms = rooms.filter((room) => !(isPlainObject(room) && room.id === id));
+  if (Array.isArray(next.windows)) {
+    for (const win of next.windows) {
+      if (isPlainObject(win) && win.room_id === id) {
+        delete win.room_id;
+      }
+    }
+  }
+  return { ok: true, draft: next };
+}
+
+/**
+ * Move a room one position up (-1) or down (+1) in the draft's rooms
+ * array without mutating draft. The backend preserves rooms array order,
+ * so this order is what persists. Boundary moves are a no-op (ok true,
+ * moved false); unknown rooms or other deltas error.
+ * Returns { ok, draft, moved, error? }.
+ */
+export function moveRoom(draft, roomId, delta) {
+  const next = isPlainObject(draft) ? clonePlainData(draft) : {};
+  const rooms = Array.isArray(next.rooms) ? next.rooms : [];
+  const id = typeof roomId === "string" ? roomId : "";
+  if (delta !== -1 && delta !== 1) {
+    return {
+      ok: false,
+      draft: next,
+      moved: false,
+      error: "Raum-Reihenfolge kann nur um eine Position verschoben werden.",
+    };
+  }
+  const index = rooms.findIndex((room) => isPlainObject(room) && room.id === id);
+  if (index === -1) {
+    return {
+      ok: false,
+      draft: next,
+      moved: false,
+      error: `Raum „${id}“ ist im Entwurf nicht vorhanden.`,
+    };
+  }
+  const target = index + delta;
+  if (target < 0 || target >= rooms.length) {
+    return { ok: true, draft: next, moved: false };
+  }
+  const reordered = [...rooms];
+  const [entry] = reordered.splice(index, 1);
+  reordered.splice(target, 0, entry);
+  next.rooms = reordered;
+  return { ok: true, draft: next, moved: true };
+}
+
+/**
+ * Deterministic room-id slug mirroring Home Assistant entity-id slugify
+ * for the characters relevant here: lowercase, umlauts/diacritics
+ * stripped to their base letter (ä->a, ö->o, ü->u), ß->ss, runs of
+ * non-alphanumerics collapsed to "_" and trimmed. Empty when nothing
+ * usable remains.
+ */
+export function slugifyRoomName(value) {
+  if (typeof value !== "string") {
+    return "";
+  }
+  const lowered = value.trim().toLowerCase();
+  if (lowered === "") {
+    return "";
+  }
+  return lowered
+    .replace(/ß/g, "ss")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+/**
+ * Derive rooms from window names (prefix before the first " - ") and
+ * assign each matching window a room_id, without mutating inputs.
+ *
+ * Room name is the trimmed prefix; room id is slugifyRoomName(prefix).
+ * Existing rooms matched by id are reused (including their name and
+ * bindings) and are never duplicated. Duplicate prefixes share one room;
+ * distinct prefixes that slug to the same new id reuse that room and
+ * emit a warning. Windows without " - " (or with an empty prefix) keep
+ * their existing room_id untouched; an unusable prefix (slug empty)
+ * leaves the window unchanged with a warning. New rooms are appended
+ * after existing rooms in
+ * first-seen order and carry indoor_entity_id: null, overrides: {}.
+ * Returns { rooms, windows, warnings }.
+ */
+export function deriveRoomsFromWindows(windows, existingRooms) {
+  const windowsList = Array.isArray(windows) ? clonePlainData(windows) : [];
+  const existingList = Array.isArray(existingRooms)
+    ? clonePlainData(existingRooms)
+    : [];
+  const rooms = existingList.map((room) => room);
+  const byId = new Map();
+  for (const room of rooms) {
+    if (isPlainObject(room) && isNonEmptyString(room.id) && !byId.has(room.id)) {
+      byId.set(room.id, room);
+    }
+  }
+  const createdPrefixById = new Map();
+  const warnings = [];
+  const derivedWindows = windowsList.map((rawWindow) => {
+    const win = rawWindow;
+    if (!isPlainObject(win)) {
+      return win;
+    }
+    const name = typeof win.name === "string" ? win.name : "";
+    const separatorIndex = name.indexOf(" - ");
+    if (separatorIndex <= 0) {
+      return win;
+    }
+    const prefix = name.slice(0, separatorIndex).trim();
+    if (prefix === "") {
+      return win;
+    }
+    const slug = slugifyRoomName(prefix);
+    if (slug === "") {
+      warnings.push(
+        `Fenster „${typeof win.window_id === "string" ? win.window_id : name}“: Raum-Präfix „${prefix}“ ergibt keine gültige Raum-ID; Fenster bleibt ohne Raum.`,
+      );
+      return win;
+    }
+    if (!byId.has(slug)) {
+      const room = {
+        id: slug,
+        name: prefix,
+        indoor_entity_id: null,
+        overrides: {},
+      };
+      rooms.push(room);
+      byId.set(slug, room);
+      createdPrefixById.set(slug, prefix);
+    } else if (
+      createdPrefixById.has(slug) &&
+      createdPrefixById.get(slug) !== prefix
+    ) {
+      warnings.push(
+        `Raum-ID „${slug}“ entsteht aus mehreren Präfixen; „${prefix}“ wird dem Raum „${createdPrefixById.get(slug)}“ zugeordnet.`,
+      );
+    }
+    win.room_id = slug;
+    return win;
+  });
+  return { rooms, windows: derivedWindows, warnings };
 }

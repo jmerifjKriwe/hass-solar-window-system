@@ -27,7 +27,12 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Add the data-status sensor from hass.data."""
-    entry_data = hass.data[DOMAIN][entry.entry_id]
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if entry_data is None:
+        raise RuntimeError(
+            f"Solar Window System entry data missing for {entry.entry_id}; "
+            "integration setup did not complete"
+        )
     runtime: DecisionRuntime = entry_data["runtime"]
     coordinator: SolarCoordinator = entry_data["coordinator"]
     async_add_entities([DataStatusSensor(coordinator, runtime, entry.entry_id)])

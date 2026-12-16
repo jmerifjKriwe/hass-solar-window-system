@@ -306,5 +306,16 @@ def test_run_series_respects_initial_state() -> None:
     # (candidate pending or raw UNKNOWN holds) rather than starting fresh.
     run = run_series(snapshots, config, initial_state=initial)
     first_state = run.entries[0][1].engine_state.rule_state("w1", RuleKind.SHADING)
-    # Fresh start would have confirmed=None/UNKNOWN; threaded start retained ON.
-    assert first_state.confirmed is ON or first_state.candidate is not None
+    # Fresh start would have confirmed=None; the threaded start retains ON.
+    assert first_state.confirmed is ON
+
+
+def test_run_series_without_adaptation_keeps_config_eval_interval() -> None:
+    # Pre-adapted chunked callers pass adapt_interval=False: hourly steps stay
+    # jumps against the 120 s interval, so the candidate restarts every step.
+    config = make_config()
+    run = run_series(hourly_series(3), config, adapt_interval=False)
+
+    decisions = [r.windows["w1"].rules[RuleKind.SHADING].decision for _, r in run.entries]
+    assert decisions == [UNKNOWN, UNKNOWN, UNKNOWN]
+    assert run.resolution_limited is True

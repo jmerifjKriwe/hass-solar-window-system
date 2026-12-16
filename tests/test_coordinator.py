@@ -273,3 +273,26 @@ async def test_coordinator_builder_property_and_replace_configs(hass) -> None:
     assert coordinator.builder.started_at == started_before
     # replace_configs alone does not touch the runtime (apply calls both).
     assert coordinator.runtime.config is not new_engine
+
+
+async def test_coordinator_step_normalizes_naive_now(hass) -> None:
+    """A naive now is one instant: UTC, matching the builder's normalization."""
+    coordinator = make_coordinator(hass)
+    await set_all_states(hass)
+    aware = datetime(2026, 6, 21, 11, 30, tzinfo=UTC)
+
+    result = await coordinator.async_step(aware.replace(tzinfo=None))
+
+    assert result.evaluated_at == aware
+    assert result.engine_state.last_eval_at == aware
+
+
+async def test_coordinator_rejects_runtime_with_other_config(hass) -> None:
+    runtime = DecisionRuntime(SystemConfig(site=SITE, windows=()))
+    with pytest.raises(ValueError, match="runtime config"):
+        SolarCoordinator(
+            hass,
+            make_engine_config(),
+            make_snapshot_config(),
+            runtime=runtime,
+        )

@@ -14,6 +14,9 @@ unshaded fraction of the glass, so it applies consistently to the per-m² glass
 beam load. Shading scales only the beam component. Diffuse irradiation passes
 through unscaled (the legacy 0.7 + 0.3 factor is deliberately dropped).
 
+The overhang model assumes a vertical window plane: the profile angle uses
+the vertical-plane formula for every `tilt_deg`, so a tilted window gets the
+same overhang shading as a vertical one (tilt still enters POA and visibility).
 Limitations of v1: side reveals, balconies and external obstacles (neighbouring
 buildings, trees, terrain) are NOT modeled. An optional real horizon mask can
 be added later without changing the interface.

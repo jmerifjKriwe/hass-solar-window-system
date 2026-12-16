@@ -14,6 +14,7 @@ too_large, no_draft) rather than raised, so the panel can render them.
 
 from __future__ import annotations
 
+import asyncio
 import bisect
 import copy
 import logging
@@ -41,7 +42,7 @@ from homeassistant.util import dt as dt_util
 from .archive import load_archive_snapshots
 from .config import DEFAULT_NAME, ConfigError, ParsedConfig, entry_data, parse_entry_data
 from .const import DOMAIN
-from .engine.engine import Policy, StepResult, effective_thresholds, evaluate
+from .engine.engine import G_VALUE, Policy, StepResult, effective_thresholds, evaluate
 from .engine.model import (
     KEY_DHI,
     KEY_GHI,
@@ -65,9 +66,18 @@ from .engine.simulation import (
     smallest_debounce_delay,
 )
 from .engine.solar import sun_position
+from .engine.thermal import calibrate_thermal
 from .history import CancelledLoad, load_history_snapshots
 from .runtime import DecisionRuntime
 from .snapshot import DEFAULT_SPECS, INDOOR_TEMP_TEMPLATE_KEY
+from .thermal_calibration import (
+    DEFAULT_DAYS,
+    MAX_DAYS,
+    MIN_DAYS,
+    O4_NOTE,
+    THERMAL_STEP,
+    build_thermal_series_timed,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -97,6 +107,26 @@ def _user_id(connection: ActiveConnection) -> str:
     user = getattr(connection, "user", None)
     user_id = getattr(user, "id", None)
     return str(user_id) if user_id else "anonymous"
+
+
+def _begin_own_write(store: dict[str, Any]) -> asyncio.Event:
+    """Publish the completion event the entry update listener waits on.
+
+    Called synchronously BEFORE persisting: async_update_entry eagerly
+    starts the listener, which then waits here instead of on a fixed
+    number of loop turns. The writer sets the event after its synchronous
+    live-replace/revision block (or on failure), so the listener always
+    re-checks revisions against the final state.
+    """
+    event = asyncio.Event()
+    store["own_write_event"] = event
+    return event
+
+
+def _finish_own_write(store: dict[str, Any], event: asyncio.Event) -> None:
+    """Release the update listener once the own write reached a final state."""
+    event.set()
+    store.pop("own_write_event", None)
 
 
 def _drafts(store: dict[str, Any]) -> dict[str, Any]:
@@ -501,9 +531,14 @@ async def handle_apply_draft(
     new_parsed = _dc_replace(parsed_draft, revision=new_revision)
     new_data = entry_data(new_parsed.name, new_parsed)
 
+    # Published BEFORE persisting: async_update_entry eagerly starts the
+    # update listener, which waits on this event instead of a fixed yield.
+    own_write = _begin_own_write(store)
+
     try:
         hass.config_entries.async_update_entry(entry_obj, data=new_data)
     except Exception as err:  # noqa: BLE001 - live config untouched, report failure
+        _finish_own_write(store, own_write)
         _LOGGER.warning("Solar Window apply could not persist entry %s: %s", entry_id, err)
         connection.send_result(
             msg["id"],
@@ -527,6 +562,7 @@ async def handle_apply_draft(
         store["parsed"] = new_parsed
         runtime.config_revision = new_revision
     except Exception as err:  # noqa: BLE001 - persisted ahead; listener converges
+        _finish_own_write(store, own_write)
         _LOGGER.exception(
             "Solar Window apply persisted revision %s but live replace failed for %s",
             new_revision,
@@ -547,6 +583,9 @@ async def handle_apply_draft(
             },
         )
         return
+    # Release the listener after the successful live swap: it re-checks the
+    # revisions and ignores this apply (entry revision == runtime revision).
+    _finish_own_write(store, own_write)
     _drafts(store).pop(_user_id(connection), None)
 
     connection.send_result(
@@ -602,11 +641,18 @@ def _spec_for(key: str) -> SensorSpec | None:
 
 
 def _build_snapshots(raw_snapshots: list[Any]) -> tuple[Snapshot, ...]:
-    """Resolve manual snapshot dicts through DEFAULT_SPECS into Snapshots."""
+    """Resolve manual snapshot dicts through DEFAULT_SPECS into Snapshots.
+
+    Unknown snapshot, reading and reading-entry keys raise ValueError
+    (mapped to an invalid_snapshots result) instead of being dropped.
+    """
     snapshots: list[Snapshot] = []
     for index, raw in enumerate(raw_snapshots):
         if not isinstance(raw, Mapping):
             raise ValueError(f"snapshots[{index}]: must be a mapping")
+        unknown_keys = sorted(str(key) for key in raw if key not in ("taken_at", "readings"))
+        if unknown_keys:
+            raise ValueError(f"snapshots[{index}]: unknown key(s) {unknown_keys!r}")
         taken_at = _parse_dt(raw.get("taken_at"))
         readings_raw = raw.get("readings") or {}
         if not isinstance(readings_raw, Mapping):
@@ -615,9 +661,20 @@ def _build_snapshots(raw_snapshots: list[Any]) -> tuple[Snapshot, ...]:
         for key, reading_raw in readings_raw.items():
             spec = _spec_for(str(key))
             if spec is None:
-                continue
+                # Never drop a reading silently: a typo would otherwise look
+                # like a missing measurement in the simulation result.
+                raise ValueError(f"snapshots[{index}].readings.{key}: unknown reading key")
             if not isinstance(reading_raw, Mapping):
                 raise ValueError(f"snapshots[{index}].readings.{key}: must be a mapping")
+            unknown_fields = sorted(
+                str(field)
+                for field in reading_raw
+                if field not in ("value", "source", "observed_at")
+            )
+            if unknown_fields:
+                raise ValueError(
+                    f"snapshots[{index}].readings.{key}: unknown key(s) {unknown_fields!r}"
+                )
             raw_value = reading_raw.get("value")
             if isinstance(raw_value, bool):
                 raise ValueError(f"snapshots[{index}].readings.{key}.value: must be a number")
@@ -645,7 +702,11 @@ def _run_chunked(snapshots, config, cancel_event: threading.Event) -> Simulation
         if cancel_event.is_set():
             raise _SimulationCancelledError
         chunk = snapshots[start : start + _CHUNK_SIZE]
-        run = run_series(chunk, effective, initial_state=state, policy=Policy.REPLAY)
+        # adapt_interval=False: the full-series spacing already adapted
+        # "effective"; re-adapting per chunk could diverge from a full run.
+        run = run_series(
+            chunk, effective, initial_state=state, policy=Policy.REPLAY, adapt_interval=False
+        )
         entries.extend(
             (taken_at, _dc_replace(result, resolution_limited=resolution_limited))
             for taken_at, result in run.entries
@@ -714,8 +775,9 @@ def _run_summary(run: SimulationRun) -> dict[str, dict[str, dict[str, Any]]]:
     on_hours sums the held durations of ON decisions (entry i holds until
     entry i+1; the last entry contributes no duration) divided by 3600.
     unknown_share is the duration-weighted share of UNKNOWN decisions
-    over the same held durations (count-based for a single entry, whose
-    held duration is zero). Intervals are maximal constant-decision
+    over the same held durations; with zero total duration (a single
+    entry) it is None, never a silent count-based denominator switch.
+    Intervals are maximal constant-decision
     stretches capped at MAX_INTERVALS_PER_KEY, each carrying the mode /
     reason code / reason text key of the trace at the stretch start.
     """
@@ -735,12 +797,7 @@ def _run_summary(run: SimulationRun) -> dict[str, dict[str, dict[str, Any]]]:
                 on_seconds += duration
             if decision is Decision.UNKNOWN:
                 unknown_seconds += duration
-        if total_seconds > 0:
-            unknown_share = unknown_seconds / total_seconds
-        elif decisions:
-            unknown_share = sum(1 for d in decisions if d is Decision.UNKNOWN) / len(decisions)
-        else:
-            unknown_share = 0.0
+        unknown_share = unknown_seconds / total_seconds if total_seconds > 0 else None
 
         intervals: list[dict[str, Any]] = []
         stretch_start: int | None = None
@@ -1457,6 +1514,378 @@ async def handle_get_day_chart(
     connection.send_result(msg["id"], result)
 
 
+def _thermal_result_base(
+    entry_id: str, window_id: str, room_key: str | None, **extra: Any
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "entry_id": entry_id,
+        "window_id": window_id,
+        "room_key": room_key,
+        "source": None,
+        "truncated": False,
+        "resolution_limited": False,
+        "warnings": [],
+        "feeds_rules": False,
+        "note": O4_NOTE,
+    }
+    payload.update(extra)
+    return payload
+
+
+def _thermal_load_fields(load: Any) -> dict[str, Any]:
+    source = getattr(load, "source", None)
+    source_value = str(getattr(source, "value", source)) if source is not None else None
+    truncated = bool(getattr(load, "truncated", False))
+    raw_warnings = getattr(load, "warnings", ()) or ()
+    return {
+        "source": source_value,
+        "truncated": truncated,
+        "resolution_limited": truncated or source_value == "statistics",
+        "warnings": [str(item) for item in raw_warnings],
+    }
+
+
+def _thermal_context(parsed: ParsedConfig, window_id: str) -> tuple[Any, str, str | None]:
+    """Resolve active window/room_key/bindings or an error code."""
+    window = next(
+        (w for w in parsed.engine_config.windows if w.window_id == window_id),
+        None,
+    )
+    if window is None:
+        return None, window_id, "unknown_window"
+    room_key = parsed.window_room_ids.get(window_id) or window_id
+    if not parsed.effective_indoor.get(window_id):
+        return window, room_key, "no_indoor"
+    entity_ids = parsed.snapshot_config.entity_ids
+    if KEY_TEMP_OUTDOOR not in entity_ids:
+        return window, room_key, "no_outdoor"
+    if KEY_GHI not in entity_ids:
+        return window, room_key, "no_ghi"
+    return window, room_key, None
+
+
+@require_admin
+@websocket_command(
+    {
+        probatio.Required("type"): _cmd("calibrate_thermal"),
+        probatio.Required("entry_id"): str,
+        probatio.Required("window_id"): str,
+        probatio.Optional("days"): object,
+    }
+)
+@async_response
+async def handle_calibrate_thermal(
+    hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Calibrate the thermal model for one window from recorder history.
+
+    Reads the ACTIVE parsed config (never a draft): effective indoor entity
+    for the window, temp_outdoor binding and ghi binding from entry
+    entity_ids (tuple/attribute bindings are accepted and resolved by the
+    history loader). Loads up to `days` (default 14, range 1..30) of
+    recorder snapshots on a 15-minute grid through load_history_snapshots,
+    then builds the series and runs calibrate_thermal in the executor.
+
+    Series semantics: room/outdoor are measured °C; solar is
+    GHI * (g_value * effective glass area m²) in W as the solar_open_w heat
+    input calibrate_thermal expects (see thermal_calibration.py). Snapshots
+    missing any of the three readings are dropped, never interpolated.
+    Adjacent pairs are only paired when their timestamps differ by the grid
+    step exactly (15 min recorder; gaps are never crossed). Statistics-sourced
+    loads (source=statistics) are deduplicated to the hourly statistic grid
+    and calibrated with step_seconds=3600. The response carries source,
+    truncated, resolution_limited and the loader warnings.
+
+    A valid calibration is persisted in the config entry under
+    thermal[room_id or window_id] via the same async_update_entry path drafts
+    use, bumping the config revision once and updating live parsed metadata
+    synchronously (non-structural: no reload). After every await the config
+    is re-read fresh and the expected revision is checked (CAS): a concurrent
+    draft apply/calibration returns revision_conflict instead of overwriting,
+    and room_key/bindings are re-validated against the fresh parsed config.
+    An invalid calibration (too few usable samples or RMSE above the limit)
+    returns valid=false with the engine defaults and does NOT overwrite an
+    existing stored calibration.
+
+    O4: the stored calibration is never read by any rule, policy or
+    evaluate() call; every response carries feeds_rules=false and O4_NOTE.
+    Domain failures are result payloads (error keys), never exceptions:
+    unknown_window, invalid_days, no_indoor, no_outdoor, no_ghi,
+    recorder_unavailable, not_enough_data (plus persist_failed on write error).
+    """
+    entry_id = msg["entry_id"]
+    window_id = str(msg.get("window_id", ""))
+    store = _store(hass, entry_id)
+    if store is None:
+        connection.send_result(
+            msg["id"],
+            {
+                **{"error": "entry_not_found", "entry_id": entry_id},
+                "window_id": window_id,
+                "feeds_rules": False,
+                "note": O4_NOTE,
+            },
+        )
+        return
+
+    days_raw = msg.get("days", DEFAULT_DAYS)
+    if (
+        isinstance(days_raw, bool)
+        or not isinstance(days_raw, int)
+        or not MIN_DAYS <= days_raw <= MAX_DAYS
+    ):
+        connection.send_result(
+            msg["id"],
+            {
+                "error": "invalid_days",
+                "message": f"days must be an integer in {MIN_DAYS}..{MAX_DAYS}",
+                "window_id": window_id,
+                "feeds_rules": False,
+                "note": O4_NOTE,
+            },
+        )
+        return
+    days = days_raw
+
+    runtime: DecisionRuntime = store["runtime"]
+    expected_revision = runtime.config_revision
+    parsed = _current_parsed(store)
+    window, room_key, context_error = _thermal_context(parsed, window_id)
+    if context_error is not None:
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(entry_id, window_id, room_key, error=context_error),
+        )
+        return
+
+    end = dt_util.utcnow().replace(second=0, microsecond=0)
+    start = end - timedelta(days=days)
+    try:
+        load = await load_history_snapshots(
+            hass,
+            parsed.snapshot_config,
+            start,
+            end,
+            step=THERMAL_STEP,
+        )
+    except CancelledLoad:
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id,
+                window_id,
+                room_key,
+                error="recorder_unavailable",
+                message="history load was cancelled",
+            ),
+        )
+        return
+    except Exception as err:  # noqa: BLE001 - recorder failures are result payloads
+        _LOGGER.warning(
+            "Solar Window thermal calibration history load failed for %s/%s: %s",
+            entry_id,
+            window_id,
+            err,
+        )
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id,
+                window_id,
+                room_key,
+                error="recorder_unavailable",
+                message=str(err),
+            ),
+        )
+        return
+
+    load_fields = _thermal_load_fields(load)
+    hourly = load_fields["source"] == "statistics"
+    expected_step_seconds = 3600 if hourly else int(THERMAL_STEP.total_seconds())
+    solar_gain = G_VALUE * window.geometry.effective_area_m2
+
+    def _calibrate_job() -> tuple[bool, Any, Any]:
+        series = build_thermal_series_timed(
+            load.snapshots,
+            window_id,
+            solar_gain_factor_w_per_wm2=solar_gain,
+            hourly=hourly,
+            grid_step_seconds=float(expected_step_seconds),
+        )
+        if not series.room_c:
+            return False, series, None
+        calibration = calibrate_thermal(
+            series.room_c,
+            series.outdoor_c,
+            series.solar_w,
+            step_seconds=expected_step_seconds,
+            elapsed_seconds=series.elapsed_seconds,
+        )
+        return True, series, calibration
+
+    try:
+        has_samples, _series, calibration = await hass.async_add_executor_job(_calibrate_job)
+    except Exception as err:  # noqa: BLE001 - computation failures are result payloads
+        _LOGGER.exception("Solar Window thermal calibration failed for %s/%s", entry_id, window_id)
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id,
+                window_id,
+                room_key,
+                error="not_enough_data",
+                message=str(err),
+                **load_fields,
+            ),
+        )
+        return
+
+    cal_payload = calibration.to_dict() if calibration is not None else {}
+
+    # Fresh read + CAS after every await: a concurrent draft apply or another
+    # calibration changes the revision (and entry/parsed data). Never persist
+    # a stale snapshot over it; conflict is a result payload.
+    fresh_runtime: DecisionRuntime = store["runtime"]
+    fresh_revision = fresh_runtime.config_revision
+    if fresh_revision != expected_revision:
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id,
+                window_id,
+                room_key,
+                **cal_payload,
+                stored=False,
+                error="revision_conflict",
+                message=(
+                    f"Konfiguration wurde während der Kalibrierung geändert "
+                    f"(erwartete Revision {expected_revision}, aktuell {fresh_revision})"
+                ),
+                expected_revision=expected_revision,
+                current_revision=fresh_revision,
+                **load_fields,
+            ),
+        )
+        return
+
+    fresh_parsed = _current_parsed(store)
+    fresh_window, fresh_room_key, fresh_error = _thermal_context(fresh_parsed, window_id)
+    if fresh_error is not None or fresh_window is None:
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id,
+                window_id,
+                fresh_room_key,
+                error=fresh_error or "unknown_window",
+                **load_fields,
+            ),
+        )
+        return
+    room_key = fresh_room_key
+    parsed = fresh_parsed
+    runtime = fresh_runtime
+
+    if not has_samples or calibration is None:
+        missing_statistics = [
+            warning for warning in load_fields["warnings"] if warning.startswith("no_statistics:")
+        ]
+        if missing_statistics:
+            message = "Keine Statistikdaten für: " + ", ".join(missing_statistics)
+        else:
+            message = "no complete indoor/outdoor/GHI samples in the period"
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id,
+                window_id,
+                room_key,
+                error="not_enough_data",
+                message=message,
+                missing_statistics=missing_statistics,
+                **load_fields,
+            ),
+        )
+        return
+
+    if not calibration.valid:
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id,
+                window_id,
+                room_key,
+                **cal_payload,
+                stored=False,
+                revision=runtime.config_revision,
+                **load_fields,
+            ),
+        )
+        return
+
+    entry_obj = hass.config_entries.async_get_entry(entry_id)
+    if entry_obj is None:
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id, window_id, room_key, error="entry_not_found", **load_fields
+            ),
+        )
+        return
+
+    new_thermal = dict(parsed.thermal)
+    new_thermal[room_key] = calibration
+    new_revision = runtime.config_revision + 1
+    new_parsed = _dc_replace(parsed, thermal=new_thermal, revision=new_revision)
+    new_data = entry_data(new_parsed.name, new_parsed)
+    # Same own-write contract as apply_draft: the listener waits for the
+    # synchronous revision bump below instead of a fixed loop yield.
+    own_write = _begin_own_write(store)
+    try:
+        hass.config_entries.async_update_entry(entry_obj, data=new_data)
+    except Exception as err:  # noqa: BLE001 - live state untouched, report failure
+        _finish_own_write(store, own_write)
+        _LOGGER.warning(
+            "Solar Window thermal calibration could not persist entry %s: %s",
+            entry_id,
+            err,
+        )
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id,
+                window_id,
+                room_key,
+                **cal_payload,
+                stored=False,
+                error="persist_failed",
+                message=str(err),
+                revision=runtime.config_revision,
+                **load_fields,
+            ),
+        )
+        return
+
+    # Synchronous metadata revision bump: no await between persistence and
+    # this block, so the update listener sees equal revisions and ignores our
+    # own write (non-structural, no reload).
+    runtime.config_revision = new_revision
+    store["parsed"] = new_parsed
+    _finish_own_write(store, own_write)
+    connection.send_result(
+        msg["id"],
+        _thermal_result_base(
+            entry_id,
+            window_id,
+            room_key,
+            **cal_payload,
+            stored=True,
+            revision=new_revision,
+            **load_fields,
+        ),
+    )
+
+
 _HANDLERS = (
     handle_get_state,
     handle_get_config,
@@ -1468,6 +1897,7 @@ _HANDLERS = (
     handle_cancel_simulation,
     handle_reload_integration,
     handle_get_day_chart,
+    handle_calibrate_thermal,
 )
 
 

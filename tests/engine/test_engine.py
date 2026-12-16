@@ -79,7 +79,7 @@ def make_window(*, azimuth_deg: float = 180.0, **overrides: object) -> WindowCon
         "temp_aussen_b": 35.0,
         "temp_aussen_c": 35.0,
         "temp_prognose_c": 35.0,
-        "schutzraum": False,
+        "kinderschutz": False,
         "start_hour": None,
     }
     values.update(overrides)
@@ -248,6 +248,13 @@ def test_system_config_accepts_range_boundaries() -> None:
         (298.0, 11),
         (180.0, 9),
         (0.0, 9),
+        # Float azimuths near a bucket resolve to it; outside tolerance they do not.
+        (118.4, 7),
+        (117.6, 7),
+        (28.4, 8),
+        (207.8, 9),
+        (298.2, 11),
+        (29.0, 9),
     ],
 )
 def test_start_hour_default_resolves_from_azimuth(azimuth: float, expected: int) -> None:
@@ -264,29 +271,42 @@ def test_start_hour_explicit_and_invalid() -> None:
         make_window(schwelle_poa_an=-1.0)
 
 
-def test_threshold_factor_effective_threshold_and_schutzraum() -> None:
-    normal = make_window(schwelle_poa_an=400.0, schwelle_poa_diffus=300.0, schwelle_poa_c=250.0)
-    schutzraum = make_window(
+def test_kinderschutz_flag_uses_children_factor() -> None:
+    protected = make_window(
         window_id="kind",
         schwelle_poa_an=400.0,
         schwelle_poa_diffus=300.0,
         schwelle_poa_c=250.0,
-        schutzraum=True,
+        kinderschutz=True,
+    )
+    assert protected.kinderschutz is True
+    config = make_config(protected, children_factor=0.8)
+    assert effective_threshold(400.0, config, protected) == round(400.0 * 0.8)
+
+
+def test_threshold_factor_effective_threshold_and_kinderschutz() -> None:
+    normal = make_window(schwelle_poa_an=400.0, schwelle_poa_diffus=300.0, schwelle_poa_c=250.0)
+    kinderschutz = make_window(
+        window_id="kind",
+        schwelle_poa_an=400.0,
+        schwelle_poa_diffus=300.0,
+        schwelle_poa_c=250.0,
+        kinderschutz=True,
     )
     config = make_config(
-        normal, schutzraum, preset_factor=1.2, sensitivity=0.8, children_factor=0.8
+        normal, kinderschutz, preset_factor=1.2, sensitivity=0.8, children_factor=0.8
     )
 
     assert threshold_factor(config) == pytest.approx(1.5)
     assert effective_threshold(400.0, config, normal) == round(400.0 * 1.5)
-    assert effective_threshold(400.0, config, schutzraum) == round(400.0 * 1.5 * 0.8)
-    direct, diffuse, heat = effective_thresholds(config, schutzraum)
+    assert effective_threshold(400.0, config, kinderschutz) == round(400.0 * 1.5 * 0.8)
+    direct, diffuse, heat = effective_thresholds(config, kinderschutz)
     assert direct == round(400.0 * 1.5 * 0.8)
     assert diffuse == round(300.0 * 1.5 * 0.8)
     assert heat == round(250.0 * 1.5 * 0.8)
 
 
-def test_schutzraum_effective_threshold_changes_mode4_result() -> None:
+def test_kinderschutz_effective_threshold_changes_mode4_result() -> None:
     window_regular = make_window(
         schwelle_poa_an=400.0,
         temp_innen_a=22.0,
@@ -297,7 +317,7 @@ def test_schutzraum_effective_threshold_changes_mode4_result() -> None:
         schwelle_poa_an=400.0,
         temp_innen_a=22.0,
         temp_aussen_a=30.0,
-        schutzraum=True,
+        kinderschutz=True,
     )
     config_regular = make_config(
         window_regular, preset_factor=1.2, sensitivity=0.8, children_factor=0.8
@@ -314,7 +334,7 @@ def test_schutzraum_effective_threshold_changes_mode4_result() -> None:
     assert mode_of(regular, 4).state is F
     assert regular.windows[WINDOW_ID].rules[RuleKind.SHADING].raw_decision is OFF
 
-    # Schutzraum effective threshold round(480) W/m2 passes via the 60% secondary branch.
+    # Kinderschutz effective threshold round(480) W/m2 passes via the 60% secondary branch.
     protected = step(snapshot_schutz, config_schutz)
     assert mode_of(protected, 4, "kind").state is T
 
@@ -843,6 +863,63 @@ def test_wind_stability_unknown_resets_and_jump_resets_stability() -> None:
     assert mode_of(jumped, 2).state is F
 
 
+def test_ventilate_and_wind_cooling_debounce_5_on_5_off() -> None:
+    config = make_config(make_window(), eval_interval=timedelta(minutes=5))
+    t0 = NOW
+    state = pre_stable_state(t0)
+
+    first = step(make_snapshot(now=t0, values=wind_values(t0)), config, state)
+    for kind in (RuleKind.VENTILATE, RuleKind.WIND_COOLING):
+        rule = first.windows[WINDOW_ID].rules[kind]
+        assert rule.raw_decision is ON, kind
+        assert rule.decision is UNKNOWN, kind
+
+    t4 = t0 + timedelta(minutes=4, seconds=59)
+    almost = step(make_snapshot(now=t4, values=wind_values(t4)), config, first.engine_state)
+    for kind in (RuleKind.VENTILATE, RuleKind.WIND_COOLING):
+        assert almost.windows[WINDOW_ID].rules[kind].decision is UNKNOWN, kind
+
+    t5 = t0 + timedelta(minutes=5)
+    confirmed = step(make_snapshot(now=t5, values=wind_values(t5)), config, almost.engine_state)
+    for kind in (RuleKind.VENTILATE, RuleKind.WIND_COOLING):
+        rule = confirmed.windows[WINDOW_ID].rules[kind]
+        assert rule.decision is ON, kind
+        assert rule.rule_state.confirmed_since == t5, kind
+
+    # Wind drops below the minimum: both raw decisions turn OFF immediately,
+    # but the confirmed ON holds until the 5 minute off delay elapsed.
+    t6 = t5 + timedelta(minutes=5)
+    dropped = step(
+        make_snapshot(now=t6, values=wind_values(t6, **{KEY_WIND_KMH: 5.0})),
+        config,
+        confirmed.engine_state,
+    )
+    for kind in (RuleKind.VENTILATE, RuleKind.WIND_COOLING):
+        rule = dropped.windows[WINDOW_ID].rules[kind]
+        assert rule.raw_decision is OFF, kind
+        assert rule.decision is ON, kind
+
+    t10 = t6 + timedelta(minutes=4, seconds=59)
+    held = step(
+        make_snapshot(now=t10, values=wind_values(t10, **{KEY_WIND_KMH: 5.0})),
+        config,
+        dropped.engine_state,
+    )
+    for kind in (RuleKind.VENTILATE, RuleKind.WIND_COOLING):
+        assert held.windows[WINDOW_ID].rules[kind].decision is ON, kind
+
+    t11 = t6 + timedelta(minutes=5)
+    released = step(
+        make_snapshot(now=t11, values=wind_values(t11, **{KEY_WIND_KMH: 5.0})),
+        config,
+        held.engine_state,
+    )
+    for kind in (RuleKind.VENTILATE, RuleKind.WIND_COOLING):
+        rule = released.windows[WINDOW_ID].rules[kind]
+        assert rule.decision is OFF, kind
+        assert rule.rule_state.confirmed_since == t11, kind
+
+
 def test_mode2_switch_off_is_false_not_unknown() -> None:
     config = make_config(make_window(), wind_cooling=False)
     state = pre_stable_state(NOW)
@@ -876,6 +953,18 @@ def test_mode2_peak_missing_uses_kleene_or_with_time_condition() -> None:
     evening_result = step(evening_snapshot, config, evening_state)
     # hour >= 17 makes the time OR true even without the peak timestamp.
     assert mode_of(evening_result, 2).state is T
+
+
+def test_inconsistent_dhi_above_ghi_reports_load_reason_in_trace() -> None:
+    result = step(
+        make_snapshot(values={KEY_DHI: 900.0}),
+        make_config(_active_solar_window()),
+    )
+
+    mode4 = mode_of(result, 4)
+    visible = next(condition for condition in mode4.conditions if condition.key == "visible")
+    assert visible.state is U
+    assert visible.reason == "dhi_exceeds_ghi"
 
 
 def test_shading_on_wins_even_if_lower_priority_mode_is_unknown() -> None:

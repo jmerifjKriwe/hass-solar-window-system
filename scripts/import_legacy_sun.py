@@ -51,7 +51,7 @@ from custom_components.solar_window_system.config import ConfigError, parse_entr
 
 __all__ = [
     "EXPECTED_WINDOW_IDS",
-    "SCHUTZRAUM_IDS",
+    "KINDERSCHUTZ_IDS",
     "LegacyImportError",
     "parse_legacy_windows",
     "main",
@@ -81,7 +81,7 @@ EXPECTED_WINDOW_IDS: tuple[str, ...] = (
     "og_sz_ost",
 )
 
-SCHUTZRAUM_IDS: frozenset[str] = frozenset(
+KINDERSCHUTZ_IDS: frozenset[str] = frozenset(
     {"og_kind1_sued", "og_kind1_west", "og_kind2_ost", "og_kind2_sued", "og_sz_ost"}
 )
 
@@ -242,7 +242,7 @@ def _map_window(window_id: str, legacy: Mapping[str, Any]) -> dict[str, Any]:
         "temp_aussen_b": float(legacy["temp_aussen_szenario_b"]),
         "temp_aussen_c": float(legacy["temp_aussen_szenario_c"]),
         "temp_prognose_c": float(legacy["temp_prognose_szenario_c"]),
-        "schutzraum": window_id in SCHUTZRAUM_IDS,
+        "kinderschutz": window_id in KINDERSCHUTZ_IDS,
     }
 
 
@@ -359,6 +359,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     path = Path(args.path)
+    if args.output and Path(args.output).resolve() == path.resolve():
+        print(
+            f"error: --output must not overwrite the input file: {path}",
+            file=sys.stderr,
+        )
+        return 2
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -374,7 +380,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {err}", file=sys.stderr)
         return 2
 
-    payload = json.dumps(draft, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    try:
+        payload = json.dumps(draft, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    except (TypeError, ValueError) as err:
+        print(f"error: draft is not JSON-serializable: {err}", file=sys.stderr)
+        return 2
     if args.output:
         try:
             Path(args.output).write_text(payload, encoding="utf-8")

@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from .model import Surface
 from .solar import SunPosition, incidence_deg
 
-__all__ = ["PoaIrradiance", "clearness_index", "poa_irradiance"]
+__all__ = ["PoaIrradiance", "clear_sky_ghi", "clearness_index", "poa_irradiance"]
 
 SOLAR_CONSTANT_WM2 = 1366.1
 LOW_SUN_ELEVATION_DEG = 3.0
@@ -108,6 +108,27 @@ def _erbs_diffuse_horizontal_wm2(
     return diffuse_fraction * ghi
 
 
+def clear_sky_ghi(elevation_deg: float, *, elevation_m: float = 0.0) -> float | None:
+    """Clear-sky GHI in W/m2 from the specification formula.
+
+    ``ghi_clear = 1353 * 0.7 ** (am_abs ** 0.678) * sin(el)`` with relative
+    air mass ``am_rel = 1 / (sin(el) + 0.50572 * (6.07995 + el_deg) ** -1.6364)``
+    and absolute air mass ``am_abs = am_rel * pressure / 1013.25``, where
+    ``pressure = 1013.25 * exp(-elevation_m / 8434.5)`` (simple
+    standard-atmosphere pressure; no refraction claims). Returns ``None``
+    below 3 degrees elevation, where no clear-sky plausibility verdict is
+    meaningful. Single implementation shared by the snapshot plausibility
+    bound and :func:`clearness_index`.
+    """
+    if elevation_deg < LOW_SUN_ELEVATION_DEG:
+        return None
+    sin_el = math.sin(math.radians(elevation_deg))
+    air_mass_relative = 1.0 / (sin_el + 0.50572 * (6.07995 + elevation_deg) ** -1.6364)
+    pressure = 1013.25 * math.exp(-elevation_m / 8434.5)
+    air_mass_absolute = air_mass_relative * pressure / 1013.25
+    return 1353.0 * 0.7 ** (air_mass_absolute**0.678) * sin_el
+
+
 def clearness_index(ghi: float, elevation_deg: float) -> float | None:
     """Compute the clearness index kt from GHI and sun elevation.
 
@@ -126,11 +147,9 @@ def clearness_index(ghi: float, elevation_deg: float) -> float | None:
     _require_finite("elevation_deg", elevation_deg)
     if ghi < 0.0:
         raise ValueError(f"ghi must be non-negative, got {ghi!r}")
-    if elevation_deg < LOW_SUN_ELEVATION_DEG:
+    ghi_clear = clear_sky_ghi(elevation_deg)
+    if ghi_clear is None:
         return None
-    sin_el = math.sin(math.radians(elevation_deg))
-    air_mass = 1.0 / (sin_el + 0.50572 * (6.07995 + elevation_deg) ** -1.6364)
-    ghi_clear = 1353.0 * 0.7 ** (air_mass**0.678) * sin_el
     return min(ghi / ghi_clear, 1.0)
 
 

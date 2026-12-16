@@ -33,12 +33,15 @@ Layered configuration (precedence window > room > defaults):
   the window field when present, else the window's room override (when
   room_id is set), else the top-level default. Missing everywhere is a
   ConfigError naming the field and the window.
-- schutzraum and start_hour stay window-only (not accepted in defaults
+- kinderschutz and start_hour stay window-only (not accepted in defaults
   or room overrides): they are optional at the window with the existing
   engine defaults (False, and start_hour derived from the window's
   azimuth), and keeping them unlayered preserves flat-format entries
-  that omit them. window_id, name and geometry are window-level too;
-  name falls back to window_id when omitted.
+  that omit them. The legacy JSON key "schutzraum" is accepted as a parse
+  alias only when "kinderschutz" is absent (kinderschutz wins when both
+  are present); serialization always writes "kinderschutz". window_id,
+  name and geometry are window-level too; name falls back to window_id
+  when omitted.
 - defaults and room overrides accept only those ten layered fields;
   defaults additionally accepts indoor_entity_id. Each layered value is
   validated with WindowConfig's own range/finiteness checks, wrapped
@@ -84,7 +87,8 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import MISSING, dataclass, field
+from dataclasses import fields as dataclass_fields
 from datetime import timedelta
 from typing import Any, NoReturn
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -157,33 +161,12 @@ _ENGINE_TIMEDELTA_FIELDS = (
     "debounce_wind_cooling_off",
     "wind_stable_delay",
 )
+# Engine defaults are the SystemConfig field defaults, derived (not
+# duplicated) so the parser and the engine can never drift apart.
 _ENGINE_DEFAULTS: dict[str, Any] = {
-    "preset_factor": 1.0,
-    "sensitivity": 1.0,
-    "children_factor": 0.8,
-    "temp_offset": 0.0,
-    "hysterese": 1.0,
-    "preheat_margin": 1.0,
-    "cooling_release_threshold": 350.0,
-    "thermal_forecast_threshold": 28.0,
-    "thermal_indoor_min": 21.5,
-    "wind_min_kmh": 8.0,
-    "gust_max_kmh": 45.0,
-    "wind_temp_tol": 0.5,
-    "scenario_b": True,
-    "scenario_c": True,
-    "thermal_protection": True,
-    "wind_cooling": True,
-    "eval_interval": timedelta(seconds=120),
-    "debounce_shading_on": timedelta(minutes=3),
-    "debounce_shading_off": timedelta(minutes=5),
-    "debounce_close_window_on": timedelta(minutes=10),
-    "debounce_close_window_off": timedelta(minutes=5),
-    "debounce_ventilate_on": timedelta(minutes=5),
-    "debounce_ventilate_off": timedelta(minutes=5),
-    "debounce_wind_cooling_on": timedelta(minutes=5),
-    "debounce_wind_cooling_off": timedelta(minutes=5),
-    "wind_stable_delay": timedelta(minutes=10),
+    spec.name: spec.default
+    for spec in dataclass_fields(SystemConfig)
+    if spec.name not in ("site", "windows") and spec.default is not MISSING
 }
 
 _WINDOW_KEYS = frozenset(
@@ -202,6 +185,8 @@ _WINDOW_KEYS = frozenset(
         "temp_aussen_c",
         "temp_prognose_c",
         "room_id",
+        "kinderschutz",
+        # Legacy parse alias for kinderschutz; never serialized.
         "schutzraum",
         "start_hour",
     }
@@ -216,7 +201,7 @@ _WINDOW_TEMP_FIELDS = (
     "temp_aussen_c",
     "temp_prognose_c",
 )
-# Layered rule fields (window > room > defaults). schutzraum/start_hour are
+# Layered rule fields (window > room > defaults). kinderschutz/start_hour are
 # deliberately window-only; see the module docstring.
 _LAYERED_WINDOW_FIELDS = _WINDOW_THRESHOLD_FIELDS + _WINDOW_TEMP_FIELDS
 _ROOM_KEYS = frozenset({"id", "name", "indoor_entity_id", "overrides"})
@@ -378,7 +363,7 @@ def _layered_value(key: str, raw: Any, field: str) -> float:
         "window_id": "layered",
         "name": "layered",
         "geometry": _LAYERED_VALIDATION_GEOMETRY,
-        "schutzraum": False,
+        "kinderschutz": False,
         "start_hour": 9,
     }
     candidate.update(_LAYERED_VALIDATION_BASELINE)
@@ -388,6 +373,20 @@ def _layered_value(key: str, raw: Any, field: str) -> float:
     except ValueError as err:
         _fail(field, str(err))
     return value
+
+
+def _build_site(
+    *, latitude_deg: float, longitude_deg: float, timezone_name: str, elevation_m: float
+) -> SiteConfig:
+    try:
+        return SiteConfig(
+            latitude_deg=latitude_deg,
+            longitude_deg=longitude_deg,
+            timezone_name=timezone_name,
+            elevation_m=elevation_m,
+        )
+    except ValueError as err:
+        _fail("site.elevation_m", str(err))
 
 
 def _parse_site(raw: Any) -> tuple[SiteConfig, float]:
@@ -413,7 +412,12 @@ def _parse_site(raw: Any) -> tuple[SiteConfig, float]:
         _fail("site.timezone_name", f"unknown time zone {timezone_name!r}")
 
     return (
-        SiteConfig(latitude_deg=latitude, longitude_deg=longitude, timezone_name=timezone_name),
+        _build_site(
+            latitude_deg=latitude,
+            longitude_deg=longitude,
+            timezone_name=timezone_name,
+            elevation_m=elevation,
+        ),
         elevation,
     )
 
@@ -491,7 +495,10 @@ def _parse_defaults(raw: Any) -> dict[str, Any]:
     parsed: dict[str, Any] = {}
     for key, value in defaults.items():
         if key == "indoor_entity_id":
-            parsed[key] = _entity_id(value, "defaults.indoor_entity_id")
+            # null means "no global indoor entity", the same as omitting it
+            # (rooms already accept null for the same field).
+            if value is not None:
+                parsed[key] = _entity_id(value, "defaults.indoor_entity_id")
         else:
             parsed[key] = _layered_value(key, value, f"defaults.{key}")
     return parsed
@@ -514,7 +521,7 @@ def _parse_rooms(raw: Any) -> tuple[RoomConfig, ...]:
             _fail(f"{field}.id", "is required")
         room_id = _room_id(room["id"], f"{field}.id")
         if room_id in seen:
-            _fail("rooms", f"duplicate room id {room_id!r}")
+            _fail(f"{field}.id", f"duplicate room id {room_id!r}")
         seen.add(room_id)
         name = room.get("name")
         if not isinstance(name, str) or not name.strip():
@@ -600,11 +607,12 @@ def _parse_window(
         numbers[key] = value
         origins[key] = origin
 
-    schutzraum = (
-        _bool_value(window["schutzraum"], f"{field}.schutzraum")
-        if "schutzraum" in window
-        else False
-    )
+    if "kinderschutz" in window:
+        kinderschutz = _bool_value(window["kinderschutz"], f"{field}.kinderschutz")
+    elif "schutzraum" in window:
+        kinderschutz = _bool_value(window["schutzraum"], f"{field}.schutzraum")
+    else:
+        kinderschutz = False
     start_hour_raw = window.get("start_hour")
     if start_hour_raw is None:
         start_hour: int | None = None
@@ -618,7 +626,7 @@ def _parse_window(
             window_id=window_id,
             name=name,
             geometry=geometry,
-            schutzraum=schutzraum,
+            kinderschutz=kinderschutz,
             start_hour=start_hour,
             **numbers,
         )
@@ -836,7 +844,7 @@ def _window_to_dict(
         for field_name in _LAYERED_WINDOW_FIELDS:
             if field_name in explicit_fields:
                 data[field_name] = float(explicit_fields[field_name])
-    data["schutzraum"] = bool(window.schutzraum)
+    data["kinderschutz"] = bool(window.kinderschutz)
     data["start_hour"] = window.start_hour
     return data
 
@@ -918,10 +926,12 @@ def initial_entry_data(
     timezone_name: str = "UTC",
 ) -> dict[str, Any]:
     """Build and validate the config-flow starting entry data (revision 0)."""
-    site = SiteConfig(
+    elevation = _number(elevation_m, "site.elevation_m")
+    site = _build_site(
         latitude_deg=float(latitude_deg),
         longitude_deg=float(longitude_deg),
         timezone_name=timezone_name,
+        elevation_m=elevation,
     )
     parsed = ParsedConfig(
         engine_config=SystemConfig(site=site, windows=()),
@@ -933,7 +943,7 @@ def initial_entry_data(
         thermal={},
         revision=0,
         name=name,
-        elevation_m=float(elevation_m),
+        elevation_m=elevation,
     )
     data = entry_data(name, parsed)
     parse_entry_data(data)  # validate site ranges / timezone before returning

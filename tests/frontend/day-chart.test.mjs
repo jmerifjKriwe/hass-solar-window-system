@@ -64,6 +64,16 @@ describe("buildDayChart segments and bands", () => {
     assert.match(svg, /data-strip="temp"/);
     assert.match(svg, /data-strip="quality"/);
   });
+  test("keeps concrete midday point values from the backend series", () => {
+    const model = buildDayChart(makeSeries(), WINDOW);
+    const noonish = model.points[4];
+    assert.equal(noonish.t, "2026-06-01T10:00:00+02:00");
+    assert.equal(noonish.direct, 600);
+    assert.equal(noonish.diffuse, 50);
+    assert.equal(noonish.decision, "on");
+    assert.equal(noonish.rawDecision, "unknown");
+    assert.equal(noonish.tempIndoor, 23.5);
+  });
   test("missing/empty series does not crash and renders an empty chart", () => {
     for (const series of [null, undefined, {}, { points: "nope" }]) {
       const model = buildDayChart(series, WINDOW);

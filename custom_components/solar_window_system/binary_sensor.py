@@ -50,7 +50,12 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Add recommendation and data-problem entities from hass.data."""
-    entry_data = hass.data[DOMAIN][entry.entry_id]
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if entry_data is None:
+        raise RuntimeError(
+            f"Solar Window System entry data missing for {entry.entry_id}; "
+            "integration setup did not complete"
+        )
     runtime: DecisionRuntime = entry_data["runtime"]
     coordinator: SolarCoordinator = entry_data["coordinator"]
     config: SystemConfig = entry_data["config"]
@@ -89,9 +94,13 @@ class RecommendationEntity(CoordinatorEntity[SolarCoordinator], RestoreEntity, B
     @property
     def is_on(self) -> bool | None:
         decision = self._runtime.confirmed(self._window_id, self._kind)
-        if decision is None:
-            return None
-        return decision is Decision.ON
+        # Defensive: only ON/OFF are writable outputs; anything else
+        # (UNKNOWN, None) renders as unknown instead of a silent off.
+        if decision is Decision.ON:
+            return True
+        if decision is Decision.OFF:
+            return False
+        return None
 
     @property
     def extra_state_attributes(self) -> dict[str, str]:

@@ -19,7 +19,40 @@ def _imported_modules(tree: ast.AST) -> list[tuple[int, str]]:
                 modules.append((node.lineno, alias.name))
         elif isinstance(node, ast.ImportFrom):
             modules.append((node.lineno, node.module or ""))
+        elif isinstance(node, ast.Call):
+            function = node.func
+            if isinstance(function, ast.Name):
+                dynamic = function.id in {"__import__", "import_module"}
+            elif isinstance(function, ast.Attribute):
+                dynamic = function.attr in {"__import__", "import_module"}
+            else:
+                dynamic = False
+            if (
+                dynamic
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                modules.append((node.lineno, node.args[0].value))
     return modules
+
+
+def test_import_detector_catches_dynamic_imports() -> None:
+    tree = ast.parse(
+        '__import__("homeassistant")\n'
+        "import importlib\n"
+        'importlib.import_module("pvlib")\n'
+        "from importlib import import_module\n"
+        'import_module("homeassistant.helpers")\n'
+        "import_module(name)\n"
+    )
+
+    modules = [module for _, module in _imported_modules(tree)]
+
+    assert "homeassistant" in modules
+    assert "pvlib" in modules
+    assert "homeassistant.helpers" in modules
+    assert modules.count("homeassistant") == 1
 
 
 def test_engine_never_imports_home_assistant_or_pvlib() -> None:

@@ -3,13 +3,22 @@ import assert from "node:assert/strict";
 
 import {
   LAYERED_FIELDS,
+  SIGNAL_BINDINGS,
+  applyBindingEdit,
   applyNewWindowToDraft,
   buildIndoorLevels,
   buildLayeredFieldRows,
+  buildBindingRows,
   buildRoomOptions,
   buildRoomRows,
+  deleteRoom,
+  deriveRoomsFromWindows,
+  moveRoom,
+  removeWindowFromDraft,
   resolveIndoorLevelState,
   resolveWindowOriginState,
+  slugifyRoomName,
+  validateBindingEntityId,
   validateNewWindow,
 } from "../../custom_components/solar_window_system/frontend/rooms-view.js";
 
@@ -28,7 +37,7 @@ const DEFAULTS = {
 };
 
 describe("buildRoomRows", () => {
-  test("sorts rooms by name and counts windows and overrides", () => {
+  test("preserves rooms array order and counts windows and overrides", () => {
     const config = {
       rooms: [
         { id: "kueche", name: "Küche", indoor_entity_id: null, overrides: { temp_innen_a: 23 } },
@@ -100,8 +109,8 @@ describe("buildRoomRows", () => {
     assert.deepEqual(
       result.rooms.map((room) => [room.id, room.windowCount, room.overrideCount]),
       [
-        ["kueche", 1, 1],
         ["wohnzimmer", 1, 2],
+        ["kueche", 1, 1],
       ],
     );
     assert.equal(result.unassignedWindowCount, 1);
@@ -607,5 +616,462 @@ describe("applyNewWindowToDraft", () => {
     assert.equal(empty.windows, undefined);
     next.rooms[0].name = "Geändert";
     assert.equal(draft.rooms[0].name, "Wohnzimmer");
+  });
+});
+
+
+describe("removeWindowFromDraft", () => {
+  function sampleDraft() {
+    return {
+      defaults: { schwelle_poa_an: 300 },
+      rooms: [{ id: "wohnzimmer", name: "Wohnzimmer", overrides: {} }],
+      windows: [
+        { window_id: "w1", name: "Wohnzimmer Süd", room_id: "wohnzimmer", geometry: { width_m: 1.8 } },
+        { window_id: "w2", name: "Küche West", geometry: { width_m: 1.2 } },
+      ],
+      indoor_entity_ids: { w1: "sensor.w1", w2: "sensor.w2" },
+      entity_ids: { ghi: "sensor.ghi" },
+    };
+  }
+
+  test("removes window, its indoor entry and its room assignment without mutating input", () => {
+    const draft = sampleDraft();
+    const before = structuredClone(draft);
+    const result = removeWindowFromDraft(draft, "w1");
+    assert.equal(result.ok, true);
+    assert.deepEqual(draft, before);
+    assert.deepEqual(result.draft.windows, [
+      { window_id: "w2", name: "Küche West", geometry: { width_m: 1.2 } },
+    ]);
+    assert.equal(Object.prototype.hasOwnProperty.call(result.draft.indoor_entity_ids, "w1"), false);
+    assert.equal(result.draft.indoor_entity_ids.w2, "sensor.w2");
+    assert.deepEqual(result.draft.rooms, draft.rooms);
+    assert.deepEqual(result.draft.defaults, draft.defaults);
+    assert.deepEqual(result.draft.entity_ids, draft.entity_ids);
+    assert.deepEqual(result.warnings, []);
+  });
+
+  test("unknown or duplicate window id is a no-op with an error", () => {
+    const draft = sampleDraft();
+    const before = structuredClone(draft);
+    const unknown = removeWindowFromDraft(draft, "gibtsnicht");
+    assert.equal(unknown.ok, false);
+    assert.match(unknown.error, /nicht vorhanden|unbekannt/i);
+    assert.deepEqual(unknown.draft, before);
+    assert.deepEqual(draft, before);
+
+    const duplicateDraft = sampleDraft();
+    duplicateDraft.windows.push({ window_id: "w2", name: "Doppelt" });
+    const duplicateBefore = structuredClone(duplicateDraft);
+    const duplicate = removeWindowFromDraft(duplicateDraft, "w2");
+    assert.equal(duplicate.ok, false);
+    assert.match(duplicate.error, /mehrfach|doppelt/i);
+    assert.deepEqual(duplicate.draft, duplicateBefore);
+    assert.deepEqual(duplicateDraft, duplicateBefore);
+  });
+
+  test("allows removing the last window and warns about dropped bindings", () => {
+    const draft = sampleDraft();
+    const onlyW1 = {
+      ...draft,
+      windows: [draft.windows[0]],
+    };
+    const before = structuredClone(onlyW1);
+    const result = removeWindowFromDraft(onlyW1, "w1");
+    assert.equal(result.ok, true);
+    assert.deepEqual(onlyW1, before);
+    assert.deepEqual(result.draft.windows, []);
+    assert.deepEqual(result.draft.indoor_entity_ids, { w2: "sensor.w2" });
+    assert.equal(result.warnings.length, 1);
+    assert.match(result.warnings[0], /letzte Fenster|Fensterliste ist leer/i);
+    assert.match(result.warnings[0], /Indoor/i);
+  });
+});
+
+describe("deleteRoom", () => {
+  test("removes the room and leaves its windows intact without room_id", () => {
+    const draft = {
+      defaults: { schwelle_poa_an: 300 },
+      rooms: [
+        { id: "wohnzimmer", name: "Wohnzimmer", overrides: { schwelle_poa_an: 320 } },
+        { id: "kueche", name: "Küche", overrides: {} },
+      ],
+      windows: [
+        { window_id: "w1", name: "Süd", room_id: "wohnzimmer", geometry: { width_m: 1.8 } },
+        { window_id: "w2", name: "West", room_id: "kueche", geometry: { width_m: 1.2 } },
+        { window_id: "w3", name: "Terrasse" },
+      ],
+    };
+    const before = structuredClone(draft);
+    const result = deleteRoom(draft, "wohnzimmer");
+    assert.equal(result.ok, true);
+    assert.deepEqual(draft, before);
+    assert.deepEqual(result.draft.rooms.map((room) => room.id), ["kueche"]);
+    assert.equal(result.draft.windows.length, 3);
+    const w1 = result.draft.windows.find((win) => win.window_id === "w1");
+    assert.equal(w1.name, "Süd");
+    assert.deepEqual(w1.geometry, { width_m: 1.8 });
+    assert.equal(Object.prototype.hasOwnProperty.call(w1, "room_id"), false);
+    assert.equal(
+      result.draft.windows.find((win) => win.window_id === "w2").room_id,
+      "kueche",
+    );
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(
+        result.draft.windows.find((win) => win.window_id === "w3"),
+        "room_id",
+      ),
+      false,
+    );
+  });
+
+  test("unknown room is a no-op with an error", () => {
+    const draft = { rooms: [{ id: "r1", name: "R1" }], windows: [{ window_id: "w1" }] };
+    const before = structuredClone(draft);
+    const result = deleteRoom(draft, "missing");
+    assert.equal(result.ok, false);
+    assert.match(result.error, /nicht vorhanden|unbekannt/i);
+    assert.deepEqual(result.draft, before);
+    assert.deepEqual(draft, before);
+  });
+});
+
+describe("moveRoom", () => {
+  const draft = {
+    rooms: [
+      { id: "a", name: "A" },
+      { id: "b", name: "B" },
+      { id: "c", name: "C" },
+    ],
+    windows: [],
+  };
+
+  test("moves a room up and down without mutating input", () => {
+    const before = structuredClone(draft);
+    const up = moveRoom(draft, "b", -1);
+    assert.equal(up.ok, true);
+    assert.equal(up.moved, true);
+    assert.deepEqual(up.draft.rooms.map((room) => room.id), ["b", "a", "c"]);
+    assert.deepEqual(draft, before);
+
+    const down = moveRoom(draft, "b", 1);
+    assert.equal(down.ok, true);
+    assert.equal(down.moved, true);
+    assert.deepEqual(down.draft.rooms.map((room) => room.id), ["a", "c", "b"]);
+    assert.deepEqual(draft, before);
+  });
+
+  test("boundaries are a no-op, unknown room and invalid delta error", () => {
+    const before = structuredClone(draft);
+    for (const [roomId, delta] of [
+      ["a", -1],
+      ["c", 1],
+    ]) {
+      const boundary = moveRoom(draft, roomId, delta);
+      assert.equal(boundary.ok, true);
+      assert.equal(boundary.moved, false);
+      assert.deepEqual(boundary.draft.rooms.map((room) => room.id), ["a", "b", "c"]);
+      assert.deepEqual(draft, before);
+    }
+    const unknown = moveRoom(draft, "missing", 1);
+    assert.equal(unknown.ok, false);
+    assert.match(unknown.error, /nicht vorhanden|unbekannt/i);
+    assert.deepEqual(unknown.draft, before);
+    const badDelta = moveRoom(draft, "b", 0);
+    assert.equal(badDelta.ok, false);
+    assert.deepEqual(draft, before);
+  });
+});
+
+describe("deriveRoomsFromWindows", () => {
+  test("slugifies prefixes deterministically like HA entity ids", () => {
+    assert.equal(slugifyRoomName("Küche"), "kuche");
+    assert.equal(slugifyRoomName("Größe"), "grosse");
+    assert.equal(slugifyRoomName("Straße"), "strasse");
+    assert.equal(slugifyRoomName("EG WZ"), "eg_wz");
+    assert.equal(slugifyRoomName("  EG  WZ  "), "eg_wz");
+    assert.equal(slugifyRoomName("Öl"), "ol");
+  });
+
+  test("creates rooms from prefixes, dedupes prefixes and leaves non-prefixed windows roomless", () => {
+    const windows = [
+      { window_id: "w1", name: "EG WZ - Süd1", geometry: { width_m: 1.8 } },
+      { window_id: "w2", name: "EG WZ - Nord", geometry: { width_m: 1.2 } },
+      { window_id: "w3", name: "Küche - Ost", geometry: { width_m: 1.0 } },
+      { window_id: "w4", name: "Terrasse", geometry: { width_m: 2.0 } },
+      { window_id: "w5", name: " - ohne Praefix", geometry: { width_m: 1.0 } },
+    ];
+    const existing = [];
+    const windowsBefore = structuredClone(windows);
+    const existingBefore = structuredClone(existing);
+    const result = deriveRoomsFromWindows(windows, existing);
+    assert.deepEqual(windows, windowsBefore);
+    assert.deepEqual(existing, existingBefore);
+    assert.deepEqual(result.rooms, [
+      { id: "eg_wz", name: "EG WZ", indoor_entity_id: null, overrides: {} },
+      { id: "kuche", name: "Küche", indoor_entity_id: null, overrides: {} },
+    ]);
+    assert.equal(result.windows[0].room_id, "eg_wz");
+    assert.equal(result.windows[1].room_id, "eg_wz");
+    assert.equal(result.windows[2].room_id, "kuche");
+    assert.equal(Object.prototype.hasOwnProperty.call(result.windows[3], "room_id"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(result.windows[4], "room_id"), false);
+    assert.deepEqual(result.windows[0].geometry, { width_m: 1.8 });
+    assert.deepEqual(result.warnings, []);
+  });
+
+  test("separatorless windows keep their existing room assignment", () => {
+    const windows = [
+      { window_id: "w1", name: "Terrasse", room_id: "wohnzimmer" },
+      { window_id: "w2", name: "EG WZ - Süd" },
+    ];
+    const result = deriveRoomsFromWindows(windows, []);
+    assert.equal(result.windows[0].room_id, "wohnzimmer");
+    assert.equal(result.windows[1].room_id, "eg_wz");
+  });
+
+  test("unusable prefix warns and leaves the window unchanged", () => {
+    const windows = [{ window_id: "w1", name: "!!! - Ost", room_id: "alt" }];
+    const result = deriveRoomsFromWindows(windows, []);
+    assert.deepEqual(result.rooms, []);
+    assert.equal(result.windows[0].room_id, "alt");
+    assert.equal(result.warnings.length, 1);
+    assert.match(result.warnings[0], /Raum-ID/);
+  });
+
+  test("reuses existing rooms matched by id without duplicating or mutating them", () => {
+    const existing = [
+      {
+        id: "wohnzimmer",
+        name: "Wohnzimmer Bestand",
+        indoor_entity_id: "sensor.wz",
+        overrides: { temp_innen_a: 23 },
+      },
+    ];
+    const windows = [{ window_id: "w1", name: "Wohnzimmer - Süd" }];
+    const existingBefore = structuredClone(existing);
+    const result = deriveRoomsFromWindows(windows, existing);
+    assert.deepEqual(existing, existingBefore);
+    assert.deepEqual(result.rooms, existingBefore);
+    assert.equal(result.windows[0].room_id, "wohnzimmer");
+    assert.deepEqual(result.warnings, []);
+  });
+
+  test("warns on slug collision between distinct prefixes and keeps one room", () => {
+    const windows = [
+      { window_id: "w1", name: "EG WZ - A" },
+      { window_id: "w2", name: "EG-WZ - B" },
+    ];
+    const result = deriveRoomsFromWindows(windows, []);
+    assert.equal(result.rooms.length, 1);
+    assert.equal(result.rooms[0].id, "eg_wz");
+    assert.equal(result.rooms[0].name, "EG WZ");
+    assert.equal(result.windows[0].room_id, "eg_wz");
+    assert.equal(result.windows[1].room_id, "eg_wz");
+    assert.equal(result.warnings.length, 1);
+    assert.match(result.warnings[0], /eg_wz/);
+  });
+});
+
+describe("signal bindings view-model", () => {
+  const ALL_KEYS = [
+    "ghi",
+    "dhi",
+    "temp_outdoor",
+    "wind_kmh",
+    "gust_kmh",
+    "forecast_1h",
+    "forecast_2h",
+    "daily_high",
+    "daily_high_peak_at",
+    "weather_warning",
+    "maintenance",
+  ];
+
+  test("catalog lists every backend-known signal key in order with source hints", () => {
+    assert.deepEqual(
+      SIGNAL_BINDINGS.map((entry) => entry.key),
+      ALL_KEYS,
+    );
+    for (const entry of SIGNAL_BINDINGS) {
+      assert.ok(entry.label.length > 0, `label for ${entry.key}`);
+      assert.ok(
+        ["MEASURED", "FORECAST", "EXTERNAL"].includes(entry.sourceHint),
+        `source hint for ${entry.key}`,
+      );
+    }
+    const forecast2h = SIGNAL_BINDINGS.find((entry) => entry.key === "forecast_2h");
+    assert.equal(forecast2h.attribute, "in_2h");
+    const dhi = SIGNAL_BINDINGS.find((entry) => entry.key === "dhi");
+    assert.equal(dhi.optional, true);
+  });
+
+  test("builds rows for configured, default-only, missing and attribute bindings", () => {
+    const now = Date.parse("2026-06-01T12:00:00Z");
+    const entityIds = {
+      ghi: "sensor.ghi",
+      temp_outdoor: "sensor.temp_ok",
+      wind_kmh: "sensor.wind_missing",
+      forecast_2h: ["sensor.forecast", "in_2h"],
+    };
+    const defaults = {
+      ghi: "sensor.ghi_default",
+      gust_kmh: "sensor.gust_default",
+    };
+    const beforeEntities = structuredClone(entityIds);
+    const beforeDefaults = structuredClone(defaults);
+    const states = {
+      "sensor.ghi": {
+        state: "420",
+        attributes: { unit_of_measurement: "W/m²" },
+        last_reported: "2026-06-01T11:58:00Z",
+      },
+      "sensor.temp_ok": {
+        state: "18.5",
+        attributes: { unit_of_measurement: "°C" },
+        last_updated: "2026-06-01T11:59:30Z",
+      },
+      "sensor.forecast": {
+        state: "21.0",
+        attributes: { unit_of_measurement: "°C", in_2h: 20.4 },
+        last_updated: "2026-06-01T11:45:00Z",
+      },
+    };
+    const rows = buildBindingRows(entityIds, defaults, states, now);
+    assert.deepEqual(
+      rows.map((row) => row.key),
+      ALL_KEYS,
+    );
+    const byKey = Object.fromEntries(rows.map((row) => [row.key, row]));
+    assert.equal(byKey.ghi.entityId, "sensor.ghi");
+    assert.equal(byKey.ghi.sourceHint, "MEASURED");
+    assert.equal(byKey.ghi.status, "ok");
+    assert.equal(byKey.ghi.stateText, "420 W/m²");
+    assert.match(byKey.ghi.ageText, /2 min/);
+
+    assert.equal(byKey.temp_outdoor.status, "ok");
+    assert.equal(byKey.temp_outdoor.stateText, "18.5 °C");
+    assert.match(byKey.temp_outdoor.ageText, /30 s/);
+
+    // A key present only in defaults is listed but stays unbound: the
+    // backend treats an absent key as missing, so the row must not
+    // pretend the default is active after a user cleared it.
+    assert.equal(byKey.gust_kmh.entityId, "");
+    assert.equal(byKey.gust_kmh.attribute, "");
+    assert.equal(byKey.gust_kmh.status, "missing");
+
+    assert.equal(byKey.wind_kmh.entityId, "sensor.wind_missing");
+    assert.equal(byKey.wind_kmh.status, "missing");
+    assert.equal(byKey.wind_kmh.stateText, "");
+    assert.equal(byKey.wind_kmh.ageText, "");
+
+    assert.equal(byKey.forecast_2h.entityId, "sensor.forecast");
+    assert.equal(byKey.forecast_2h.attribute, "in_2h");
+    assert.equal(byKey.forecast_2h.status, "ok");
+    assert.equal(byKey.forecast_2h.stateText, "20.4 °C");
+    assert.match(byKey.forecast_2h.ageText, /15 min/);
+
+    // Pure: inputs untouched.
+    assert.deepEqual(entityIds, beforeEntities);
+    assert.deepEqual(defaults, beforeDefaults);
+  });
+
+  test("does not report ok for an unavailable entity state", () => {
+    const rows = buildBindingRows(
+      { ghi: "sensor.ghi" },
+      {},
+      { "sensor.ghi": { state: "unavailable", attributes: {}, last_updated: "2026-06-01T11:59:00Z" } },
+      Date.parse("2026-06-01T12:00:00Z"),
+    );
+    const ghi = rows.find((row) => row.key === "ghi");
+    assert.equal(ghi.status, "unknown");
+    assert.equal(ghi.stateText, "");
+  });
+
+  test("reports unknown when hass.states is unavailable and keeps future keys", () => {
+    const rows = buildBindingRows(
+      { ghi: "sensor.ghi", future_signal: "sensor.future" },
+      null,
+      undefined,
+    );
+    const byKey = Object.fromEntries(rows.map((row) => [row.key, row]));
+    assert.equal(byKey.ghi.status, "unknown");
+    assert.equal(byKey.ghi.stateText, "");
+    assert.equal(byKey.ghi.ageText, "");
+    assert.ok(byKey.future_signal, "unknown configured key is not dropped");
+    assert.equal(byKey.future_signal.entityId, "sensor.future");
+    assert.equal(byKey.future_signal.status, "unknown");
+    assert.equal(byKey.future_signal.label, "future_signal");
+  });
+
+  test("uses defaults as bindings only when entityIds is absent, matching backend null semantics", () => {
+    const rows = buildBindingRows(
+      null,
+      { ghi: "sensor.default_ghi" },
+      { "sensor.default_ghi": { state: "100" } },
+      Date.parse("2026-06-01T12:00:00Z"),
+    );
+    const ghi = rows.find((row) => row.key === "ghi");
+    assert.equal(ghi.entityId, "sensor.default_ghi");
+    assert.equal(ghi.status, "ok");
+    assert.equal(ghi.stateText, "100");
+  });
+
+  test("attribute input is only exposed for forecast_2h", () => {
+    const rows = buildBindingRows(
+      { ghi: ["sensor.ghi", "ignored"], forecast_2h: ["sensor.fc", "in_2h"] },
+      {},
+      undefined,
+    );
+    const byKey = Object.fromEntries(rows.map((row) => [row.key, row]));
+    assert.equal(byKey.ghi.entityId, "sensor.ghi");
+    assert.equal(byKey.ghi.attribute, "");
+    assert.equal(byKey.forecast_2h.attribute, "in_2h");
+  });
+
+  test("validates entity ids as non-empty domain.entity strings", () => {
+    for (const valid of ["sensor.temp", "binary_sensor.wetter_warnung", "input_boolean.x_2"]) {
+      const result = validateBindingEntityId(valid);
+      assert.equal(result.ok, true, valid);
+      assert.equal(result.error, undefined);
+    }
+    for (const invalid of ["", "   ", "sensor", "sensor.", ".foo", "Sensor.temp", "sensor.Temp", "sensor.temp-x"]) {
+      const result = validateBindingEntityId(invalid);
+      assert.equal(result.ok, false, JSON.stringify(invalid));
+      assert.ok(typeof result.error === "string" && result.error.length > 0);
+    }
+    assert.equal(validateBindingEntityId(null).ok, false);
+    assert.equal(validateBindingEntityId(42).ok, false);
+  });
+
+  test("applyBindingEdit sets, converts attributes and clears without mutating", () => {
+    const draft = {
+      name: "x",
+      entity_ids: { ghi: "sensor.ghi", temp_outdoor: "sensor.temp" },
+    };
+    const before = structuredClone(draft);
+
+    const setPlain = applyBindingEdit(draft, "wind_kmh", "  sensor.wind  ", "ignored");
+    assert.equal(setPlain.entity_ids.wind_kmh, "sensor.wind");
+    assert.equal(setPlain.entity_ids.ghi, "sensor.ghi");
+    assert.notEqual(setPlain, draft);
+    assert.notEqual(setPlain.entity_ids, draft.entity_ids);
+    assert.deepEqual(draft, before);
+
+    const setAttr = applyBindingEdit(draft, "forecast_2h", "sensor.fc", "in_2h");
+    assert.deepEqual(setAttr.entity_ids.forecast_2h, ["sensor.fc", "in_2h"]);
+
+    const setStringAttrKey = applyBindingEdit(draft, "forecast_2h", "sensor.fc", "  ");
+    assert.equal(setStringAttrKey.entity_ids.forecast_2h, "sensor.fc");
+
+    const cleared = applyBindingEdit(draft, "ghi", "", "");
+    assert.equal(Object.prototype.hasOwnProperty.call(cleared.entity_ids, "ghi"), false);
+    assert.equal(cleared.entity_ids.temp_outdoor, "sensor.temp");
+    assert.deepEqual(draft, before);
+
+    const emptyDraft = applyBindingEdit({ name: "x" }, "ghi", "sensor.ghi", "");
+    assert.deepEqual(emptyDraft.entity_ids, { ghi: "sensor.ghi" });
+    const clearedEmpty = applyBindingEdit(emptyDraft, "ghi", "");
+    assert.deepEqual(clearedEmpty.entity_ids, {});
   });
 });

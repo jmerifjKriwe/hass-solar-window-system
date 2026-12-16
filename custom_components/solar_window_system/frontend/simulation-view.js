@@ -35,16 +35,6 @@ function formatDelta(hours) {
   return `${sign}${String(rounded).replace(".", ",")}`;
 }
 
-function normalizeInterval(interval) {
-  const entry = isPlainObject(interval) ? interval : {};
-  return {
-    start: typeof entry.start === "string" ? entry.start : "",
-    end: typeof entry.end === "string" ? entry.end : "",
-    before: typeof entry.before === "string" ? entry.before : "unknown",
-    after: typeof entry.after === "string" ? entry.after : "unknown",
-  };
-}
-
 function rowsFromDiff(diff) {
   const rows = [];
   if (!isPlainObject(diff)) {
@@ -64,7 +54,7 @@ function rowsFromDiff(diff) {
         onHoursBefore,
         onHoursAfter,
         deltaHours: onHoursAfter - onHoursBefore,
-        intervals: Array.isArray(data.intervals) ? data.intervals.map(normalizeInterval) : [],
+        intervals: Array.isArray(data.intervals) ? data.intervals.map(normalizeRunInterval) : [],
         truncated: data.truncated === true,
       });
     }
@@ -551,6 +541,9 @@ export function renderSimulationResultHtml(model) {
       .map((entry) => `${escapeText(entry.label)}: ${escapeText(entry.count)}`)
       .join(" · ");
     html += `</div>`;
+  }
+  if (summary.loadSource) {
+    html += `<div class="sim-load-source">Ladequelle: ${escapeText(summary.loadSource)}</div>`;
   }
   const rows = Array.isArray(summary.rows) ? summary.rows : [];
   if (rows.length === 0) {

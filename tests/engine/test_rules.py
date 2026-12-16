@@ -281,10 +281,22 @@ def _imported_roots(path: Path) -> set[str]:
             roots.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
-            roots.add(module.split(".")[0])
-            if node.level and module:
+            if module:
                 roots.add(module.split(".")[0])
+            elif node.level:
+                # `from . import thermal` has no module; the aliases are modules.
+                roots.update(alias.name.split(".")[0] for alias in node.names)
     return roots
+
+
+def test_imported_roots_sees_relative_module_imports(tmp_path: Path) -> None:
+    source = tmp_path / "sample.py"
+    source.write_text("from . import thermal\nfrom .model import Surface\n", encoding="utf-8")
+
+    roots = _imported_roots(source)
+
+    assert "thermal" in roots
+    assert "Surface" not in roots
 
 
 def test_rules_and_engine_do_not_import_thermal_model() -> None:

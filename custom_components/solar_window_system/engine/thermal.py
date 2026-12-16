@@ -226,30 +226,41 @@ def _linear_grid(low: float, high: float, step: float) -> tuple[float, ...]:
 def _rmse_for(
     h_w_per_k: float,
     c_kwh_per_k: float,
-    samples: tuple[tuple[float, float, float, float], ...],
-    step_seconds: float,
+    samples: tuple[tuple[float, float, float, float, float], ...],
 ) -> float:
-    factor = (step_seconds / 3600.0) / (c_kwh_per_k * 1000.0)
     squared_error = 0.0
-    for temp, next_temp, outdoor, solar in samples:
+    for temp, next_temp, outdoor, solar, elapsed_seconds in samples:
+        factor = (elapsed_seconds / 3600.0) / (c_kwh_per_k * 1000.0)
         predicted = temp + (solar - h_w_per_k * (temp - outdoor)) * factor
         error = predicted - next_temp
         squared_error += error * error
     return math.sqrt(squared_error / len(samples))
 
 
+def _has_excitation(samples: tuple[tuple[float, float, float, float, float], ...]) -> bool:
+    """True when the samples can distinguish H from C at all.
+
+    With a constant indoor-outdoor difference and constant solar gain every
+    (H, C) pair predicts the same one-step delta, so the grid search would
+    report a parameter corner as "valid". Variation in either regressor is
+    what makes the two parameters identifiable.
+    """
+    indoor_outdoor = {round(temp - outdoor, 9) for temp, _, outdoor, _, _ in samples}
+    solar = {round(q_solar, 9) for _, _, _, q_solar, _ in samples}
+    return len(indoor_outdoor) > 1 or len(solar) > 1
+
+
 def _search_grid(
     h_values: tuple[float, ...],
     c_values: tuple[float, ...],
-    samples: tuple[tuple[float, float, float, float], ...],
-    step_seconds: float,
+    samples: tuple[tuple[float, float, float, float, float], ...],
 ) -> tuple[float, float, float]:
     best_h = h_values[0]
     best_c = c_values[0]
     best_rmse = math.inf
     for h in h_values:
         for c in c_values:
-            rmse = _rmse_for(h, c, samples, step_seconds)
+            rmse = _rmse_for(h, c, samples)
             if rmse < best_rmse:
                 best_h, best_c, best_rmse = h, c, rmse
     return best_h, best_c, best_rmse
@@ -260,22 +271,31 @@ def calibrate_thermal(
     outdoor_series: Series,
     solar_series: Series,
     step_seconds: int = 900,
+    *,
+    elapsed_seconds: Sequence[float | None] | None = None,
 ) -> ThermalCalibration:
     """Calibrate H and C by deterministic two-stage grid search.
 
     Method: one-step-ahead prediction for each usable sample t:
     T_pred(t+1) = T_meas(t) + (Q_solar(t) - H * (T_meas(t) - T_out(t)))
-    * (step_seconds / 3600) / (C * 1000), compared against measured T(t+1) by
-    RMSE. A sample is usable when all four values are finite. The search
+    * (dt / 3600) / (C * 1000), compared against measured T(t+1) by RMSE.
+    A sample is usable when all four values are finite and its transition is
+    valid. By default every transition uses ``step_seconds``; when
+    ``elapsed_seconds`` is given (one entry per adjacent pair, length
+    ``len(room_series) - 1``), each finite positive entry supplies that pair's
+    dt and a ``None``/non-finite/non-positive entry excludes the pair (so a
+    gap between non-adjacent samples is never paired across). The search
     minimizes RMSE over H in [30, 150] W/K and C in [1, 10] kWh/K: first a
     coarse grid (H step 10 W/K, C step 0.5 kWh/K), then a local fine grid
     around the coarse optimum (H step 1 W/K, C step 0.05 kWh/K, bounded to the
     same ranges). No randomness is involved.
 
-    The result is valid only with at least 32 usable samples and a best RMSE of
-    at most 1.5 C; otherwise the defaults H=70 W/K, C=4 kWh/K are returned with
-    rmse_c=None and valid=False. Mismatched series lengths raise ValueError;
-    non-finite or short series do not.
+    The result is valid only with at least 32 usable samples, excitation
+    (variation in the indoor-outdoor difference or in solar gain) and a best
+    RMSE of at most 1.5 C; otherwise the defaults H=70 W/K, C=4 kWh/K are
+    returned with rmse_c=None and valid=False. Mismatched series lengths or an
+    ``elapsed_seconds`` length mismatch raise ValueError; non-finite or short
+    series do not.
     """
     if not (len(room_series) == len(outdoor_series) == len(solar_series)):
         raise ValueError("room_series, outdoor_series and solar_series must have equal length")
@@ -284,12 +304,30 @@ def calibrate_thermal(
     room = tuple(float(value) for value in room_series)
     outdoor = tuple(float(value) for value in outdoor_series)
     solar = tuple(float(value) for value in solar_series)
+    if elapsed_seconds is not None and len(elapsed_seconds) != max(0, len(room) - 1):
+        raise ValueError(
+            "elapsed_seconds must have len(room_series) - 1 entries, "
+            f"got {len(elapsed_seconds)} for {len(room)} samples"
+        )
 
-    samples: list[tuple[float, float, float, float]] = []
+    samples: list[tuple[float, float, float, float, float]] = []
     for index in range(len(room) - 1):
         values = (room[index], room[index + 1], outdoor[index], solar[index])
-        if all(math.isfinite(value) for value in values):
-            samples.append(values)
+        if not all(math.isfinite(value) for value in values):
+            continue
+        if elapsed_seconds is None:
+            elapsed = step
+        else:
+            raw_elapsed = elapsed_seconds[index]
+            if raw_elapsed is None or isinstance(raw_elapsed, bool):
+                continue
+            try:
+                elapsed = float(raw_elapsed)
+            except TypeError, ValueError:
+                continue
+            if not math.isfinite(elapsed) or elapsed <= 0.0:
+                continue
+        samples.append((values[0], values[1], values[2], values[3], elapsed))
 
     n_samples = len(samples)
     if n_samples < MIN_CALIBRATION_SAMPLES:
@@ -302,9 +340,17 @@ def calibrate_thermal(
         )
 
     sample_tuple = tuple(samples)
+    if not _has_excitation(sample_tuple):
+        return ThermalCalibration(
+            h_w_per_k=DEFAULT_H_W_PER_K,
+            c_kwh_per_k=DEFAULT_C_KWH_PER_K,
+            rmse_c=None,
+            valid=False,
+            n_samples=n_samples,
+        )
     coarse_h = _linear_grid(CALIBRATION_H_MIN, CALIBRATION_H_MAX, CALIBRATION_H_COARSE_STEP)
     coarse_c = _linear_grid(CALIBRATION_C_MIN, CALIBRATION_C_MAX, CALIBRATION_C_COARSE_STEP)
-    coarse_best_h, coarse_best_c, _ = _search_grid(coarse_h, coarse_c, sample_tuple, step)
+    coarse_best_h, coarse_best_c, _ = _search_grid(coarse_h, coarse_c, sample_tuple)
 
     refine_h_low = max(CALIBRATION_H_MIN, coarse_best_h - CALIBRATION_H_COARSE_STEP)
     refine_h_high = min(CALIBRATION_H_MAX, coarse_best_h + CALIBRATION_H_COARSE_STEP)
@@ -312,7 +358,7 @@ def calibrate_thermal(
     refine_c_high = min(CALIBRATION_C_MAX, coarse_best_c + CALIBRATION_C_COARSE_STEP)
     refine_h = _linear_grid(refine_h_low, refine_h_high, CALIBRATION_H_FINE_STEP)
     refine_c = _linear_grid(refine_c_low, refine_c_high, CALIBRATION_C_FINE_STEP)
-    best_h, best_c, best_rmse = _search_grid(refine_h, refine_c, sample_tuple, step)
+    best_h, best_c, best_rmse = _search_grid(refine_h, refine_c, sample_tuple)
 
     if best_rmse <= MAX_CALIBRATION_RMSE_C:
         return ThermalCalibration(

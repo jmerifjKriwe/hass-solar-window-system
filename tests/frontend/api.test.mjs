@@ -2,6 +2,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  CALIBRATE_THERMAL_TYPE,
   createApi,
   GET_STATE_TYPE,
   mergeImportDraft,
@@ -106,6 +107,61 @@ describe("polling", () => {
       assert.equal(timers.callback, null);
       await flushMicrotasks();
       assert.equal(calls, 3);
+    } finally {
+      api.stopPolling();
+      timers.restore();
+    }
+  });
+
+  test("a response from a stopped poll is ignored", async () => {
+    const timers = installFakeInterval();
+    let resolveFirst;
+    const states = [];
+    const api = createApi(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    try {
+      api.startPolling("entry-1", (s) => states.push(s), { intervalMs: 10 });
+      await flushMicrotasks();
+      api.stopPolling();
+      resolveFirst({ revision: 1 });
+      await flushMicrotasks();
+      assert.deepEqual(states, []);
+    } finally {
+      api.stopPolling();
+      timers.restore();
+    }
+  });
+
+  test("an old in-flight response does not clear the restarted poll", async () => {
+    const timers = installFakeInterval();
+    const resolvers = [];
+    const states = [];
+    const api = createApi(
+      () =>
+        new Promise((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+    try {
+      api.startPolling("entry-1", (s) => states.push(s), { intervalMs: 10 });
+      await flushMicrotasks();
+      api.stopPolling();
+      api.startPolling("entry-1", (s) => states.push(s), { intervalMs: 10 });
+      await flushMicrotasks();
+      // Old fetch resolves first: ignored, and the new poll's in-flight
+      // flag must stay set (no second tick while its fetch is pending).
+      resolvers[0]({ revision: 1 });
+      await flushMicrotasks();
+      assert.deepEqual(states, []);
+      timers.tick();
+      assert.equal(resolvers.length, 2);
+      resolvers[1]({ revision: 2 });
+      await flushMicrotasks();
+      assert.deepEqual(states, [{ revision: 2 }]);
     } finally {
       api.stopPolling();
       timers.restore();
@@ -264,6 +320,20 @@ describe("createApi draft commands", () => {
   test("cancelSimulation sends cancel_simulation with entry and job ids", async () => {
     assert.deepEqual(await capture((a) => a.cancelSimulation("e1", "job-9")), [
       { type: "solar_window_system/cancel_simulation", entry_id: "e1", job_id: "job-9" },
+    ]);
+  });
+  test("calibrateThermal sends window_id and optional days", async () => {
+    assert.equal(CALIBRATE_THERMAL_TYPE, "solar_window_system/calibrate_thermal");
+    assert.deepEqual(await capture((a) => a.calibrateThermal("e1", "w1", 14)), [
+      {
+        type: "solar_window_system/calibrate_thermal",
+        entry_id: "e1",
+        window_id: "w1",
+        days: 14,
+      },
+    ]);
+    assert.deepEqual(await capture((a) => a.calibrateThermal("e1", "w1")), [
+      { type: "solar_window_system/calibrate_thermal", entry_id: "e1", window_id: "w1" },
     ]);
   });
 });

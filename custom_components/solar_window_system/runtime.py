@@ -152,6 +152,7 @@ class DecisionRuntime:
         if decision not in (Decision.ON, Decision.OFF):
             raise ValueError(f"restore decision must be ON or OFF, got {decision!r}")
         key = (window_id, kind)
+        self._require_expected(key)
         rules = dict(self._state.rules)
         rules[key] = RuleState(
             confirmed=decision,
@@ -172,7 +173,19 @@ class DecisionRuntime:
         """Satisfy one barrier key without setting a confirmed decision."""
         self._mark_restored((window_id, kind))
 
+    def _require_expected(self, key: tuple[str, RuleKind]) -> None:
+        """Reject restore/barrier keys outside the current window x rule set.
+
+        A stale entity restoring a removed window would otherwise silently
+        extend the barrier set and the engine state beyond the live config.
+        """
+        if key not in self._expected:
+            raise ValueError(
+                f"restore key {key!r} is not part of the current config's window x rule set"
+            )
+
     def _mark_restored(self, key: tuple[str, RuleKind]) -> None:
+        self._require_expected(key)
         self._restored.add(key)
         if self._expected <= self._restored:
             self._restore_event.set()
