@@ -123,6 +123,19 @@ def _entry_not_found(entry_id: str) -> dict[str, Any]:
     return {"error": "entry_not_found", "entry_id": entry_id}
 
 
+def _parsed_layer_metadata(parsed: ParsedConfig) -> dict[str, Any]:
+    """Derived layered metadata of a parsed draft (no second resolver).
+
+    Reuses the origins/effective_indoor/indoor_origins already computed by
+    parse_entry_data so draft responses match get_config exactly.
+    """
+    return {
+        "origins": copy.deepcopy(parsed.origins),
+        "effective_indoor": dict(parsed.effective_indoor),
+        "indoor_origins": dict(parsed.indoor_origins),
+    }
+
+
 def _json_number(value: Any) -> Any:
     """Finite JSON-safe number/bool passthrough; anything else becomes None."""
     if value is None or isinstance(value, bool):
@@ -276,6 +289,11 @@ async def handle_get_config(
             "entry_id": entry_id,
             "revision": runtime.config_revision,
             "config": entry_data(parsed.name, parsed, include_revision=False),
+            "defaults": copy.deepcopy(parsed.defaults),
+            "rooms": [room.to_dict() for room in parsed.rooms],
+            "origins": copy.deepcopy(parsed.origins),
+            "effective_indoor": dict(parsed.effective_indoor),
+            "indoor_origins": dict(parsed.indoor_origins),
             "draft": copy.deepcopy(draft) if draft is not None else None,
         },
     )
@@ -310,7 +328,14 @@ async def handle_save_draft(
         parsed_draft.name, parsed_draft, include_revision=False
     )
     runtime: DecisionRuntime = store["runtime"]
-    connection.send_result(msg["id"], {"saved": True, "revision": runtime.config_revision})
+    connection.send_result(
+        msg["id"],
+        {
+            "saved": True,
+            "revision": runtime.config_revision,
+            **_parsed_layer_metadata(parsed_draft),
+        },
+    )
 
 
 @require_admin
@@ -384,6 +409,7 @@ async def handle_preview_current(
             "entry_id": entry_id,
             "taken_at": result.evaluated_at.isoformat(),
             "result": serialize_step_result(result),
+            **_parsed_layer_metadata(parsed_draft),
         },
     )
 
@@ -472,14 +498,7 @@ async def handle_apply_draft(
         w.window_id for w in runtime.config.windows
     }
     new_revision = current_revision + 1
-    new_parsed = ParsedConfig(
-        engine_config=parsed_draft.engine_config,
-        snapshot_config=parsed_draft.snapshot_config,
-        thermal=parsed_draft.thermal,
-        revision=new_revision,
-        name=parsed_draft.name,
-        elevation_m=parsed_draft.elevation_m,
-    )
+    new_parsed = _dc_replace(parsed_draft, revision=new_revision)
     new_data = entry_data(new_parsed.name, new_parsed)
 
     try:

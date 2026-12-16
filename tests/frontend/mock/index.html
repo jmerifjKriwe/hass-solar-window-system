@@ -26,13 +26,15 @@
   <button type="button" data-scene="empty">Leere Fensterliste</button>
   <button type="button" data-scene="draft">Entwurf-Szene</button>
   <button type="button" data-scene="first">Erst-Import (0 Fenster)</button>
+  <button type="button" data-scene="rooms">Räume / Herkunft</button>
+  <button type="button" data-scene="window-origins">Fenster w1 / Herkunft</button>
 </div>
 <button type="button" id="error-toggle">Backend-Fehler (get_state) simulieren</button>
 <p>Letzte Transport-Nachricht: <code id="last-msg">(noch keine)</code></p>
 <div id="panel-host"></div>
 
 <script type="module">
-import "../../../custom_components/solar_window_system/frontend/panel.js?v=mock-6";
+import "../../../custom_components/solar_window_system/frontend/panel.js?v=mock-7";
 
 const LOAD_W1 = { beam_wm2: 640.0, diffuse_wm2: 90.0, total_wm2: 730.0, total_w: 876.0, visible: true, shading_factor: 0.0, effective_area_m2: 1.2 };
 
@@ -104,20 +106,34 @@ const FIXTURES = {
 };
 FIXTURES.draft = FIXTURES.normal;
 FIXTURES.first = structuredClone(FIXTURES.empty);
+FIXTURES.rooms = FIXTURES.normal;
+FIXTURES["window-origins"] = FIXTURES.normal;
 
-function mockWindow(window_id, name, azimuth_deg) {
-  return {
+const LAYERED_FIELDS = [
+  "schwelle_poa_an", "schwelle_poa_diffus", "schwelle_poa_c",
+  "temp_innen_a", "temp_innen_b", "temp_innen_c",
+  "temp_aussen_a", "temp_aussen_b", "temp_aussen_c", "temp_prognose_c",
+];
+
+function mockWindow(window_id, name, azimuth_deg, room_id, layered = {}) {
+  const win = {
     window_id, name,
     geometry: {
       window_id, azimuth_deg, tilt_deg: 90.0,
       width_m: 1.8, height_m: 1.4, frame_width_m: 0.125,
       shade_depth_m: 0.6, shade_offset_m: 0.1,
     },
-    schwelle_poa_an: 300.0, schwelle_poa_diffus: 1000.0, schwelle_poa_c: 1000.0,
-    temp_innen_a: 22.0, temp_innen_b: 26.0, temp_innen_c: 26.0,
-    temp_aussen_a: 30.0, temp_aussen_b: 35.0, temp_aussen_c: 35.0,
-    temp_prognose_c: 35.0, schutzraum: false, start_hour: null,
+    schutzraum: false, start_hour: null,
   };
+  if (room_id) {
+    win.room_id = room_id;
+  }
+  // Layered fields are optional in the entry schema; omitted fields inherit
+  // from the room overrides or the top-level defaults.
+  for (const [field, value] of Object.entries(layered)) {
+    win[field] = value;
+  }
+  return win;
 }
 
 function initialActiveConfig() {
@@ -125,11 +141,120 @@ function initialActiveConfig() {
     name: "Solar Window System",
     site: { latitude_deg: 50.29123, longitude_deg: 8.87123, elevation_m: 123.0, timezone_name: "Europe/Berlin" },
     engine: { preset_factor: 1.0, sensitivity: 1.0 },
+    defaults: {
+      schwelle_poa_an: 300.0, schwelle_poa_diffus: 1000.0, schwelle_poa_c: 1000.0,
+      temp_innen_a: 22.0, temp_innen_b: 26.0, temp_innen_c: 26.0,
+      temp_aussen_a: 30.0, temp_aussen_b: 35.0, temp_aussen_c: 35.0,
+      temp_prognose_c: 35.0,
+      indoor_entity_id: "sensor.indoor_global",
+    },
+    rooms: [
+      {
+        id: "wohnzimmer", name: "Wohnzimmer",
+        indoor_entity_id: "sensor.temperaturwohnzimmer_temperature",
+        overrides: { schwelle_poa_an: 320.0, temp_innen_b: 25.0 },
+      },
+      {
+        id: "kueche", name: "Küche",
+        indoor_entity_id: null,
+        overrides: { temp_innen_a: 23.0 },
+      },
+    ],
     entity_ids: { ghi: "sensor.weather_station_solar_radiation" },
-    indoor_entity_ids: { w1: "sensor.indoor_w1", w2: "sensor.indoor_w2" },
+    // w1 inherits the room indoor binding, w2 inherits the global binding.
+    indoor_entity_ids: {},
     thermal: {},
-    windows: [mockWindow("w1", "Wohnzimmer Süd", 180.0), mockWindow("w2", "Küche West", 270.0)],
+    windows: [
+      mockWindow("w1", "Wohnzimmer Süd", 180.0, "wohnzimmer", {
+        // mixed origins: window (schwelle_poa_an, temp_innen_c),
+        // room (temp_innen_b via wohnzimmer override), default (the rest).
+        schwelle_poa_an: 310.0,
+        temp_innen_c: 27.0,
+      }),
+      mockWindow("w2", "Küche West", 270.0, "kueche", {}),
+    ],
   };
+}
+
+function configCollections(config) {
+  const raw = config && typeof config === "object" ? config : {};
+  return {
+    defaults: raw.defaults && typeof raw.defaults === "object" ? raw.defaults : {},
+    rooms: Array.isArray(raw.rooms) ? raw.rooms : [],
+    windows: Array.isArray(raw.windows) ? raw.windows : [],
+    indoorEntityIds:
+      raw.indoor_entity_ids && typeof raw.indoor_entity_ids === "object"
+        ? raw.indoor_entity_ids
+        : {},
+  };
+}
+
+// Derive get_config metadata (origins, effective indoor) from the fixture
+// entry data exactly like the backend's ParsedConfig does.
+function deriveConfigMeta(config) {
+  const { defaults, rooms, windows, indoorEntityIds } = configCollections(config);
+  const roomById = new Map(rooms.map((room) => [room?.id, room]));
+  const origins = {};
+  const effectiveIndoor = {};
+  const indoorOrigins = {};
+  for (const win of windows) {
+    if (!win?.window_id) {
+      continue;
+    }
+    const room = win.room_id ? roomById.get(win.room_id) : null;
+    const overrides =
+      room?.overrides && typeof room.overrides === "object" ? room.overrides : {};
+    origins[win.window_id] = {};
+    for (const field of LAYERED_FIELDS) {
+      if (Object.prototype.hasOwnProperty.call(win, field)) {
+        origins[win.window_id][field] = "window";
+      } else if (Object.prototype.hasOwnProperty.call(overrides, field)) {
+        origins[win.window_id][field] = "room";
+      } else {
+        origins[win.window_id][field] = "default";
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(indoorEntityIds, win.window_id) &&
+        indoorEntityIds[win.window_id]) {
+      effectiveIndoor[win.window_id] = indoorEntityIds[win.window_id];
+      indoorOrigins[win.window_id] = "window";
+    } else if (room?.indoor_entity_id) {
+      effectiveIndoor[win.window_id] = room.indoor_entity_id;
+      indoorOrigins[win.window_id] = "room";
+    } else if (defaults.indoor_entity_id) {
+      effectiveIndoor[win.window_id] = defaults.indoor_entity_id;
+      indoorOrigins[win.window_id] = "default";
+    } else {
+      effectiveIndoor[win.window_id] = null;
+      indoorOrigins[win.window_id] = null;
+    }
+  }
+  return { defaults, rooms, origins, effectiveIndoor, indoorOrigins };
+}
+
+function layerResponseMeta(config) {
+  const meta = deriveConfigMeta(config);
+  return {
+    origins: structuredClone(meta.origins),
+    effective_indoor: structuredClone(meta.effectiveIndoor),
+    indoor_origins: structuredClone(meta.indoorOrigins),
+  };
+}
+
+function effectiveField(config, windowId, field) {
+  const { defaults, rooms, windows } = configCollections(config);
+  const win = windows.find((entry) => entry?.window_id === windowId) ?? null;
+  if (win && Object.prototype.hasOwnProperty.call(win, field)) {
+    return win[field];
+  }
+  const room = win?.room_id ? rooms.find((entry) => entry?.id === win.room_id) : null;
+  if (room?.overrides && Object.prototype.hasOwnProperty.call(room.overrides, field)) {
+    return room.overrides[field];
+  }
+  if (Object.prototype.hasOwnProperty.call(defaults, field)) {
+    return defaults[field];
+  }
+  return null;
 }
 
 // In-memory fixture backend: stands in for websocket_api.py responses.
@@ -155,6 +280,8 @@ function resetBackend(scene) {
   if (scene === "first") {
     // Fresh config-flow entry: no windows yet (revision 0).
     backend.active.windows = [];
+    delete backend.active.defaults;
+    backend.active.rooms = [];
     backend.active.indoor_entity_ids = {};
     backend.revision = 0;
   }
@@ -173,12 +300,14 @@ function dayChart(msg) {
     return { error: "unknown_window", window_id: msg.window_id };
   }
   const isDraft = msg.config_source === "draft";
-  const draftWin = isDraft ? windowOf(backend.draft ?? backend.active, msg.window_id) : null;
+  const draftConfig = backend.draft ?? backend.active;
+  const draftWin = isDraft ? windowOf(draftConfig, msg.window_id) : null;
+  const activeThreshold = effectiveField(backend.active, msg.window_id, "schwelle_poa_an") ?? 300.0;
   const pad = (n) => String(n).padStart(2, "0");
   const points = DAY_HOURS.map((hour, i) => {
     const beam = DAY_BEAM[i];
     const diffuse = beam === null ? null : 80.0;
-    const decision = beam === null ? "unknown" : beam >= activeWin.schwelle_poa_an ? "on" : "off";
+    const decision = beam === null ? "unknown" : beam >= activeThreshold ? "on" : "off";
     const point = {
       t: `${msg.day}T${pad(hour)}:00:00+02:00`,
       ghi: beam === null ? null : beam + 80.0,
@@ -192,8 +321,9 @@ function dayChart(msg) {
       unknown: decision === "unknown",
     };
     if (isDraft) {
-      const draftDecision =
-        beam === null ? "unknown" : beam >= (draftWin?.schwelle_poa_an ?? 300.0) ? "on" : "off";
+      const draftThreshold =
+        effectiveField(draftConfig, msg.window_id, "schwelle_poa_an") ?? activeThreshold;
+      const draftDecision = beam === null ? "unknown" : beam >= draftThreshold ? "on" : "off";
       point.draft_decision = draftDecision;
       point.draft_changed = draftDecision !== decision;
     }
@@ -207,14 +337,18 @@ function dayChart(msg) {
     not_live_equivalent: true,
     resolution_limited: false,
     points,
-    thresholds: { direct: activeWin.schwelle_poa_an, diffus: activeWin.schwelle_poa_diffus, c: activeWin.schwelle_poa_c },
+    thresholds: {
+      direct: activeThreshold,
+      diffus: effectiveField(backend.active, msg.window_id, "schwelle_poa_diffus") ?? 1000.0,
+      c: effectiveField(backend.active, msg.window_id, "schwelle_poa_c") ?? 1000.0,
+    },
     sun: { elevation_deg: 38.5, azimuth_deg: 205.2 },
   };
   if (isDraft) {
     result.draft_thresholds = {
-      direct: draftWin?.schwelle_poa_an ?? activeWin.schwelle_poa_an,
-      diffus: draftWin?.schwelle_poa_diffus ?? 1000.0,
-      c: draftWin?.schwelle_poa_c ?? 1000.0,
+      direct: effectiveField(draftConfig, msg.window_id, "schwelle_poa_an") ?? activeThreshold,
+      diffus: effectiveField(draftConfig, msg.window_id, "schwelle_poa_diffus") ?? 1000.0,
+      c: effectiveField(draftConfig, msg.window_id, "schwelle_poa_c") ?? 1000.0,
     };
   }
   return result;
@@ -222,12 +356,12 @@ function dayChart(msg) {
 
 function previewCurrent(msg) {
   const draft = msg.draft ?? backend.draft ?? backend.active;
-  const win = windowOf(draft, "w1");
-  const threshold = win?.schwelle_poa_an ?? 300.0;
+  const threshold = effectiveField(draft, "w1", "schwelle_poa_an") ?? 300.0;
   const decision = 730.0 >= threshold ? "on" : "off";
   return {
     entry_id: msg.entry_id,
     taken_at: "2026-06-01T10:00:00+02:00",
+    ...layerResponseMeta(draft),
     result: {
       taken_at: "2026-06-01T10:00:00+02:00",
       policy: "live",
@@ -407,17 +541,25 @@ const fakeHass = {
           state.sun = { elevation_deg: 38.5, azimuth_deg: 205.2 };
           return Promise.resolve(state);
         }
-        case "solar_window_system/get_config":
+        case "solar_window_system/get_config": {
+          const meta = deriveConfigMeta(backend.active);
           return Promise.resolve({
             entry_id: "mock_entry",
             revision: backend.revision,
             config: { ...structuredClone(backend.active), revision: backend.revision },
+            defaults: structuredClone(meta.defaults),
+            rooms: structuredClone(meta.rooms),
+            origins: structuredClone(meta.origins),
+            effective_indoor: structuredClone(meta.effectiveIndoor),
+            indoor_origins: structuredClone(meta.indoorOrigins),
             draft: backend.draft ? structuredClone(backend.draft) : null,
           });
+        }
         case "solar_window_system/save_draft": {
+          const meta = layerResponseMeta(msg.draft);
           backend.draft = structuredClone(msg.draft);
           delete backend.draft.revision;
-          return Promise.resolve({ saved: true, revision: backend.revision });
+          return Promise.resolve({ saved: true, revision: backend.revision, ...meta });
         }
         case "solar_window_system/discard_draft": {
           const existed = backend.draft !== null;
@@ -487,6 +629,28 @@ document.getElementById("scene-bar").addEventListener("click", (event) => {
   panel.remove();
   host.appendChild(panel);
   panel.hass = fakeHass;
+  if (currentScene === "rooms" || currentScene === "window-origins") {
+    // "rooms" opens the room editor for "Wohnzimmer"; "window-origins" opens
+    // window w1 whose layered fields mix Fenster/Raum/Global origins. Retry
+    // until the first render has produced the button.
+    const selector =
+      currentScene === "rooms"
+        ? '[data-edit-room="wohnzimmer"]'
+        : '[data-edit-window="w1"]';
+    let attempts = 0;
+    const openEditor = () => {
+      attempts += 1;
+      const button = panel.shadowRoot?.querySelector(selector);
+      if (button) {
+        button.click();
+        return;
+      }
+      if (attempts < 30) {
+        setTimeout(openEditor, 100);
+      }
+    };
+    setTimeout(openEditor, 100);
+  }
 });
 </script>
 </body>

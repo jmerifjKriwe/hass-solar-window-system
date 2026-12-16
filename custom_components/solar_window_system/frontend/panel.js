@@ -38,6 +38,7 @@ function loadDeps() {
       import(versioned("rule-diagram.js")),
       import(versioned("day-chart.js")),
       import(versioned("simulation-view.js")),
+      import(versioned("rooms-view.js")),
       import(versioned("styles.js")),
     ]).then(
       ([
@@ -48,6 +49,7 @@ function loadDeps() {
         ruleDiagram,
         dayChart,
         simulationView,
+        roomsView,
         styles,
       ]) => ({
         createApi: api.createApi,
@@ -76,6 +78,14 @@ function loadDeps() {
         buildSimulationRequest: simulationView.buildSimulationRequest,
         summarizeSimulationResult: simulationView.summarizeSimulationResult,
         renderSimulationResultHtml: simulationView.renderSimulationResultHtml,
+        LAYERED_FIELDS: roomsView.LAYERED_FIELDS,
+        ORIGIN_LABELS: roomsView.ORIGIN_LABELS,
+        buildRoomRows: roomsView.buildRoomRows,
+        buildLayeredFieldRows: roomsView.buildLayeredFieldRows,
+        buildIndoorLevels: roomsView.buildIndoorLevels,
+        resolveWindowOriginState: roomsView.resolveWindowOriginState,
+        resolveIndoorLevelState: roomsView.resolveIndoorLevelState,
+        deriveOriginsForWindow: roomsView.deriveOriginsForWindow,
         PANEL_CSS: styles.PANEL_CSS,
       }),
     );
@@ -125,11 +135,14 @@ class SolarWindowSystemPanel extends HTMLElement {
     this._dayCharts = {};
     this._dayChartErrors = {};
     this._editing = null;
+    this._settingsEdit = null;
     this._firstImport = null;
     this._highlightField = null;
     this._focusField = null;
     this._debounceTimer = null;
+    this._settingsDebounceTimer = null;
     this._editSeq = 0;
+    this._settingsSeq = 0;
     this._simulation = {
       source: "recorder",
       configSource: "active",
@@ -181,6 +194,10 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (this._debounceTimer !== null) {
       clearTimeout(this._debounceTimer);
       this._debounceTimer = null;
+    }
+    if (this._settingsDebounceTimer !== null) {
+      clearTimeout(this._settingsDebounceTimer);
+      this._settingsDebounceTimer = null;
     }
   }
 
@@ -323,6 +340,30 @@ class SolarWindowSystemPanel extends HTMLElement {
       void this._openEditor(target.getAttribute("data-edit-window"));
       return;
     }
+    if (target.hasAttribute("data-settings-edit")) {
+      void this._openSettingsEditor();
+      return;
+    }
+    if (target.hasAttribute("data-edit-room")) {
+      void this._openRoomEditor(target.getAttribute("data-edit-room"));
+      return;
+    }
+    if (target.hasAttribute("data-add-room")) {
+      void this._addRoom();
+      return;
+    }
+    if (target.hasAttribute("data-settings-apply")) {
+      void this._applySettingsDraft();
+      return;
+    }
+    if (target.hasAttribute("data-settings-discard")) {
+      void this._discardSettingsDraft();
+      return;
+    }
+    if (target.hasAttribute("data-settings-reload-config")) {
+      void this._reloadSettingsConfig();
+      return;
+    }
     if (target.hasAttribute("data-day-window")) {
       void this._toggleDayChart(target.getAttribute("data-day-window"));
       return;
@@ -412,6 +453,39 @@ class SolarWindowSystemPanel extends HTMLElement {
       }
       return;
     }
+    const defaultField = event.target?.closest?.("input[data-default-field]");
+    if (defaultField) {
+      void this._onDefaultInputValue(
+        defaultField.getAttribute("data-default-field"),
+        defaultField.value,
+      );
+      return;
+    }
+    const globalIndoor = event.target?.closest?.("input[data-global-indoor]");
+    if (globalIndoor) {
+      void this._onGlobalIndoorInput(globalIndoor.value);
+      return;
+    }
+    const roomField = event.target?.closest?.("input[data-room-field]");
+    if (roomField && this._settingsEdit) {
+      this._onRoomFieldInput(roomField.getAttribute("data-room-field"), roomField.value);
+      return;
+    }
+    const roomOverride = event.target?.closest?.("input[data-room-override]");
+    if (roomOverride && this._settingsEdit) {
+      this._onRoomOverrideInput(roomOverride);
+      return;
+    }
+    const windowOverride = event.target?.closest?.("input[data-window-override]");
+    if (windowOverride && this._editing) {
+      this._onWindowOverrideInput(windowOverride);
+      return;
+    }
+    const windowIndoor = event.target?.closest?.("input[data-window-indoor]");
+    if (windowIndoor && this._editing) {
+      this._onWindowIndoorInput(windowIndoor.value);
+      return;
+    }
     const input = event.target?.closest?.("input[data-edit-field]");
     if (!input || !this._editing) {
       return;
@@ -433,6 +507,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       return;
     }
     deps.setWindowFieldValue(draftWindow, field, value);
+    this._markWindowDraftEdited(this._editing);
     this._editing.error = null;
     this._scheduleRefresh();
   }
@@ -453,6 +528,20 @@ class SolarWindowSystemPanel extends HTMLElement {
   }
 
   _onFocusIn(event) {
+    const overrideInput = event.target?.closest?.("input[data-window-override]");
+    if (overrideInput && this._editing) {
+      const field = overrideInput.getAttribute("data-window-override");
+      const descriptor = this._deps.LAYERED_FIELDS.find((f) => f.field === field);
+      if (!descriptor) {
+        return;
+      }
+      if (this._highlightField !== descriptor.highlight) {
+        this._highlightField = descriptor.highlight;
+        this._focusField = null;
+        this._render();
+      }
+      return;
+    }
     const input = event.target?.closest?.("input[data-edit-field]");
     if (!input || !this._editing) {
       return;
@@ -479,6 +568,514 @@ class SolarWindowSystemPanel extends HTMLElement {
     }, 400);
   }
 
+
+  _layerMetaFromResponse(response) {
+    if (!response || typeof response !== "object") {
+      return null;
+    }
+    const origins =
+      response.origins && typeof response.origins === "object" ? response.origins : null;
+    const effectiveIndoor =
+      response.effective_indoor && typeof response.effective_indoor === "object"
+        ? response.effective_indoor
+        : null;
+    const indoorOrigins =
+      response.indoor_origins && typeof response.indoor_origins === "object"
+        ? response.indoor_origins
+        : null;
+    if (!origins && !effectiveIndoor && !indoorOrigins) {
+      return null;
+    }
+    return {
+      origins: origins ? clonePlain(origins) : null,
+      effective_indoor: effectiveIndoor ? clonePlain(effectiveIndoor) : null,
+      indoor_origins: indoorOrigins ? clonePlain(indoorOrigins) : null,
+      source: "backend",
+    };
+  }
+
+  _activeLayerMeta() {
+    if (!this._configData) {
+      return null;
+    }
+    const meta = this._layerMetaFromResponse({
+      origins: this._configData.origins,
+      effective_indoor: this._configData.effective_indoor,
+      indoor_origins: this._configData.indoor_origins,
+    });
+    return meta;
+  }
+
+  _applyLayerMeta(edit, response) {
+    if (!edit) {
+      return false;
+    }
+    const meta = this._layerMetaFromResponse(response);
+    if (!meta) {
+      return false;
+    }
+    edit.layerMeta = {
+      origins: meta.origins ?? edit.layerMeta?.origins ?? null,
+      effective_indoor:
+        meta.effective_indoor ?? edit.layerMeta?.effective_indoor ?? null,
+      indoor_origins: meta.indoor_origins ?? edit.layerMeta?.indoor_origins ?? null,
+      source: "backend",
+    };
+    return true;
+  }
+
+  _rememberDraft(payload, response) {
+    if (this._configData && payload && typeof payload === "object") {
+      this._configData.draft = clonePlain(payload);
+      this._configData.draftMeta = this._layerMetaFromResponse(response);
+    }
+  }
+
+  _revertUnresolvedDefaults(edit, message) {
+    if (!edit?.pendingDefaultReverts || typeof edit.pendingDefaultReverts !== "object") {
+      return;
+    }
+    const pending = Object.entries(edit.pendingDefaultReverts);
+    if (pending.length === 0) {
+      return;
+    }
+    const text = String(message ?? "");
+    const defaults =
+      edit.draftConfig?.defaults &&
+      typeof edit.draftConfig.defaults === "object" &&
+      !Array.isArray(edit.draftConfig.defaults)
+        ? edit.draftConfig.defaults
+        : null;
+    if (!defaults) {
+      return;
+    }
+    // The backend parser fails fast on the first unresolvable layered
+    // field, so one message may name only one of several deleted defaults.
+    // Once an unresolved-default error touches any pending deletion, restore
+    // every pending default in the same pass so the draft is valid again.
+    const mentionsPending = pending.some(([field]) => text.includes(field));
+    const unresolvedDefault = /missing and no room\/default provides it/i.test(text);
+    if (!mentionsPending && !unresolvedDefault) {
+      return;
+    }
+    for (const [field, previous] of pending) {
+      defaults[field] = previous;
+      delete edit.pendingDefaultReverts[field];
+    }
+  }
+
+  _markWindowDraftEdited(edit) {
+    if (edit) {
+      edit.layerMeta = null;
+    }
+    this._editSeq += 1;
+  }
+
+  _markSettingsDraftEdited(edit) {
+    if (edit) {
+      edit.layerMeta = null;
+    }
+    this._settingsSeq += 1;
+  }
+
+  _sameWindowPayload(edit, payload) {
+    if (!edit || this._editing !== edit) {
+      return false;
+    }
+    return JSON.stringify(this._draftPayload()) === JSON.stringify(payload);
+  }
+
+  _sameSettingsPayload(edit, payload) {
+    if (!edit || this._settingsEdit !== edit) {
+      return false;
+    }
+    const current = clonePlain(edit.draftConfig) ?? {};
+    delete current.revision;
+    return JSON.stringify(current) === JSON.stringify(payload);
+  }
+
+  _selectedRoom(edit) {
+    const rooms = edit?.draftConfig?.rooms;
+    if (!Array.isArray(rooms)) {
+      return null;
+    }
+    return rooms.find((room) => room?.id === edit.selectedRoomId) ?? null;
+  }
+
+  _nextRoomId(draftConfig) {
+    const rooms = Array.isArray(draftConfig?.rooms) ? draftConfig.rooms : [];
+    const used = new Set(rooms.map((room) => room?.id).filter((id) => typeof id === "string"));
+    for (let index = 1; index < 1000; index += 1) {
+      const candidate = `raum-${index}`;
+      if (!used.has(candidate)) {
+        return candidate;
+      }
+    }
+    return `raum-${Date.now()}`;
+  }
+
+  async _ensureSettingsEdit() {
+    if (this._settingsEdit) {
+      return this._settingsEdit;
+    }
+    if (!this._api || !this._entryId) {
+      return null;
+    }
+    if (this._editing) {
+      const flushed = await this._flushWindowEditor();
+      if (!flushed) {
+        return null;
+      }
+      this._editing = null;
+    }
+    if (!this._configData) {
+      await this._loadConfig(this._entryId);
+    }
+    const hasDraft =
+      this._configData?.draft !== null && this._configData?.draft !== undefined;
+    const base = hasDraft ? this._configData.draft : this._configData?.config;
+    if (!base) {
+      return null;
+    }
+    if (this._debounceTimer !== null) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
+    this._settingsEdit = {
+      draftConfig: clonePlain(base),
+      baseKind: hasDraft ? "draft" : "active",
+      layerMeta: hasDraft
+        ? (this._configData?.draftMeta ?? null)
+        : this._activeLayerMeta(),
+      pendingDefaultReverts: {},
+      baseRevision:
+        typeof this._configRevision === "number"
+          ? this._configRevision
+          : (this._state?.revision ?? 0),
+      selectedRoomId: null,
+      preview: null,
+      error: null,
+      notice: null,
+      conflictRevision: null,
+      reloadRequired: false,
+    };
+    this._highlightField = null;
+    this._focusField = null;
+    return this._settingsEdit;
+  }
+
+  async _onGlobalIndoorInput(value) {
+    const hadEdit = !!this._settingsEdit;
+    const edit = await this._ensureSettingsEdit();
+    if (!edit) {
+      return;
+    }
+    const defaults =
+      edit.draftConfig.defaults &&
+      typeof edit.draftConfig.defaults === "object" &&
+      !Array.isArray(edit.draftConfig.defaults)
+        ? edit.draftConfig.defaults
+        : {};
+    const trimmed = String(value ?? "").trim();
+    if (trimmed === "") {
+      delete defaults.indoor_entity_id;
+    } else {
+      defaults.indoor_entity_id = trimmed;
+    }
+    edit.draftConfig.defaults = defaults;
+    this._markSettingsDraftEdited(edit);
+    const hadError = !!edit.error;
+    edit.error = null;
+    if (!hadEdit || hadError) {
+      this._render();
+    }
+    this._scheduleSettingsRefresh();
+  }
+
+  async _onDefaultInputValue(field, value) {
+    const hadEdit = !!this._settingsEdit;
+    const edit = await this._ensureSettingsEdit();
+    if (!edit) {
+      return;
+    }
+    const descriptor = this._deps.LAYERED_FIELDS.find((entry) => entry.field === field);
+    if (!descriptor) {
+      return;
+    }
+    const defaults =
+      edit.draftConfig.defaults &&
+      typeof edit.draftConfig.defaults === "object" &&
+      !Array.isArray(edit.draftConfig.defaults)
+        ? edit.draftConfig.defaults
+        : {};
+    if (
+      !edit.pendingDefaultReverts ||
+      typeof edit.pendingDefaultReverts !== "object" ||
+      Array.isArray(edit.pendingDefaultReverts)
+    ) {
+      edit.pendingDefaultReverts = {};
+    }
+    const raw = String(value ?? "").trim();
+    if (raw === "") {
+      if (Object.prototype.hasOwnProperty.call(defaults, field)) {
+        edit.pendingDefaultReverts[field] = defaults[field];
+        delete defaults[field];
+      }
+      edit.draftConfig.defaults = defaults;
+      this._markSettingsDraftEdited(edit);
+      const hadError = !!edit.error;
+      edit.error = null;
+      if (!hadEdit || hadError) {
+        this._render();
+      }
+      this._scheduleSettingsRefresh();
+      return;
+    }
+    const numeric = Number(raw);
+    if (!Number.isFinite(numeric)) {
+      edit.error = `Ungültiger Wert für „${descriptor.label}“.`;
+      this._render();
+      return;
+    }
+    delete edit.pendingDefaultReverts[field];
+    defaults[field] = numeric;
+    edit.draftConfig.defaults = defaults;
+    this._markSettingsDraftEdited(edit);
+    const hadError = !!edit.error;
+    edit.error = null;
+    if (!hadEdit || hadError) {
+      this._render();
+    }
+    this._scheduleSettingsRefresh();
+  }
+
+  _onRoomFieldInput(fieldName, value) {
+    const edit = this._settingsEdit;
+    if (!edit) {
+      return;
+    }
+    const room = this._selectedRoom(edit);
+    if (!room) {
+      return;
+    }
+    if (fieldName === "name") {
+      const text = String(value ?? "");
+      if (!text.trim()) {
+        edit.error = "Ungültiger Wert für „Name“.";
+        this._render();
+        return;
+      }
+      room.name = text;
+    } else if (fieldName === "indoor") {
+      const trimmed = String(value ?? "").trim();
+      room.indoor_entity_id = trimmed === "" ? null : trimmed;
+    } else {
+      return;
+    }
+    this._markSettingsDraftEdited(edit);
+    const hadError = !!edit.error;
+    edit.error = null;
+    if (hadError) {
+      this._render();
+    }
+    this._scheduleSettingsRefresh();
+  }
+
+  _onRoomOverrideInput(input) {
+    const edit = this._settingsEdit;
+    if (!edit) {
+      return;
+    }
+    const room = this._selectedRoom(edit);
+    if (!room) {
+      return;
+    }
+    const field = input.getAttribute("data-room-override");
+    const descriptor = this._deps.LAYERED_FIELDS.find((entry) => entry.field === field);
+    if (!descriptor) {
+      return;
+    }
+    const raw = input.value.trim();
+    if (raw === "") {
+      if (room.overrides && typeof room.overrides === "object") {
+        delete room.overrides[field];
+      }
+      this._markSettingsDraftEdited(edit);
+      const hadError = !!edit.error;
+      edit.error = null;
+      if (hadError) {
+        this._render();
+      }
+      this._scheduleSettingsRefresh();
+      return;
+    }
+    const numeric = Number(raw);
+    if (!Number.isFinite(numeric)) {
+      edit.error = `Ungültiger Wert für „${descriptor.label}“.`;
+      this._render();
+      return;
+    }
+    if (!room.overrides || typeof room.overrides !== "object" || Array.isArray(room.overrides)) {
+      room.overrides = {};
+    }
+    room.overrides[field] = numeric;
+    this._markSettingsDraftEdited(edit);
+    const hadError = !!edit.error;
+    edit.error = null;
+    if (hadError) {
+      this._render();
+    }
+    this._scheduleSettingsRefresh();
+  }
+
+  _onWindowOverrideInput(input) {
+    const edit = this._editing;
+    if (!edit) {
+      return;
+    }
+    const draftWindow = this._draftWindow();
+    if (!draftWindow) {
+      return;
+    }
+    const field = input.getAttribute("data-window-override");
+    const descriptor = this._deps.LAYERED_FIELDS.find((entry) => entry.field === field);
+    if (!descriptor) {
+      return;
+    }
+    this._highlightField = descriptor.highlight;
+    this._focusField = null;
+    const raw = input.value.trim();
+    if (raw === "") {
+      delete draftWindow[field];
+      this._markWindowDraftEdited(edit);
+      const hadError = !!edit.error;
+      edit.error = null;
+      if (hadError) {
+        this._render();
+      }
+      this._scheduleRefresh();
+      return;
+    }
+    const numeric = Number(raw);
+    if (!Number.isFinite(numeric)) {
+      edit.error = `Ungültiger Wert für „${descriptor.label}“.`;
+      this._render();
+      return;
+    }
+    draftWindow[field] = numeric;
+    this._markWindowDraftEdited(edit);
+    const hadError = !!edit.error;
+    edit.error = null;
+    if (hadError) {
+      this._render();
+    }
+    this._scheduleRefresh();
+  }
+
+  _onWindowIndoorInput(value) {
+    const edit = this._editing;
+    if (!edit) {
+      return;
+    }
+    const draftConfig = edit.draftConfig;
+    if (!draftConfig || typeof draftConfig !== "object") {
+      return;
+    }
+    if (
+      !draftConfig.indoor_entity_ids ||
+      typeof draftConfig.indoor_entity_ids !== "object" ||
+      Array.isArray(draftConfig.indoor_entity_ids)
+    ) {
+      draftConfig.indoor_entity_ids = {};
+    }
+    const trimmed = String(value ?? "").trim();
+    if (trimmed === "") {
+      delete draftConfig.indoor_entity_ids[edit.windowId];
+    } else {
+      draftConfig.indoor_entity_ids[edit.windowId] = trimmed;
+    }
+    this._markWindowDraftEdited(edit);
+    const hadError = !!edit.error;
+    edit.error = null;
+    if (hadError) {
+      this._render();
+    }
+    this._scheduleRefresh();
+  }
+
+  _scheduleSettingsRefresh() {
+    if (this._settingsDebounceTimer !== null) {
+      clearTimeout(this._settingsDebounceTimer);
+    }
+    this._settingsDebounceTimer = setTimeout(() => {
+      this._settingsDebounceTimer = null;
+      void this._refreshSettingsPreview();
+    }, 400);
+  }
+
+  async _refreshSettingsPreview() {
+    const edit = this._settingsEdit;
+    if (!edit || !this._api || !this._entryId) {
+      return;
+    }
+    const seq = ++this._settingsSeq;
+    const payload = clonePlain(edit.draftConfig) ?? {};
+    delete payload.revision;
+    try {
+      const saved = await this._api.saveDraft(this._entryId, payload);
+      if (
+        seq !== this._settingsSeq ||
+        !this._settingsEdit ||
+        !this._sameSettingsPayload(edit, payload)
+      ) {
+        return;
+      }
+      if (saved?.error) {
+        const message = saved.message ?? saved.error;
+        this._revertUnresolvedDefaults(edit, message);
+        edit.error = message;
+        this._render();
+        return;
+      }
+      edit.pendingDefaultReverts = {};
+      this._rememberDraft(payload, saved);
+      if (!this._applyLayerMeta(edit, saved)) {
+        edit.layerMeta = null;
+      }
+      const preview = await this._api.previewCurrent(this._entryId, payload);
+      if (
+        seq !== this._settingsSeq ||
+        !this._settingsEdit ||
+        !this._sameSettingsPayload(edit, payload)
+      ) {
+        return;
+      }
+      if (preview?.error) {
+        const message = preview.message ?? preview.error;
+        this._revertUnresolvedDefaults(edit, message);
+        edit.error = message;
+        this._render();
+        return;
+      }
+      edit.preview = preview;
+      if (!this._applyLayerMeta(edit, preview)) {
+        edit.layerMeta = null;
+      }
+      this._rememberDraft(payload, preview);
+      edit.error = null;
+      this._render();
+    } catch (err) {
+      if (
+        seq === this._settingsSeq &&
+        this._settingsEdit &&
+        this._sameSettingsPayload(edit, payload)
+      ) {
+        this._settingsEdit.error = err?.message ?? String(err);
+        this._render();
+      }
+    }
+  }
+
   // --- draft editing flow ------------------------------------------
 
   _draftWindow() {
@@ -499,6 +1096,90 @@ class SolarWindowSystemPanel extends HTMLElement {
     return payload;
   }
 
+  async _flushWindowEditor() {
+    const edit = this._editing;
+    if (this._debounceTimer !== null) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
+    if (!edit) {
+      return true;
+    }
+    this._editSeq += 1;
+    if (!this._api || !this._entryId) {
+      return false;
+    }
+    const payload = this._draftPayload();
+    try {
+      const saved = await this._api.saveDraft(this._entryId, payload);
+      if (this._editing !== edit) {
+        return true;
+      }
+      if (!this._sameWindowPayload(edit, payload)) {
+        edit.layerMeta = null;
+        return false;
+      }
+      if (saved?.error) {
+        edit.error = saved.message ?? saved.error;
+        this._render();
+        return false;
+      }
+      this._rememberDraft(payload, saved);
+      this._applyLayerMeta(edit, saved);
+      return true;
+    } catch (err) {
+      if (this._editing === edit && this._sameWindowPayload(edit, payload)) {
+        edit.error = err?.message ?? String(err);
+        this._render();
+      }
+      return false;
+    }
+  }
+
+  async _flushSettingsEditor() {
+    const edit = this._settingsEdit;
+    if (this._settingsDebounceTimer !== null) {
+      clearTimeout(this._settingsDebounceTimer);
+      this._settingsDebounceTimer = null;
+    }
+    if (!edit) {
+      return true;
+    }
+    this._settingsSeq += 1;
+    if (!this._api || !this._entryId) {
+      return false;
+    }
+    const payload = clonePlain(edit.draftConfig) ?? {};
+    delete payload.revision;
+    try {
+      const saved = await this._api.saveDraft(this._entryId, payload);
+      if (this._settingsEdit !== edit) {
+        return true;
+      }
+      if (!this._sameSettingsPayload(edit, payload)) {
+        edit.layerMeta = null;
+        return false;
+      }
+      if (saved?.error) {
+        const message = saved.message ?? saved.error;
+        this._revertUnresolvedDefaults(edit, message);
+        edit.error = message;
+        this._render();
+        return false;
+      }
+      edit.pendingDefaultReverts = {};
+      this._rememberDraft(payload, saved);
+      this._applyLayerMeta(edit, saved);
+      return true;
+    } catch (err) {
+      if (this._settingsEdit === edit && this._sameSettingsPayload(edit, payload)) {
+        edit.error = err?.message ?? String(err);
+        this._render();
+      }
+      return false;
+    }
+  }
+
   async _openEditor(windowId) {
     if (!this._api || !this._entryId) {
       return;
@@ -506,13 +1187,39 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (!this._configData) {
       await this._loadConfig(this._entryId);
     }
-    const base = this._configData?.draft ?? this._configData?.config;
+    if (this._settingsEdit) {
+      const flushed = await this._flushSettingsEditor();
+      if (!flushed) {
+        return;
+      }
+      this._settingsEdit = null;
+      this._settingsSeq += 1;
+    }
+    if (this._editing) {
+      const flushed = await this._flushWindowEditor();
+      if (!flushed) {
+        return;
+      }
+      this._editing = null;
+    }
+    if (this._settingsDebounceTimer !== null) {
+      clearTimeout(this._settingsDebounceTimer);
+      this._settingsDebounceTimer = null;
+    }
+    const hasDraft =
+      this._configData?.draft !== null && this._configData?.draft !== undefined;
+    const base = hasDraft ? this._configData.draft : this._configData?.config;
     if (!base) {
       return;
     }
+    this._editSeq += 1;
     this._editing = {
       windowId,
       draftConfig: clonePlain(base),
+      baseKind: hasDraft ? "draft" : "active",
+      layerMeta: hasDraft
+        ? (this._configData?.draftMeta ?? null)
+        : this._activeLayerMeta(),
       baseRevision:
         typeof this._configRevision === "number"
           ? this._configRevision
@@ -532,6 +1239,195 @@ class SolarWindowSystemPanel extends HTMLElement {
     await this._refreshPreview();
   }
 
+
+  async _openSettingsEditor() {
+    if (!this._api || !this._entryId) {
+      return;
+    }
+    if (this._settingsEdit) {
+      this._render();
+      return;
+    }
+    const edit = await this._ensureSettingsEdit();
+    if (!edit) {
+      return;
+    }
+    this._render();
+    await this._refreshSettingsPreview();
+  }
+
+  async _openRoomEditor(roomId) {
+    if (!this._api || !this._entryId) {
+      return;
+    }
+    if (this._settingsEdit) {
+      this._settingsEdit.selectedRoomId = roomId;
+      this._settingsEdit.error = null;
+      this._render();
+      return;
+    }
+    const edit = await this._ensureSettingsEdit();
+    if (!edit) {
+      return;
+    }
+    edit.selectedRoomId = roomId;
+    this._render();
+    await this._refreshSettingsPreview();
+  }
+
+  async _addRoom() {
+    if (!this._api || !this._entryId) {
+      return;
+    }
+    const edit = await this._ensureSettingsEdit();
+    if (!edit) {
+      return;
+    }
+    if (!Array.isArray(edit.draftConfig.rooms)) {
+      edit.draftConfig.rooms = [];
+    }
+    const id = this._nextRoomId(edit.draftConfig);
+    const room = {
+      id,
+      name: "Neuer Raum",
+      indoor_entity_id: null,
+      overrides: {},
+    };
+    edit.draftConfig.rooms.push(room);
+    edit.selectedRoomId = id;
+    edit.error = null;
+    this._markSettingsDraftEdited(edit);
+    this._render();
+    await this._refreshSettingsPreview();
+  }
+
+  async _applySettingsDraft() {
+    const edit = this._settingsEdit;
+    if (!edit || !this._api || !this._entryId) {
+      return;
+    }
+    if (this._settingsDebounceTimer !== null) {
+      clearTimeout(this._settingsDebounceTimer);
+      this._settingsDebounceTimer = null;
+    }
+    this._settingsSeq += 1;
+    const payload = clonePlain(edit.draftConfig) ?? {};
+    delete payload.revision;
+    try {
+      const result = await this._api.applyDraft(
+        this._entryId,
+        edit.baseRevision,
+        payload,
+      );
+      if (!this._settingsEdit) {
+        return;
+      }
+      if (result?.error === "revision_conflict") {
+        edit.conflictRevision = result.current_revision ?? null;
+        edit.error =
+          `Revisionkonflikt: Die aktive Konfiguration hat inzwischen die Revision ` +
+          `${result.current_revision ?? "?"}. Der Entwurf wurde nicht übernommen. ` +
+          `Bitte die Konfiguration neu laden.`;
+        this._render();
+        return;
+      }
+      if (result?.error || result?.applied !== true) {
+        const message = result?.message ?? result?.error ?? "Übernehmen fehlgeschlagen.";
+        this._revertUnresolvedDefaults(edit, message);
+        edit.error = message;
+        this._render();
+        return;
+      }
+      edit.pendingDefaultReverts = {};
+      edit.reloadRequired = result.reload_required === true;
+      edit.conflictRevision = null;
+      edit.error = null;
+      if (typeof result.revision === "number") {
+        edit.baseRevision = result.revision;
+      }
+      edit.notice = edit.reloadRequired
+        ? "Entwurf übernommen. Für die strukturelle Änderung muss die Integration neu geladen werden."
+        : "Entwurf übernommen.";
+      await this._loadConfig(this._entryId);
+      if (!edit.reloadRequired) {
+        this._settingsEdit = null;
+      }
+      this._render();
+    } catch (err) {
+      if (this._settingsEdit) {
+        const message = err?.message ?? String(err);
+        this._revertUnresolvedDefaults(this._settingsEdit, message);
+        this._settingsEdit.error = message;
+        this._render();
+      }
+    }
+  }
+
+  async _discardSettingsDraft() {
+    if (!this._api || !this._entryId) {
+      return;
+    }
+    // Close the editor and cancel its pending save BEFORE awaiting the
+    // discard response, so a debounced save or in-flight preview can
+    // never recreate a draft after discard_draft ran on the backend.
+    if (this._settingsDebounceTimer !== null) {
+      clearTimeout(this._settingsDebounceTimer);
+      this._settingsDebounceTimer = null;
+    }
+    this._settingsSeq += 1;
+    this._settingsEdit = null;
+    this._highlightField = null;
+    this._focusField = null;
+    try {
+      await this._api.discardDraft(this._entryId);
+    } catch {
+      // Closing the editor restores the active view either way.
+    }
+    await this._loadConfig(this._entryId);
+    if (this._state) {
+      this._render();
+    }
+  }
+
+  async _reloadSettingsConfig() {
+    const edit = this._settingsEdit;
+    if (!edit || !this._api || !this._entryId) {
+      return;
+    }
+    await this._loadConfig(this._entryId);
+    const active = this._configData?.config;
+    if (!active) {
+      edit.error = "Aktive Konfiguration konnte nicht geladen werden.";
+      this._render();
+      return;
+    }
+    if (this._settingsDebounceTimer !== null) {
+      clearTimeout(this._settingsDebounceTimer);
+      this._settingsDebounceTimer = null;
+    }
+    this._settingsSeq += 1;
+    edit.draftConfig = clonePlain(active);
+    edit.baseKind = "active";
+    edit.layerMeta = this._activeLayerMeta();
+    edit.pendingDefaultReverts = {};
+    edit.baseRevision =
+      typeof this._configRevision === "number"
+        ? this._configRevision
+        : (this._state?.revision ?? edit.baseRevision);
+    edit.conflictRevision = null;
+    edit.error = null;
+    edit.notice = "Aktive Konfiguration neu geladen.";
+    const rooms = Array.isArray(edit.draftConfig.rooms) ? edit.draftConfig.rooms : [];
+    if (
+      edit.selectedRoomId !== null &&
+      !rooms.some((room) => room?.id === edit.selectedRoomId)
+    ) {
+      edit.selectedRoomId = null;
+    }
+    this._render();
+    await this._refreshSettingsPreview();
+  }
+
   async _refreshPreview() {
     const edit = this._editing;
     if (!edit || !this._api || !this._entryId) {
@@ -541,7 +1437,11 @@ class SolarWindowSystemPanel extends HTMLElement {
     const payload = this._draftPayload();
     try {
       const saved = await this._api.saveDraft(this._entryId, payload);
-      if (seq !== this._editSeq || !this._editing) {
+      if (
+        seq !== this._editSeq ||
+        !this._editing ||
+        !this._sameWindowPayload(edit, payload)
+      ) {
         return;
       }
       if (saved?.error) {
@@ -549,8 +1449,16 @@ class SolarWindowSystemPanel extends HTMLElement {
         this._render();
         return;
       }
+      this._rememberDraft(payload, saved);
+      if (!this._applyLayerMeta(edit, saved)) {
+        edit.layerMeta = null;
+      }
       const preview = await this._api.previewCurrent(this._entryId, payload);
-      if (seq !== this._editSeq || !this._editing) {
+      if (
+        seq !== this._editSeq ||
+        !this._editing ||
+        !this._sameWindowPayload(edit, payload)
+      ) {
         return;
       }
       if (preview?.error) {
@@ -559,13 +1467,21 @@ class SolarWindowSystemPanel extends HTMLElement {
         return;
       }
       edit.preview = preview;
+      if (!this._applyLayerMeta(edit, preview)) {
+        edit.layerMeta = null;
+      }
+      this._rememberDraft(payload, preview);
       const chart = await this._api.getDayChart(this._entryId, {
         window_id: edit.windowId,
         day: todayLocal(),
         source: "recorder",
         config_source: "draft",
       });
-      if (seq !== this._editSeq || !this._editing) {
+      if (
+        seq !== this._editSeq ||
+        !this._editing ||
+        !this._sameWindowPayload(edit, payload)
+      ) {
         return;
       }
       if (chart?.error) {
@@ -576,7 +1492,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       }
       this._render();
     } catch (err) {
-      if (seq === this._editSeq && this._editing) {
+      if (seq === this._editSeq && this._editing && this._sameWindowPayload(edit, payload)) {
         this._editing.error = err?.message ?? String(err);
         this._render();
       }
@@ -588,6 +1504,11 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (!edit || !this._api || !this._entryId) {
       return;
     }
+    if (this._debounceTimer !== null) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
+    this._editSeq += 1;
     try {
       const result = await this._api.applyDraft(
         this._entryId,
@@ -637,14 +1558,22 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (!this._api || !this._entryId) {
       return;
     }
+    // Close the editor and cancel its pending save BEFORE awaiting the
+    // discard response, so a debounced save or in-flight preview can
+    // never recreate a draft after discard_draft ran on the backend.
+    if (this._debounceTimer !== null) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
+    this._editSeq += 1;
+    this._editing = null;
+    this._highlightField = null;
+    this._focusField = null;
     try {
       await this._api.discardDraft(this._entryId);
     } catch {
       // Closing the editor restores the active view either way.
     }
-    this._editing = null;
-    this._highlightField = null;
-    this._focusField = null;
     await this._loadConfig(this._entryId);
     if (this._state) {
       this._render();
@@ -663,7 +1592,14 @@ class SolarWindowSystemPanel extends HTMLElement {
       this._render();
       return;
     }
+    if (this._debounceTimer !== null) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
+    this._editSeq += 1;
     edit.draftConfig = clonePlain(active);
+    edit.baseKind = "active";
+    edit.layerMeta = this._activeLayerMeta();
     edit.baseRevision =
       typeof this._configRevision === "number"
         ? this._configRevision
@@ -690,7 +1626,18 @@ class SolarWindowSystemPanel extends HTMLElement {
     } catch {
       // The reload outcome surfaces via the next poll/error banner.
     }
+    if (this._debounceTimer !== null) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
+    if (this._settingsDebounceTimer !== null) {
+      clearTimeout(this._settingsDebounceTimer);
+      this._settingsDebounceTimer = null;
+    }
+    this._editSeq += 1;
+    this._settingsSeq += 1;
     this._editing = null;
+    this._settingsEdit = null;
     this._firstImport = null;
     this._highlightField = null;
     this._focusField = null;
@@ -727,6 +1674,7 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (!drafts.some((w) => w.window_id === edit.windowId) && drafts.length > 0) {
       edit.windowId = drafts[0].window_id;
     }
+    edit.layerMeta = null;
     edit.notice =
       "Import in den Entwurf übernommen – prüfen und dann „Übernehmen“ klicken. " +
       "Es erfolgt kein automatisches Übernehmen.";
@@ -768,7 +1716,7 @@ class SolarWindowSystemPanel extends HTMLElement {
   // like the per-window editor (Task 12 I4): while either is active,
   // polls only refresh this._state and skip the re-render.
   _renderBlocked() {
-    return !!this._editing || this._firstImportBusy();
+    return !!this._editing || !!this._settingsEdit || this._firstImportBusy();
   }
 
   _firstImportHtml(esc) {
@@ -873,6 +1821,7 @@ class SolarWindowSystemPanel extends HTMLElement {
         this._render();
         return;
       }
+      this._rememberDraft(payload);
       fi.notice =
         "Import in den Entwurf übernommen – prüfen und dann „Übernehmen“ klicken. " +
         "Es erfolgt kein automatisches Übernehmen.";
@@ -1138,6 +2087,157 @@ class SolarWindowSystemPanel extends HTMLElement {
     return `<div class="diagram-wrap">${deps.renderFacadeDiagram(model)}</div>`;
   }
 
+  _originBadgeHtml(origin, originLabel, esc, unknown = false) {
+    const cls = origin ? `origin-${origin}` : "origin-none";
+    const label = unknown ? `${originLabel} (unbekannt)` : originLabel;
+    return `<span class="origin-badge ${cls}${unknown ? " origin-unknown" : ""}">${esc(label)}</span>`;
+  }
+
+  _roomEditorHtml(room, defaults, esc) {
+    const deps = this._deps;
+    const overrides =
+      room.overrides && typeof room.overrides === "object" && !Array.isArray(room.overrides)
+        ? room.overrides
+        : {};
+    let html = `<div class="room-editor">`;
+    html +=
+      `<div class="room-editor-title">Raum bearbeiten: ${esc(room.name)} ` +
+      `<span class="window-id">${esc(room.id)}</span></div>`;
+    html += `<div class="edit-grid">`;
+    html +=
+      `<label class="edit-field">Name` +
+      `<input type="text" class="oc-input" data-room-field="name" value="${esc(room.name ?? "")}"/></label>`;
+    html +=
+      `<label class="edit-field">Innentemperatur (Entity-ID)` +
+      `<input type="text" class="oc-input" data-room-field="indoor" placeholder="erben" ` +
+      `value="${esc(room.indoor_entity_id ?? "")}"/></label>`;
+    html += `</div>`;
+    html += `<h4>Overrides (Fenster > Raum > Global)</h4>`;
+    html += `<div class="layered-grid">`;
+    for (const descriptor of deps.LAYERED_FIELDS) {
+      const globalValue =
+        defaults && Object.prototype.hasOwnProperty.call(defaults, descriptor.field)
+          ? defaults[descriptor.field]
+          : undefined;
+      const overrideValue =
+        Object.prototype.hasOwnProperty.call(overrides, descriptor.field)
+          ? overrides[descriptor.field]
+          : "";
+      html +=
+        `<div class="layered-row">` +
+        `<div class="layered-head"><span class="layered-label">${esc(descriptor.label)}</span>` +
+        `<span class="layered-global">Global: ${esc(globalValue === undefined ? "–" : globalValue)}</span></div>` +
+        `<label class="edit-field layered-override">Override` +
+        `<input type="number" step="any" class="oc-input" data-room-override="${esc(descriptor.field)}" ` +
+        `placeholder="erben" value="${esc(overrideValue)}"/></label>` +
+        `</div>`;
+    }
+    html += `</div>`;
+    html += `</div>`;
+    return html;
+  }
+
+  _settingsHtml(esc) {
+    const deps = this._deps;
+    const edit = this._settingsEdit;
+    const config = edit?.draftConfig ?? this._configData?.config ?? {};
+    const defaults =
+      config.defaults && typeof config.defaults === "object" && !Array.isArray(config.defaults)
+        ? config.defaults
+        : {};
+    const roomRows = deps.buildRoomRows(config);
+    const selectedRoom = edit ? this._selectedRoom(edit) : null;
+    let html = `<section class="window-card settings-section">`;
+    html += `<div class="window-title">Einstellungen</div>`;
+    if (edit) {
+      html += `<div class="preview-badge">Vorschau mit aktuellem Zustand</div>`;
+    }
+    html +=
+      `<div class="edit-hint">Globale Standardwerte, Innentemperatur und Räume. ` +
+      `Änderungen werden als Entwurf gespeichert und gegen eine Kopie des Live-Zustands geprüft; ` +
+      `erst „Übernehmen“ macht sie aktiv. Kein automatisches Übernehmen.</div>`;
+    if (edit?.error) {
+      html += `<div class="banner banner-error">${esc(edit.error)}</div>`;
+    }
+    if (edit?.notice) {
+      html += `<div class="banner">${esc(edit.notice)}</div>`;
+    }
+    if (edit && edit.conflictRevision !== null) {
+      html +=
+        `<div class="banner banner-problem">Aktuelle Revision: ${esc(edit.conflictRevision)}. ` +
+        `Der gespeicherte Entwurf basiert auf Revision ${esc(edit.baseRevision)}.</div>` +
+        `<button type="button" class="action-btn" data-settings-reload-config>Konfiguration neu laden</button>`;
+    }
+    if (edit?.reloadRequired) {
+      html +=
+        `<div class="banner banner-problem">Strukturelle Änderung übernommen: Die Integration muss neu geladen werden, damit sie aktiv wird.</div>` +
+        `<button type="button" class="action-btn" data-reload-integration>Integration neu laden</button>`;
+    }
+    html += `<h3>Globale Standardwerte</h3>`;
+    html +=
+      `<div class="edit-hint">Globale Regelwerte als Zahlen; leeren löscht den Eintrag. ` +
+      `Wird ein Wert dadurch für ein Fenster unauflösbar, zeigt das Backend den Fehler und der Wert wird zurückgesetzt.</div>`;
+    html += `<div class="layered-grid">`;
+    for (const descriptor of deps.LAYERED_FIELDS) {
+      const hasValue = Object.prototype.hasOwnProperty.call(defaults, descriptor.field);
+      const value = hasValue ? defaults[descriptor.field] : "";
+      const highlighted = this._highlightField === descriptor.highlight;
+      html +=
+        `<div class="layered-row settings-default-row">` +
+        `<div class="layered-head"><span class="layered-label">${esc(descriptor.label)}</span></div>` +
+        `<label class="edit-field layered-override">Global` +
+        `<input type="number" step="any" class="oc-input${highlighted ? " field-highlighted" : ""}" ` +
+        `data-default-field="${esc(descriptor.field)}" data-highlight="${esc(descriptor.highlight)}" ` +
+        `placeholder="nicht gesetzt" value="${esc(value)}"/></label>` +
+        `</div>`;
+    }
+    html += `</div>`;
+    html += `<div class="edit-grid">`;
+    html +=
+      `<label class="edit-field">Innentemperatur (global)` +
+      `<input type="text" class="oc-input" data-global-indoor placeholder="nicht gesetzt" ` +
+      `value="${esc(defaults.indoor_entity_id ?? "")}"/></label>`;
+    html += `</div>`;
+    html += `<h3>Räume</h3>`;
+    if (roomRows.rooms.length === 0) {
+      html += `<div class="empty">Keine Räume konfiguriert.</div>`;
+    } else {
+      html += `<div class="room-list">`;
+      for (const room of roomRows.rooms) {
+        html +=
+          `<div class="room-row">` +
+          `<span class="room-name">${esc(room.name)} <span class="window-id">${esc(room.id)}</span></span>` +
+          `<span class="room-indoor">${esc(room.indoorEntityId ?? "–")}</span>` +
+          `<span class="room-counts">${esc(room.windowCount)} Fenster · ${esc(room.overrideCount)} Overrides</span>` +
+          `<button type="button" class="action-btn" data-edit-room="${esc(room.id)}">Bearbeiten</button>` +
+          `</div>`;
+      }
+      html += `</div>`;
+    }
+    if (roomRows.unassignedWindowCount > 0) {
+      html +=
+        `<div class="edit-hint">${esc(roomRows.unassignedWindowCount)} Fenster ohne Raumzuordnung.</div>`;
+    }
+    html += `<div class="edit-actions">`;
+    html += `<button type="button" class="action-btn" data-add-room>Raum hinzufügen</button>`;
+    if (!edit) {
+      html += `<button type="button" class="action-btn" data-settings-edit>Einstellungen bearbeiten</button>`;
+    }
+    html += `</div>`;
+    if (edit) {
+      if (selectedRoom) {
+        html += this._roomEditorHtml(selectedRoom, defaults, esc);
+      }
+      html +=
+        `<div class="edit-actions">` +
+        `<button type="button" class="action-btn primary" data-settings-apply>Übernehmen</button>` +
+        `<button type="button" class="action-btn" data-settings-discard>Verwerfen</button>` +
+        `</div>`;
+    }
+    html += `</section>`;
+    return html;
+  }
+
   _editHtml(esc, topBanner = "") {
     const deps = this._deps;
     const edit = this._editing;
@@ -1171,8 +2271,12 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (!draftWindow) {
       html += `<div class="empty">Dieses Fenster ist im Entwurf nicht vorhanden.</div>`;
     } else {
+      const layeredNames = new Set(deps.LAYERED_FIELDS.map((entry) => entry.field));
       html += `<div class="edit-grid">`;
       for (const descriptor of deps.EDITABLE_WINDOW_FIELDS) {
+        if (layeredNames.has(descriptor.field)) {
+          continue;
+        }
         const value = deps.getWindowFieldValue(draftWindow, descriptor.field);
         const highlighted = this._highlightField === descriptor.highlight;
         html +=
@@ -1182,6 +2286,112 @@ class SolarWindowSystemPanel extends HTMLElement {
           `value="${esc(value === undefined ? "" : value)}"/></label>`;
       }
       html += `</div>`;
+
+      const editDefaults =
+        edit.draftConfig?.defaults &&
+        typeof edit.draftConfig.defaults === "object" &&
+        !Array.isArray(edit.draftConfig.defaults)
+          ? edit.draftConfig.defaults
+          : {};
+      const editRooms = Array.isArray(edit.draftConfig?.rooms) ? edit.draftConfig.rooms : [];
+      // Backend origins (get_config / save_draft / preview_current) are
+      // authoritative; the local derivation is a clearly-labelled fallback
+      // only when the backend response carried no origins.
+      const originState = deps.resolveWindowOriginState(
+        edit.windowId,
+        edit.layerMeta,
+        draftWindow,
+        editRooms,
+      );
+      const origins = originState.origins;
+      const indoorState = deps.resolveIndoorLevelState(
+        edit.draftConfig,
+        edit.windowId,
+        edit.layerMeta,
+      );
+      const roomId = typeof draftWindow.room_id === "string" ? draftWindow.room_id : null;
+      const room =
+        roomId === null
+          ? null
+          : (editRooms.find((entry) => entry?.id === roomId) ?? null);
+      const roomOverrides =
+        room?.overrides && typeof room.overrides === "object" ? room.overrides : null;
+      const layeredRows = deps.buildLayeredFieldRows(
+        draftWindow,
+        origins,
+        editDefaults,
+        roomOverrides,
+      );
+      html += `<h3>Regelwerte (Fenster &gt; Raum &gt; Global)</h3>`;
+      html +=
+        `<div class="edit-hint">Effektiver Wert und Herkunft kommen aus der geschichteten Konfiguration ` +
+        `(Fenster schlägt Raum, Raum schlägt Global). Ein Override ersetzt den geerbten Wert; ` +
+        `leeren heißt „erben“ und entfernt das Fenster-Override aus dem Entwurf.</div>`;
+      if (originState.source === "fallback" || indoorState.source === "fallback") {
+        html +=
+          `<div class="banner banner-problem fallback-origin-note">` +
+          `Herkunft clientseitig abgeleitet (Fallback): Das Backend hat keine Herkunftsdaten für diesen Entwurf geliefert.</div>`;
+      }
+      html += `<div class="layered-grid">`;
+      for (const row of layeredRows) {
+        const highlighted = this._highlightField === row.field;
+        const descriptor = deps.LAYERED_FIELDS.find((entry) => entry.field === row.field);
+        const highlight = descriptor?.highlight ?? row.field;
+        const effectiveText =
+          row.effectiveValue === null || row.effectiveValue === undefined
+            ? "–"
+            : String(row.effectiveValue);
+        const overrideText =
+          row.overrideValue === null || row.overrideValue === undefined
+            ? ""
+            : String(row.overrideValue);
+        html +=
+          `<div class="layered-row">` +
+          `<div class="layered-head"><span class="layered-label">${esc(row.label)}</span>` +
+          this._originBadgeHtml(row.origin, row.originLabel, esc, row.unknownOrigin) +
+          `</div>` +
+          `<div class="layered-effective">Effektiv: ${esc(effectiveText)}</div>` +
+          `<label class="edit-field layered-override">Override` +
+          `<input type="number" step="any" class="oc-input${highlighted ? " field-highlighted" : ""}" ` +
+          `data-window-override="${esc(row.field)}" data-highlight="${esc(highlight)}" ` +
+          `placeholder="erben" value="${esc(overrideText)}"/></label>` +
+          `</div>`;
+      }
+      html += `</div>`;
+
+      const indoor = indoorState;
+      const indoorOriginLabel =
+        indoor.origin !== null ? (deps.ORIGIN_LABELS[indoor.origin] ?? indoor.origin) : "nicht gesetzt";
+      const indoorMap =
+        edit.draftConfig?.indoor_entity_ids &&
+        typeof edit.draftConfig.indoor_entity_ids === "object"
+          ? edit.draftConfig.indoor_entity_ids
+          : {};
+      const windowIndoorValue =
+        Object.prototype.hasOwnProperty.call(indoorMap, edit.windowId)
+          ? indoorMap[edit.windowId]
+          : "";
+      html += `<h3>Innentemperatur (Fenster &gt; Raum &gt; Global)</h3>`;
+      html += `<div class="indoor-levels">`;
+      html +=
+        `<div class="level-row"><span class="level-label">Global</span>` +
+        `<span class="level-value">${esc(indoor.global ?? "–")}</span></div>`;
+      html +=
+        `<div class="level-row"><span class="level-label">Raum</span>` +
+        `<span class="level-value">${esc(indoor.room ?? "–")}</span></div>`;
+      html +=
+        `<div class="level-row"><span class="level-label">Fenster</span>` +
+        `<span class="level-value">${esc(indoor.window ?? "–")}</span></div>`;
+      html +=
+        `<div class="level-row level-effective"><span class="level-label">Effektiv</span>` +
+        `<span class="level-value">${esc(indoor.effective ?? "–")}</span>` +
+        this._originBadgeHtml(indoor.origin, indoorOriginLabel, esc, false) +
+        `</div>`;
+      html += `</div>`;
+      html +=
+        `<label class="edit-field layered-override">Fenster-Override (Innentemperatur)` +
+        `<input type="text" class="oc-input" data-window-indoor placeholder="erben" ` +
+        `value="${esc(windowIndoorValue)}"/></label>`;
 
       const previewWindow =
         edit.preview?.result?.windows?.[edit.windowId] ?? this._traceWindow(edit.windowId);
@@ -1318,6 +2528,13 @@ class SolarWindowSystemPanel extends HTMLElement {
         this._restoreFocus(preFocus);
         return;
       }
+      if (this._settingsEdit) {
+        html += errorBanner;
+        html += this._settingsHtml(esc);
+        this.shadowRoot.innerHTML = html;
+        this._restoreFocus(preFocus);
+        return;
+      }
       html += errorBanner;
       this.shadowRoot.innerHTML = html;
       return;
@@ -1353,6 +2570,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       if (!this._editing && deps.shouldShowImportSection(rows)) {
         html += this._firstImportHtml(esc);
       }
+      html += this._settingsHtml(esc);
       if (this._editing) {
         html += this._editHtml(esc);
       }
@@ -1410,6 +2628,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       html += `</section>`;
     });
 
+    html += this._settingsHtml(esc);
     html += this._simulationHtml(esc);
     if (this._editing) {
       html += this._editHtml(esc);
@@ -1463,8 +2682,50 @@ class SolarWindowSystemPanel extends HTMLElement {
       }
       return { kind: "import", selectionStart, selectionEnd };
     }
+    const selector = this._focusSelectorFor(active);
+    if (selector) {
+      let selectionStart = null;
+      let selectionEnd = null;
+      try {
+        selectionStart = active.selectionStart;
+        selectionEnd = active.selectionEnd;
+      } catch {
+        selectionStart = null;
+        selectionEnd = null;
+      }
+      return { kind: "selector", selector, selectionStart, selectionEnd };
+    }
     const field = active.getAttribute?.("data-edit-field");
     return field ? { kind: "field", field } : null;
+  }
+
+  _focusSelectorFor(active) {
+    if (!active?.matches) {
+      return null;
+    }
+    const attr = (name) => {
+      const value = active.getAttribute(name);
+      return value === null ? null : `input[${name}="${CSS.escape(value)}"]`;
+    };
+    if (active.matches("input[data-default-field]")) {
+      return attr("data-default-field");
+    }
+    if (active.matches("input[data-global-indoor]")) {
+      return "input[data-global-indoor]";
+    }
+    if (active.matches("input[data-room-field]")) {
+      return attr("data-room-field");
+    }
+    if (active.matches("input[data-room-override]")) {
+      return attr("data-room-override");
+    }
+    if (active.matches("input[data-window-override]")) {
+      return attr("data-window-override");
+    }
+    if (active.matches("input[data-window-indoor]")) {
+      return "input[data-window-indoor]";
+    }
+    return null;
   }
 
   _restoreFocus(preFocus) {
@@ -1475,6 +2736,25 @@ class SolarWindowSystemPanel extends HTMLElement {
     // fallback can steal focus on a later render (I4 hygiene).
     const deps = this._deps;
     try {
+      if (preFocus?.kind === "selector") {
+        const el = this.shadowRoot.querySelector(preFocus.selector);
+        if (el) {
+          el.focus();
+          try {
+            if (
+              typeof preFocus.selectionStart === "number" &&
+              typeof preFocus.selectionEnd === "number"
+            ) {
+              el.setSelectionRange?.(preFocus.selectionStart, preFocus.selectionEnd);
+            } else {
+              el.setSelectionRange?.(el.value.length, el.value.length);
+            }
+          } catch {
+            // Selection restore is best-effort.
+          }
+        }
+        return;
+      }
       if (preFocus?.kind === "sim-manual") {
         const textarea = this.shadowRoot.querySelector("textarea[data-sim-manual]");
         if (textarea) {

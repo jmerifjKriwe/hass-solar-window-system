@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import json
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
@@ -291,3 +293,302 @@ def test_parse_entry_data_caps_entity_bindings() -> None:
     data["entity_ids"] = {f"key_{i}": "sensor.x" for i in range(513)}
     with pytest.raises(ConfigError, match="entity_ids.*512"):
         parse_entry_data(data)
+
+
+# --- Layered configuration: defaults -> rooms -> windows (Task A) -----------
+
+LAYERED_FIELDS = (
+    "schwelle_poa_an",
+    "schwelle_poa_diffus",
+    "schwelle_poa_c",
+    "temp_innen_a",
+    "temp_innen_b",
+    "temp_innen_c",
+    "temp_aussen_a",
+    "temp_aussen_b",
+    "temp_aussen_c",
+    "temp_prognose_c",
+)
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+def make_layered_entry_data() -> dict:
+    data = make_entry_data()
+    data["defaults"] = {
+        "schwelle_poa_an": 300.0,
+        "schwelle_poa_diffus": 110.0,
+        "temp_innen_a": 23.0,
+        "temp_aussen_a": 14.0,
+        "indoor_entity_id": "sensor.indoor_default",
+    }
+    data["rooms"] = [
+        {
+            "id": "wohnzimmer",
+            "name": "Wohnzimmer",
+            "indoor_entity_id": "sensor.indoor_room",
+            "overrides": {
+                "schwelle_poa_an": 320.0,
+                "schwelle_poa_c": 260.0,
+                "temp_innen_a": 24.0,
+            },
+        }
+    ]
+    window = data["windows"][0]
+    window["room_id"] = "wohnzimmer"
+    for key in ("schwelle_poa_an", "schwelle_poa_c", "temp_innen_a", "temp_aussen_a"):
+        del window[key]
+    data["indoor_entity_ids"] = {}
+    return data
+
+
+def test_backward_compat_current_flat_entry_parses_as_before() -> None:
+    raw = json.loads((FIXTURES / "acceptance_windows.json").read_text(encoding="utf-8"))
+    parsed = parse_entry_data(raw["entry_data"])
+    assert parsed.defaults == {}
+    assert parsed.rooms == ()
+    assert parsed.indoor_entity_ids == {}
+    for window_id in parsed.window_ids:
+        assert parsed.origins[window_id] == dict.fromkeys(LAYERED_FIELDS, "window")
+        assert parsed.effective_indoor[window_id] is None
+        assert parsed.indoor_origins[window_id] is None
+    assert parsed.snapshot_config.indoor_entity_ids == {}
+
+    reparsed = parse_entry_data(entry_data(parsed.name, parsed))
+    assert reparsed.engine_config == parsed.engine_config
+    assert reparsed.snapshot_config.indoor_entity_ids == {}
+    assert reparsed.origins == parsed.origins
+    assert reparsed.effective_indoor == parsed.effective_indoor
+
+
+def test_backward_compat_flat_entry_origins_and_indoor() -> None:
+    parsed = parse_entry_data(make_entry_data())
+    assert parsed.defaults == {}
+    assert parsed.rooms == ()
+    assert parsed.origins["w1"] == dict.fromkeys(LAYERED_FIELDS, "window")
+    assert parsed.indoor_entity_ids == {"w1": "sensor.indoor_w1"}
+    assert parsed.effective_indoor == {"w1": "sensor.indoor_w1"}
+    assert parsed.indoor_origins == {"w1": "window"}
+    assert parsed.snapshot_config.indoor_entity_ids == {"w1": "sensor.indoor_w1"}
+
+
+def test_layered_precedence_window_room_default_and_origins() -> None:
+    parsed = parse_entry_data(make_layered_entry_data())
+    window = parsed.engine_config.windows[0]
+    # room override wins over defaults
+    assert window.schwelle_poa_an == 320.0
+    assert window.schwelle_poa_c == 260.0
+    assert window.temp_innen_a == 24.0
+    # defaults fill a field absent from both window and room
+    assert window.temp_aussen_a == 14.0
+    # window field wins over defaults (diffus is explicit 100 in the window)
+    assert window.schwelle_poa_diffus == 100.0
+
+    origins = parsed.origins["w1"]
+    assert origins["schwelle_poa_an"] == "room"
+    assert origins["schwelle_poa_c"] == "room"
+    assert origins["temp_innen_a"] == "room"
+    assert origins["temp_aussen_a"] == "default"
+    assert origins["schwelle_poa_diffus"] == "window"
+    assert set(origins) == set(LAYERED_FIELDS)
+
+    assert parsed.effective_indoor == {"w1": "sensor.indoor_room"}
+    assert parsed.indoor_origins == {"w1": "room"}
+    assert parsed.snapshot_config.indoor_entity_ids == {"w1": "sensor.indoor_room"}
+    assert parsed.defaults["schwelle_poa_an"] == 300.0
+    assert parsed.rooms[0].id == "wohnzimmer"
+    assert parsed.rooms[0].overrides["schwelle_poa_an"] == 320.0
+
+
+def test_layered_round_trip_preserves_raw_form_and_origins() -> None:
+    parsed = parse_entry_data(make_layered_entry_data())
+    out = entry_data(parsed.name, parsed)
+    window = out["windows"][0]
+    assert window["room_id"] == "wohnzimmer"
+    assert "schwelle_poa_an" not in window
+    assert "schwelle_poa_c" not in window
+    assert "temp_innen_a" not in window
+    assert "temp_aussen_a" not in window
+    assert out["defaults"]["schwelle_poa_an"] == 300.0
+    assert out["rooms"][0]["overrides"]["schwelle_poa_an"] == 320.0
+    assert out["indoor_entity_ids"] == {}
+
+    reparsed = parse_entry_data(out)
+    assert reparsed.engine_config == parsed.engine_config
+    assert reparsed.snapshot_config.indoor_entity_ids == parsed.snapshot_config.indoor_entity_ids
+    assert reparsed.defaults == parsed.defaults
+    assert reparsed.rooms == parsed.rooms
+    assert reparsed.indoor_entity_ids == parsed.indoor_entity_ids
+    assert reparsed.origins == parsed.origins
+    assert reparsed.effective_indoor == parsed.effective_indoor
+    assert reparsed.indoor_origins == parsed.indoor_origins
+
+
+def test_indoor_precedence_window_room_default() -> None:
+    data = make_entry_data()
+    data["windows"] = [
+        make_window_dict("w_window", room_id="r1"),
+        make_window_dict("w_room", room_id="r2"),
+        make_window_dict("w_default"),
+    ]
+    data["rooms"] = [
+        {"id": "r1", "name": "Room 1", "indoor_entity_id": "sensor.indoor_r1"},
+        {"id": "r2", "name": "Room 2", "indoor_entity_id": "sensor.indoor_r2"},
+    ]
+    data["defaults"] = {"indoor_entity_id": "sensor.indoor_default"}
+    data["indoor_entity_ids"] = {"w_window": "sensor.indoor_window"}
+    parsed = parse_entry_data(data)
+    assert parsed.effective_indoor == {
+        "w_window": "sensor.indoor_window",
+        "w_room": "sensor.indoor_r2",
+        "w_default": "sensor.indoor_default",
+    }
+    assert parsed.indoor_origins == {
+        "w_window": "window",
+        "w_room": "room",
+        "w_default": "default",
+    }
+    assert parsed.snapshot_config.indoor_entity_ids == dict(parsed.effective_indoor)
+
+
+def test_indoor_missing_everywhere_leaves_no_entry() -> None:
+    data = make_entry_data()
+    data["windows"] = [
+        make_window_dict("w_room", room_id="r1"),
+        make_window_dict("w_none"),
+    ]
+    data["rooms"] = [
+        {"id": "r1", "name": "Room 1", "indoor_entity_id": None},
+    ]
+    data["defaults"] = {"schwelle_poa_an": 300.0}
+    data["indoor_entity_ids"] = {}
+    parsed = parse_entry_data(data)
+    assert parsed.effective_indoor == {"w_room": None, "w_none": None}
+    assert parsed.indoor_origins == {"w_room": None, "w_none": None}
+    assert parsed.snapshot_config.indoor_entity_ids == {}
+
+
+def test_missing_layered_field_everywhere_names_field_and_window() -> None:
+    data = make_entry_data()
+    del data["windows"][0]["temp_innen_b"]
+    with pytest.raises(ConfigError) as exc:
+        parse_entry_data(data)
+    message = str(exc.value)
+    assert "temp_innen_b" in message
+    assert "w1" in message
+
+
+def test_window_unknown_room_id_rejected() -> None:
+    data = make_entry_data()
+    data["windows"][0]["room_id"] = "missing_room"
+    with pytest.raises(ConfigError, match="room_id"):
+        parse_entry_data(data)
+    with pytest.raises(ConfigError, match="missing_room"):
+        parse_entry_data(data)
+
+
+def test_room_ids_unique_valid_and_capped() -> None:
+    data = make_entry_data()
+    data["rooms"] = [
+        {"id": "r1", "name": "Room 1"},
+        {"id": "r1", "name": "Room 1 again"},
+    ]
+    with pytest.raises(ConfigError, match="duplicate room id"):
+        parse_entry_data(data)
+
+    for bad_id in ("", " ", "-bad", "has space", "a/b"):
+        data = make_entry_data()
+        data["rooms"] = [{"id": bad_id, "name": "Room"}]
+        with pytest.raises(ConfigError, match="rooms\\[0\\]\\.id"):
+            parse_entry_data(data)
+
+    data = make_entry_data()
+    data["rooms"] = [{"id": f"r{i}", "name": f"Room {i}"} for i in range(65)]
+    with pytest.raises(ConfigError, match="rooms.*64"):
+        parse_entry_data(data)
+
+
+@pytest.mark.parametrize(
+    ("mutator", "match"),
+    [
+        (lambda d: d.update(defaults=[]), "defaults"),
+        (lambda d: d.update(defaults={"unknown_field": 1}), "unknown_field"),
+        (lambda d: d.update(defaults={"schutzraum": True}), "schutzraum"),
+        (lambda d: d.update(defaults={"start_hour": 8}), "start_hour"),
+        (
+            lambda d: d.update(defaults={"schwelle_poa_an": -1.0}),
+            "defaults\\.schwelle_poa_an",
+        ),
+        (
+            lambda d: d.update(defaults={"temp_innen_a": "warm"}),
+            "defaults\\.temp_innen_a",
+        ),
+        (
+            lambda d: d.update(defaults={"indoor_entity_id": "nodot"}),
+            "defaults\\.indoor_entity_id",
+        ),
+        (lambda d: d.update(rooms="r1"), "rooms"),
+        (lambda d: d.update(rooms=["r1"]), "rooms\\[0\\]"),
+        (
+            lambda d: d.update(rooms=[{"id": "r1", "name": ""}]),
+            "rooms\\[0\\]\\.name",
+        ),
+        (
+            lambda d: d.update(rooms=[{"id": "r1", "name": "Room", "extra": 1}]),
+            "rooms\\[0\\]",
+        ),
+        (
+            lambda d: d.update(rooms=[{"id": "r1", "name": "Room", "overrides": {"bogus": 1}}]),
+            "bogus",
+        ),
+        (
+            lambda d: d.update(
+                rooms=[
+                    {
+                        "id": "r1",
+                        "name": "Room",
+                        "overrides": {"schwelle_poa_an": -1.0},
+                    }
+                ]
+            ),
+            "rooms\\[0\\]\\.overrides\\.schwelle_poa_an",
+        ),
+        (
+            lambda d: d.update(rooms=[{"id": "r1", "name": "Room", "indoor_entity_id": "nodot"}]),
+            "rooms\\[0\\]\\.indoor_entity_id",
+        ),
+    ],
+)
+def test_defaults_and_room_validation_errors(mutator, match: str) -> None:
+    with pytest.raises(ConfigError, match=match):
+        parse_entry_data(_mutated(mutator))
+
+
+def test_window_minimal_uses_defaults_name_fallback_and_window_only_fields() -> None:
+    data = make_entry_data()
+    data["defaults"] = {
+        "schwelle_poa_an": 310.0,
+        "schwelle_poa_diffus": 120.0,
+        "schwelle_poa_c": 255.0,
+        "temp_innen_a": 21.0,
+        "temp_innen_b": 22.0,
+        "temp_innen_c": 23.0,
+        "temp_aussen_a": 11.0,
+        "temp_aussen_b": 12.0,
+        "temp_aussen_c": 13.0,
+        "temp_prognose_c": 27.0,
+    }
+    geometry = data["windows"][0]["geometry"]
+    data["windows"] = [{"window_id": "w1", "geometry": geometry}]
+    data.pop("indoor_entity_ids", None)
+    parsed = parse_entry_data(data)
+    window = parsed.engine_config.windows[0]
+    assert window.name == "w1"
+    assert window.schwelle_poa_an == 310.0
+    assert window.temp_prognose_c == 27.0
+    # schutzraum/start_hour stay window-only with their existing optional defaults
+    assert window.schutzraum is False
+    assert window.start_hour == 9
+    assert parsed.origins["w1"] == dict.fromkeys(LAYERED_FIELDS, "default")
+    assert parsed.effective_indoor == {"w1": None}
+    assert parsed.snapshot_config.indoor_entity_ids == {}

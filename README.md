@@ -47,6 +47,16 @@ Admin-only sidebar panel **“Solar Window System”** (`panel_custom`, `require
 
 WebSocket commands (namespace `solar_window_system/`): `get_state`, `get_config`, `save_draft`, `discard_draft`, `preview_current`, `apply_draft`, `reload_integration`, `run_simulation`, `cancel_simulation`, `get_day_chart`.
 
+## Räume und Schichtung
+
+Die Konfiguration ist dreistufig geschichtet: globale `defaults` → optionale `rooms` (jeweils mit `overrides`) → Fenster-Overrides. Jedes Fenster erbt fehlende Werte von seinem Raum (`room_id`) und sonst von den globalen Defaults; `schutzraum` und `start_hour` bleiben fensterspezifisch, Geometrie und `window_id` sind Pflicht. Die Herkunft (`Fenster`/`Raum`/`Global`) wird aus der aktuellen Konfiguration abgeleitet und nie gespeichert; das Panel zeigt sie als Badges im Fenster-Editor, `get_config`, `save_draft` und `preview_current` liefern sie mit.
+
+Auch die Innentemperatur wird auf allen drei Ebenen aufgelöst: `indoor_entity_ids[window]` (Fenster-Override) → `rooms[].indoor_entity_id` → `defaults.indoor_entity_id`. Fehlt die Bindung auf allen Ebenen, hat das Fenster keine Innentemperatur (Modi bleiben `UNKNOWN` wie bisher). Im Panel gibt es dafür die Sektion **Einstellungen** (globale Defaults, Innentemperatur, Räume anlegen/bearbeiten), den Raum-Editor und die Override-Felder im Fenster-Editor; Leeren eines Feldes bedeutet „erben“. Räume sind auf 64, Fenster auf 512 begrenzt; ein fehlender Regelwert auf allen Ebenen wird mit Feld- und Fensterpfad abgelehnt (eine fehlende Innentemperatur-Bindung ist gültig und ergibt keine Innentemperatur).
+
+Die Raumzuordnung eines Fensters (`room_id`) stammt derzeit aus Entry-/Import-Daten; ein Panel-Formular zum Zuweisen von Fenstern zu Räumen gibt es noch nicht.
+
+Alle Änderungen an Defaults, Räumen und Fenstereinstellungen (Schwellen, Temperaturwerte, Overrides) werden als per-User-Draft gespeichert, geprüft und mit `apply_draft` **ohne Reload** live übernommen. Nur strukturelle Änderungen am Fenster-Set (Fenster hinzufügen/entfernen) melden `reload_required`. Das alte flache Entry-Format ohne `defaults`/`rooms` bleibt gültig; Bestandsentitäten und der Schattenbetrieb (`solar_*`) sind unverändert.
+
 ## Legacy import per CLI
 
 One-off import of the legacy `sun.yaml` `FENSTER` mapping (21 expected window IDs, strict validation, input never modified):
