@@ -276,6 +276,11 @@ async def handle_get_config(
             "entry_id": entry_id,
             "revision": runtime.config_revision,
             "config": entry_data(parsed.name, parsed, include_revision=False),
+            "defaults": copy.deepcopy(parsed.defaults),
+            "rooms": [room.to_dict() for room in parsed.rooms],
+            "origins": copy.deepcopy(parsed.origins),
+            "effective_indoor": dict(parsed.effective_indoor),
+            "indoor_origins": dict(parsed.indoor_origins),
             "draft": copy.deepcopy(draft) if draft is not None else None,
         },
     )
@@ -472,14 +477,7 @@ async def handle_apply_draft(
         w.window_id for w in runtime.config.windows
     }
     new_revision = current_revision + 1
-    new_parsed = ParsedConfig(
-        engine_config=parsed_draft.engine_config,
-        snapshot_config=parsed_draft.snapshot_config,
-        thermal=parsed_draft.thermal,
-        revision=new_revision,
-        name=parsed_draft.name,
-        elevation_m=parsed_draft.elevation_m,
-    )
+    new_parsed = _dc_replace(parsed_draft, revision=new_revision)
     new_data = entry_data(new_parsed.name, new_parsed)
 
     try:

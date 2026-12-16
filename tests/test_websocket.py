@@ -1240,7 +1240,8 @@ async def test_preview_current_honors_draft_entity_bindings(
         "unavailable",
         {"unit_of_measurement": "W/m\u00b2"},
     )
-    hass.states.async_set("sensor.repointed_ghi", "800", {"unit_of_measurement": "W/m\u00b2"})
+    # A low-but-plausible value keeps the clear-sky check valid in winter.
+    hass.states.async_set("sensor.repointed_ghi", "100", {"unit_of_measurement": "W/m\u00b2"})
     await hass.async_block_till_done()
     store = store_of(hass)
     builder = store["coordinator"].builder
@@ -1561,3 +1562,202 @@ async def test_get_day_chart_errors_are_results(hass, hass_ws_client, monkeypatc
         },
     )
     assert no_draft["error"] == "no_draft"
+
+
+# --- Layered configuration over WebSocket (Task A) ---
+
+
+def make_layered_data() -> dict:
+    data = make_data(("w1", "w2"))
+    data["defaults"] = {
+        "schwelle_poa_an": 300.0,
+        "temp_innen_a": 22.0,
+        "indoor_entity_id": "sensor.indoor_default",
+    }
+    data["rooms"] = [
+        {
+            "id": "wohnzimmer",
+            "name": "Wohnzimmer",
+            "indoor_entity_id": "sensor.indoor_room",
+            "overrides": {"schwelle_poa_an": 320.0, "temp_innen_a": 24.0},
+        }
+    ]
+    w1 = data["windows"][0]
+    w1["room_id"] = "wohnzimmer"
+    del w1["schwelle_poa_an"]
+    del w1["temp_innen_a"]
+    w2 = data["windows"][1]
+    del w2["temp_innen_a"]
+    data["indoor_entity_ids"] = {}
+    return data
+
+
+async def test_get_config_exposes_layered_defaults_rooms_origins_and_indoor(
+    hass, hass_ws_client
+) -> None:
+    await setup_entry(hass, make_layered_data())
+    client = await hass_ws_client()
+    result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+
+    assert result["defaults"] == {
+        "schwelle_poa_an": 300.0,
+        "temp_innen_a": 22.0,
+        "indoor_entity_id": "sensor.indoor_default",
+    }
+    assert result["rooms"] == [
+        {
+            "id": "wohnzimmer",
+            "name": "Wohnzimmer",
+            "indoor_entity_id": "sensor.indoor_room",
+            "overrides": {"schwelle_poa_an": 320.0, "temp_innen_a": 24.0},
+        }
+    ]
+    assert result["origins"]["w1"]["schwelle_poa_an"] == "room"
+    assert result["origins"]["w1"]["temp_innen_a"] == "room"
+    assert result["origins"]["w1"]["temp_aussen_a"] == "window"
+    assert result["origins"]["w2"]["temp_innen_a"] == "default"
+    assert result["effective_indoor"] == {
+        "w1": "sensor.indoor_room",
+        "w2": "sensor.indoor_default",
+    }
+    assert result["indoor_origins"] == {"w1": "room", "w2": "default"}
+
+    # The config draft shape keeps the raw layered form (no resolved fields).
+    window = result["config"]["windows"][0]
+    assert window["room_id"] == "wohnzimmer"
+    assert "schwelle_poa_an" not in window
+    assert "temp_innen_a" not in window
+    assert "temp_innen_a" not in result["config"]["windows"][1]
+    assert result["config"]["defaults"]["schwelle_poa_an"] == 300.0
+    assert result["config"]["rooms"][0]["overrides"]["schwelle_poa_an"] == 320.0
+    assert "origins" not in result["config"]
+    assert len(json.dumps(result)) < 50_000
+
+
+async def test_save_draft_accepts_layered_shape_and_rejects_invalid(hass, hass_ws_client) -> None:
+    await setup_entry(hass, make_layered_data())
+    client = await hass_ws_client()
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    draft = draft_from_config(config_result["config"])
+    draft["rooms"][0]["overrides"]["schwelle_poa_an"] = 360.0
+    draft["defaults"]["temp_aussen_a"] = 12.0
+
+    saved = await ws_result(
+        client, {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": draft}
+    )
+    assert saved["saved"] is True
+    after = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    stored = after["draft"]
+    assert stored["rooms"][0]["overrides"]["schwelle_poa_an"] == 360.0
+    assert stored["defaults"]["temp_aussen_a"] == 12.0
+    assert stored["windows"][0]["room_id"] == "wohnzimmer"
+    assert "schwelle_poa_an" not in stored["windows"][0]
+
+    bad_override = copy.deepcopy(draft)
+    bad_override["rooms"][0]["overrides"]["schwelle_poa_an"] = -5.0
+    rejected = await ws_result(
+        client, {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": bad_override}
+    )
+    assert rejected["saved"] is False
+    assert rejected["error"] == "invalid_config"
+    assert "schwelle_poa_an" in rejected["message"]
+
+    bad_room_ref = copy.deepcopy(draft)
+    bad_room_ref["windows"][0]["room_id"] = "ghost_room"
+    rejected_ref = await ws_result(
+        client, {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": bad_room_ref}
+    )
+    assert rejected_ref["saved"] is False
+    assert rejected_ref["error"] == "invalid_config"
+    assert "room_id" in rejected_ref["message"]
+
+    bad_default = copy.deepcopy(draft)
+    bad_default["defaults"]["nope"] = 1.0
+    rejected_default = await ws_result(
+        client, {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": bad_default}
+    )
+    assert rejected_default["saved"] is False
+    assert rejected_default["error"] == "invalid_config"
+    assert "nope" in rejected_default["message"]
+
+
+async def test_apply_draft_room_and_default_edits_are_non_structural(
+    hass, hass_ws_client, monkeypatch
+) -> None:
+    await setup_entry(hass, make_layered_data())
+    store = store_of(hass)
+    runtime = store["runtime"]
+    reload_spy = AsyncMock(return_value=True)
+    monkeypatch.setattr(hass.config_entries, "async_reload", reload_spy)
+
+    client = await hass_ws_client()
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    draft = draft_from_config(config_result["config"])
+    draft["rooms"][0]["overrides"]["schwelle_poa_an"] = 420.0
+    draft["defaults"]["temp_innen_a"] = 25.0
+    draft["rooms"].append(
+        {
+            "id": "kueche",
+            "name": "Küche",
+            "indoor_entity_id": "sensor.indoor_kueche",
+            "overrides": {"temp_innen_a": 20.0},
+        }
+    )
+
+    applied = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/apply_draft",
+            "entry_id": ENTRY_ID,
+            "expected_revision": 0,
+            "draft": draft,
+        },
+    )
+    await hass.async_block_till_done()
+    assert applied == {"applied": True, "revision": 1, "reload_required": False}
+    reload_spy.assert_not_awaited()
+    assert store["runtime"] is runtime
+    assert runtime.config_revision == 1
+    windows = {window.window_id: window for window in runtime.config.windows}
+    assert windows["w1"].schwelle_poa_an == pytest.approx(420.0)
+    assert windows["w1"].temp_innen_a == pytest.approx(24.0)
+    assert windows["w2"].temp_innen_a == pytest.approx(25.0)
+
+    entry = hass.config_entries.async_get_entry(ENTRY_ID)
+    assert entry.data["windows"][0]["room_id"] == "wohnzimmer"
+    assert "schwelle_poa_an" not in entry.data["windows"][0]
+    assert "temp_innen_a" not in entry.data["windows"][0]
+    assert entry.data["rooms"][0]["overrides"]["schwelle_poa_an"] == 420.0
+    assert entry.data["defaults"]["temp_innen_a"] == 25.0
+    assert [room["id"] for room in entry.data["rooms"]] == ["wohnzimmer", "kueche"]
+
+    after = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    assert after["origins"]["w1"]["schwelle_poa_an"] == "room"
+    assert after["origins"]["w2"]["temp_innen_a"] == "default"
+    assert after["effective_indoor"]["w2"] == "sensor.indoor_default"
+
+    # Assigning an existing window to another room changes no window id set:
+    # still non-structural, and the effective indoor map follows live.
+    second = draft_from_config(after["config"])
+    for window in second["windows"]:
+        if window["window_id"] == "w2":
+            window["room_id"] = "kueche"
+    applied2 = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/apply_draft",
+            "entry_id": ENTRY_ID,
+            "expected_revision": 1,
+            "draft": second,
+        },
+    )
+    await hass.async_block_till_done()
+    assert applied2 == {"applied": True, "revision": 2, "reload_required": False}
+    reload_spy.assert_not_awaited()
+    windows_after = {window.window_id: window for window in runtime.config.windows}
+    assert windows_after["w2"].temp_innen_a == pytest.approx(20.0)
+    assert store["snapshot_config"].indoor_entity_ids["w2"] == "sensor.indoor_kueche"
+    after2 = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    assert after2["origins"]["w2"]["temp_innen_a"] == "room"
+    assert after2["effective_indoor"]["w2"] == "sensor.indoor_kueche"
+    assert after2["indoor_origins"]["w2"] == "room"
