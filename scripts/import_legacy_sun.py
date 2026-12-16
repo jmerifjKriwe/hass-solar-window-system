@@ -359,6 +359,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     path = Path(args.path)
+    if args.output and Path(args.output).resolve() == path.resolve():
+        print(
+            f"error: --output must not overwrite the input file: {path}",
+            file=sys.stderr,
+        )
+        return 2
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -374,7 +380,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {err}", file=sys.stderr)
         return 2
 
-    payload = json.dumps(draft, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    try:
+        payload = json.dumps(draft, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    except (TypeError, ValueError) as err:
+        print(f"error: draft is not JSON-serializable: {err}", file=sys.stderr)
+        return 2
     if args.output:
         try:
             Path(args.output).write_text(payload, encoding="utf-8")

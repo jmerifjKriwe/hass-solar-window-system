@@ -207,6 +207,27 @@ def test_missing_fenster_block_rejected() -> None:
         imp.parse_legacy_windows("no windows here", expected_ids=FIXTURE_IDS)
 
 
+def test_double_hash_comment_form_rejected_loudly() -> None:
+    # Only the single "# " instance form is supported (documented): a
+    # "## " prefixed text normalizes to "# FENSTER ..." and must fail
+    # loudly instead of parsing something else.
+    double_commented = "".join(
+        "#" + line for line in _commented(_fixture_text()).splitlines(keepends=True)
+    )
+    with pytest.raises(ValueError, match="FENSTER"):
+        imp.parse_legacy_windows(double_commented, expected_ids=FIXTURE_IDS)
+
+
+def test_triple_quoted_string_limitation_fails_loudly() -> None:
+    # The scanner is strings-aware for single/double quotes but not for
+    # triple quotes; an apostrophe inside a triple-quoted value can unbalance
+    # it. The limitation must surface as a clear error, never as a silently
+    # truncated literal.
+    text = "FENSTER = {'eg_atelier_sued': {'name': '''it's {weird}'''}}"
+    with pytest.raises(ValueError, match="unbalanced"):
+        imp.parse_legacy_windows(text, expected_ids={"eg_atelier_sued"})
+
+
 def test_duplicate_window_id_rejected() -> None:
     text = "FENSTER = {'eg_atelier_sued': {}, 'eg_atelier_sued': {}}"
     with pytest.raises(ValueError, match="eg_atelier_sued"):
@@ -332,6 +353,35 @@ def test_cli_stdout_valid_json_deterministic(capsys, monkeypatch) -> None:
     assert [w["window_id"] for w in parsed["windows"]] == sorted(FIXTURE_IDS)
     redumped = json.dumps(parsed, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     assert outputs[0] == redumped
+
+
+def test_cli_never_overwrites_input_via_output(capsys, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(imp, "EXPECTED_WINDOW_IDS", FIXTURE_IDS)
+    source = tmp_path / "sun.yaml"
+    source.write_bytes(FIXTURE.read_bytes())
+    before = source.read_bytes()
+    code = imp.main([str(source), "--output", str(source)])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "overwrite the input" in captured.err
+    assert captured.out == ""
+    assert source.read_bytes() == before
+
+
+def test_cli_non_json_native_unknown_key_exit_2(capsys, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(imp, "EXPECTED_WINDOW_IDS", FIXTURE_IDS)
+    text = _fixture_text().replace(
+        "'name': 'EG Atelier - Süd',",
+        "'name': 'EG Atelier - Süd', 'legacy_set': {1, 2},",
+        1,
+    )
+    source = tmp_path / "sun.yaml"
+    source.write_text(text, encoding="utf-8")
+    code = imp.main([str(source)])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "not JSON-serializable" in captured.err
+    assert captured.out == ""
 
 
 def test_cli_output_file_and_input_unchanged(capsys, tmp_path, monkeypatch) -> None:
