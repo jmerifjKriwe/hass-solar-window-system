@@ -1,4 +1,9 @@
-"""Tests for window geometry, physical visibility and window heat load."""
+"""Tests for window geometry, physical visibility and window heat load.
+
+Overhang shading, the glazing g-value and the effective glass area are
+covered analytically with hand-computed values: pvlib has no overhang model,
+so there is no reference fixture for them.
+"""
 
 from __future__ import annotations
 
@@ -148,6 +153,19 @@ def test_overhang_offset_reduces_shading_and_clamps() -> None:
     # The 1.0 m depth at 60° drops 1.732 m over a 0.5 m opening, so the entire
     # 0.4 m glass height is shaded.
     assert full_load.shading_factor == 0.0
+
+
+def test_overhang_uses_vertical_plane_profile_for_tilted_geometry() -> None:
+    # Documented v1 limitation: the overhang profile angle is the vertical-plane
+    # formula regardless of tilt, so only POA/visibility react to tilt_deg.
+    sun = SunPosition(elevation_deg=60.0, azimuth_deg=180.0, day_of_year=172)
+    vertical = south_geometry(shade_depth_m=0.5, tilt_deg=90.0)
+    tilted = south_geometry(shade_depth_m=0.5, tilt_deg=70.0)
+
+    vertical_load = window_load(vertical, sun, make_poa(sun, Surface(180.0, 90.0)), g_value=0.6)
+    tilted_load = window_load(tilted, sun, make_poa(sun, Surface(180.0, 70.0)), g_value=0.6)
+
+    assert tilted_load.shading_factor == pytest.approx(vertical_load.shading_factor)
 
 
 def test_overhang_frame_absorbs_shadow_and_glass_height_is_reference() -> None:

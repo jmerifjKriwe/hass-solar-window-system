@@ -258,6 +258,16 @@ def test_site_config_elevation_defaults_validates_and_is_last_field() -> None:
             SiteConfig(latitude_deg=50.0, longitude_deg=8.0, elevation_m=bad)
 
 
+def test_site_config_stores_elevation_as_float() -> None:
+    from_string = SiteConfig(50.0, 8.0, elevation_m="1234.5")  # type: ignore[arg-type]
+    from_int = SiteConfig(50.0, 8.0, elevation_m=100)
+
+    assert from_string.elevation_m == 1234.5
+    assert isinstance(from_string.elevation_m, float)
+    assert from_int.elevation_m == 100.0
+    assert isinstance(from_int.elevation_m, float)
+
+
 def test_engine_package_has_no_homeassistant_imports() -> None:
     engine_dir = (
         Path(__file__).resolve().parents[2] / "custom_components" / "solar_window_system" / "engine"

@@ -10,7 +10,9 @@ from pathlib import Path
 import pytest
 
 from custom_components.solar_window_system.engine.irradiance import (
+    SOLAR_CONSTANT_WM2,
     PoaIrradiance,
+    _extraterrestrial_normal_wm2,
     clearness_index,
     poa_irradiance,
 )
@@ -63,6 +65,13 @@ def test_fixture_metadata() -> None:
 def test_sun_position_carries_day_of_year() -> None:
     sun = sun_position(SITE, datetime(2026, 6, 21, 11, 30, tzinfo=UTC))
     assert sun.day_of_year == 172
+
+
+def test_extraterrestrial_normal_falls_back_to_solar_constant_and_validates_day() -> None:
+    assert _extraterrestrial_normal_wm2(None) == pytest.approx(SOLAR_CONSTANT_WM2)
+    for bad_day in (-1, 0, 367):
+        with pytest.raises(ValueError):
+            _extraterrestrial_normal_wm2(bad_day)
 
 
 def test_poa_dataclass_exposes_diffuse_sum() -> None:
@@ -129,6 +138,8 @@ def test_haydavies_sky_diffuse_matches_pvlib_within_one_wm2() -> None:
         ), case["label"]
         assert poa.total_wm2 is not None
         assert poa.total_wm2 == pytest.approx(float(expected["total_wm2"]), abs=1.1), case["label"]
+
+    assert max_deviation <= 1.0
 
 
 def test_south_east_west_facades_react_to_sun_direction() -> None:

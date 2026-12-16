@@ -127,6 +127,9 @@ class SiteConfig:
             raise ValueError(
                 f"elevation_m must be finite and in [-500, 9000], got {self.elevation_m!r}"
             )
+        # Store the validated numeric value: a string input must not survive
+        # into clear-sky arithmetic (TypeError) just because float() accepted it.
+        object.__setattr__(self, "elevation_m", elevation)
 
 
 @dataclass(frozen=True, slots=True)
