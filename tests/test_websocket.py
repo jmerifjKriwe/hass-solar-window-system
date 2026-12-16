@@ -511,6 +511,51 @@ async def test_run_simulation_manual_diff(hass, hass_ws_client) -> None:
     assert interval["end"] == "2026-06-21T13:30:00+00:00"
 
 
+def test_run_chunked_stops_between_engine_chunks(monkeypatch) -> None:
+    import custom_components.solar_window_system.websocket_api as ws_api
+    from custom_components.solar_window_system.config import parse_entry_data
+    from custom_components.solar_window_system.engine.model import Snapshot
+
+    config = parse_entry_data(make_data()).engine_config
+    base = datetime(2026, 6, 21, 0, 0, tzinfo=UTC)
+    snapshots = tuple(
+        Snapshot(taken_at=base + timedelta(minutes=15 * index), readings={}) for index in range(201)
+    )
+    cancel_event = threading.Event()
+    chunk_sizes: list[int] = []
+    real_run_series = ws_api.run_series
+
+    def run_and_cancel(chunk, *args, **kwargs):
+        chunk_sizes.append(len(chunk))
+        cancel_event.set()
+        return real_run_series(chunk, *args, **kwargs)
+
+    monkeypatch.setattr(ws_api, "run_series", run_and_cancel)
+    with pytest.raises(ws_api._SimulationCancelledError):
+        ws_api._run_chunked(snapshots, config, cancel_event)
+    # First 200-snapshot chunk ran; the cancel check stopped chunk two.
+    assert chunk_sizes == [200]
+
+
+async def test_run_simulation_single_point_unknown_share_is_null(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+    result = await ws_result(
+        client,
+        {
+            "type": f"{DOMAIN}/run_simulation",
+            "entry_id": ENTRY_ID,
+            "source": "manual",
+            "job_id": "job_single",
+            "snapshots": _manual_snapshots()[:1],
+            "config": "active",
+        },
+    )
+    assert result["points"] == 1
+    # Zero held duration: the share is undefined, not a count-based 0/1.
+    assert result["runs"]["active"]["w1"]["shading"]["unknown_share"] is None
+
+
 async def test_run_simulation_unsupported_source_and_too_large(hass, hass_ws_client) -> None:
     await setup_entry(hass)
     client = await hass_ws_client()

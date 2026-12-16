@@ -775,8 +775,9 @@ def _run_summary(run: SimulationRun) -> dict[str, dict[str, dict[str, Any]]]:
     on_hours sums the held durations of ON decisions (entry i holds until
     entry i+1; the last entry contributes no duration) divided by 3600.
     unknown_share is the duration-weighted share of UNKNOWN decisions
-    over the same held durations (count-based for a single entry, whose
-    held duration is zero). Intervals are maximal constant-decision
+    over the same held durations; with zero total duration (a single
+    entry) it is None, never a silent count-based denominator switch.
+    Intervals are maximal constant-decision
     stretches capped at MAX_INTERVALS_PER_KEY, each carrying the mode /
     reason code / reason text key of the trace at the stretch start.
     """
@@ -796,12 +797,7 @@ def _run_summary(run: SimulationRun) -> dict[str, dict[str, dict[str, Any]]]:
                 on_seconds += duration
             if decision is Decision.UNKNOWN:
                 unknown_seconds += duration
-        if total_seconds > 0:
-            unknown_share = unknown_seconds / total_seconds
-        elif decisions:
-            unknown_share = sum(1 for d in decisions if d is Decision.UNKNOWN) / len(decisions)
-        else:
-            unknown_share = 0.0
+        unknown_share = unknown_seconds / total_seconds if total_seconds > 0 else None
 
         intervals: list[dict[str, Any]] = []
         stretch_start: int | None = None

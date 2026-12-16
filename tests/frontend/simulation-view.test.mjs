@@ -1,5 +1,6 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 
 import {
   buildSimulationRequest,
@@ -233,6 +234,12 @@ describe("summarizeSimulationResult", () => {
     assert.equal(row.intervals[1].reasonTextKey, null);
   });
 
+  test("renders the backend load source line", () => {
+    const model = summarizeSimulationResult(recorderResult());
+    assert.equal(model.loadSource, "recorder");
+    assert.match(renderSimulationResultHtml(model), /Ladequelle: recorder/);
+  });
+
   test("source mix gets per-source labels and keeps zero counts from backend", () => {
     const model = summarizeSimulationResult(recorderResult());
     const bySource = Object.fromEntries(model.sourceMix.map((s) => [s.source, s]));
@@ -372,10 +379,6 @@ describe("fix round 1 regressions (I3/I4)", () => {
     assert.match(built.msg.end, /Z$/);
     assert.equal(built.msg.start, new Date("2026-06-01T00:00").toISOString());
     assert.equal(built.msg.end, new Date("2026-06-01T23:59").toISOString());
-    if (new Date("2026-06-01T12:00:00").getTimezoneOffset() !== 0) {
-      assert.notEqual(built.msg.start, "2026-06-01T00:00");
-      assert.notEqual(built.msg.start, "2026-06-01T00:00:00.000");
-    }
     const aware = buildSimulationRequest({
       entryId: ENTRY,
       jobId: "jtz2",
@@ -386,6 +389,26 @@ describe("fix round 1 regressions (I3/I4)", () => {
     assert.equal(aware.ok, true);
     assert.equal(aware.msg.start, "2026-05-31T22:00:00.000Z");
     assert.equal(aware.msg.end, "2026-06-01T22:00:00.000Z");
+  });
+
+  test("I4: non-UTC picker times convert as local instants in a fixed TZ", () => {
+    // The host TZ must not decide whether this assertion runs: a child
+    // process with TZ=Europe/Berlin pins the non-UTC conversion.
+    const moduleUrl = new URL(
+      "../../custom_components/solar_window_system/frontend/simulation-view.js",
+      import.meta.url,
+    ).href;
+    const script = `
+      import { buildSimulationRequest } from ${JSON.stringify(moduleUrl)};
+      const built = buildSimulationRequest({ entryId: "e", jobId: "j", source: "recorder",
+        start: "2026-06-01T00:00", end: "2026-06-01T23:59" });
+      console.log(built.msg.start, built.msg.end);
+    `;
+    const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      env: { ...process.env, TZ: "Europe/Berlin" },
+      encoding: "utf8",
+    }).trim();
+    assert.equal(out, "2026-05-31T22:00:00.000Z 2026-06-01T21:59:00.000Z");
   });
 
   test("I3: active-only run intervals render single-sided from their real decision", () => {
