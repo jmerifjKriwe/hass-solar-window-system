@@ -29,7 +29,15 @@ This project uses **Conventional Commits** for automated changelog generation an
 ## Scope
 
 Optional - should be the area of the codebase affected:
+- `engine`: Pure rules/physics (engine/)
 - `coordinator`: Solar calculation coordinator
+- `runtime`: Decision runtime and state ownership
+- `snapshot`: Snapshot builder and sensor specs
+- `websocket`: WebSocket API commands
+- `panel`: Admin panel frontend/backend
+- `acceptance`: Acceptance replay report/scripts
+- `history`: Recorder/archive loaders
+- `import`: Legacy sun.yaml import
 - `sensor`: Sensor entities
 - `store`: Configuration storage
 - `const`: Constants and configuration
@@ -43,12 +51,12 @@ Optional - should be the area of the codebase affected:
 
 ### Good Commits
 ```bash
-feat(coordinator): add diffuse radiation estimation
-fix(sensor): resolve device info missing for window sensors
-docs(readme): update installation instructions
-ci(workflow): upgrade to python 3.14
-chore(deps): update homeassistant to 2026.2.3
-feat(api)!: remove deprecated endpoint
+feat(engine): add hysteresis to the thermal release
+fix(websocket): bound the statistics fetch to 31-day chunks
+docs(migration): update the cutover runbook
+ci: upgrade to python 3.14
+chore(deps): update homeassistant to 2026.12.2
+feat(websocket)!: remove deprecated endpoint
 ```
 
 ### Bad Commits (avoid these)
