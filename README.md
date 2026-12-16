@@ -1,157 +1,94 @@
 # Solar Window System
 
-A Home Assistant custom component that calculates solar energy on windows and provides intelligent shading recommendations based on weather conditions, temperature thresholds, and configurable scenarios.
+A Home Assistant custom integration that recommends window actions — shading, closing windows, ventilating, wind cooling — from a physical solar model (sun position + window geometry, Hay-Davies plane-of-array irradiance), live sensor readings, and debounced decision rules. All configuration happens in an admin sidebar panel: edit a draft, preview it against live data, apply it without reload, and simulate it against recorded or archived history before anything goes live.
 
-## Features
+> **Breaking change (rebuild):** This is a complete rewrite. Config entries, entities, and YAML from the previous `solar_window_system` v2.1.4 implementation are **incompatible** — there is no upgrade path for existing entries. Install fresh (see [docs/MIGRATION.md](docs/MIGRATION.md)) and re-enter or import your windows (see [Legacy import per CLI](#legacy-import-per-cli)). The old integration is not installed on the target instance, so no entry migration is needed or possible. Requires **Home Assistant 2026.12.2**.
 
-- **100% UI-Based Configuration**: No YAML required - complete setup through Home Assistant UI
-- **Multi-Step Config Flow**: Guided setup with global sensors, groups, and individual windows
-- **Hierarchical Structure**: Global → Groups → Windows with inheritance and overrides
-- **"Set & Forget" Physical Properties**: Configure geometry once via Config Flow
-- **"Tweak & Play" Thresholds**: Adjust thresholds and scenarios dynamically via dashboard entities
-- **Shading Recommendations**: Smart "Shading Recommended" binary sensors with 3 scenarios:
-  - Inside Temperature: Current indoor comfort levels
-  - Outside Temperature: Outdoor conditions  
-  - Weather Forecast: Predictive based on forecasted temperatures
-- **Weather Override**: Master override via weather warning sensor disables all recommendations
-- **Aggregated Readings**: Energy and shading status at window, group, and global levels
+## What it is
 
-## Installation
-
-### Via HACS
-
-1. Open HACS in Home Assistant
-2. Go to "Integrations"
-3. Click the three dots in the top right corner
-4. Select "Custom repositories"
-5. Add this repository URL: `https://github.com/jmerifjKriwe/solar-window-system`
-6. Select "Integration" as the category
-7. Click "Add"
-8. Search for "Solar Window System" and install it
-9. Restart Home Assistant
-10. Go to "Settings" > "Devices & Services"
-11. Click "Add Integration"
-12. Search for "Solar Window System"
-13. Follow the configuration wizard
-
-### Manual Installation
-
-1. Copy the `custom_components/solar_window_system` directory to your Home Assistant `custom_components` directory
-2. Restart Home Assistant
-3. Go to "Settings" > "Devices & Services"
-4. Click "Add Integration"
-5. Search for "Solar Window System"
-6. Follow the configuration wizard
-
-## Configuration
-
-### Initial Setup (Config Flow)
-
-1. **Global Setup**: Select required sensors and set default window properties
-   - Solar irradiance sensor (required)
-   - Outdoor temperature sensor (required)
-   - Optional: Indoor temperature, diffuse irradiance, weather warning
-
-2. **Add Groups** (Subentry Flow): Create logical groups
-   - Room groups: With indoor temperature sensor
-   - Orientation groups: Summary by cardinal direction
-   - Group properties can be inherited by windows
-
-3. **Add Windows** (Subentry Flow): Configure each window
-   - Geometry: Width, height, azimuth, visible range
-   - Properties: g-value, frame width, window recess, shading depth
-   - Group assignment for inheritance
-
-### Reconfiguration
-
-Use "Reconfigure" in the integration settings to:
-- Change global sensors
-- Adjust default properties
-- Add/remove groups and windows via subentries
-
-## "Set & Forget" vs "Tweak & Play"
-
-### Set & Forget (Physical Properties)
-Configured once via Config Flow:
-- **Geometry**: Window size, orientation, visible range
-- **Physical Properties**: g-value, frame width, shading depth
-- These values rarely change and are stored in the Config Entry
-
-### Tweak & Play (Behavioral Thresholds)
-Dynamically adjustable via dashboard entities:
-- **Number Entities**: Thresholds for indoor/outdoor temperature, forecast, solar energy
-- **Switch Entities**: Toggle the 3 scenarios on/off
-- **Button Entities**: Reset overrides per window/group
-- Changes are active immediately and persistently saved
+- **Decision engine** (`custom_components/solar_window_system/engine/`): pure Python, no Home Assistant imports, testable under a bare interpreter. A physical visibility/irradiance model feeds the rules; the thermal model is never an input to any rule in any policy (live, replay, or forecast). Missing or stale readings yield `UNKNOWN` — no event is invented, the last confirmed state is held; at night recommendations are off.
+- **Integration runtime**: snapshot builder (entity bindings + freshness rules), coordinator, restore-aware runtime (confirmed state survives restarts without reloads or spurious triggers), WebSocket API, and the admin panel.
+- **History & simulation**: recorded (recorder) and archived (Open-Meteo archive) loaders with bounds and cancellation, plus an acceptance replay report generated from archived days (see [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)).
 
 ## Entities
 
-### Sensor Entities (Power/W)
-- `{window} Direct Energy`: Direct solar radiation
-- `{window} Diffuse Energy`: Diffuse radiation from the sky
-- `{window} Combined Energy`: Total solar heat load
-- Group and Global variants for aggregation
+Created per window × rule as **binary sensors** with `solar_*` entity IDs (shadow mode — they collide with nothing, in particular not with legacy `binary_sensor.beschattung_*`):
 
-### Binary Sensor Entities
-- `{window/Group/Global} Shading Recommended`: ON when shading is recommended
-  - Icon: mdi:blinds-closed (ON) / mdi:blinds-open (OFF)
-  - Device Class: window
+| Entity ID pattern | Meaning (display name) |
+|---|---|
+| `binary_sensor.solar_<window_id>_shading` | Shading recommended (“… Beschattung”) |
+| `binary_sensor.solar_<window_id>_close_window` | Close the window (“… Fenster schließen”) |
+| `binary_sensor.solar_<window_id>_ventilate` | Ventilate (“… Lüften”) |
+| `binary_sensor.solar_<window_id>_wind_cooling` | Wind cooling opportunity (“… Windkühlung”) |
 
-### Config Entities (Number)
-Thresholds for each window/group/global:
-- `Indoor Temperature Threshold`: Trigger for indoor overheating (default: 24°C)
-- `Outdoor Temperature Threshold`: Trigger for outdoor conditions (default: 25°C)
-- `Forecast Temperature Threshold`: Proactive shading (default: 28°C)
-- `Solar Energy Threshold`: Minimum heat load for recommendation (default: 300 W/m²)
+States are `on`/`off`/`unknown` (confirmed state read from the runtime; restore replays the last written state after a restart). Attributes are minimal (`window_id`, `rule` only). There is deliberately **no `device_class: opening`** — automations must not treat recommendations as window-opening events.
 
-### Config Entities (Switch)
-Scenario toggles for each window/group/global:
-- `Scenario: Indoor Temperature`: Indoor temp check on/off
-- `Scenario: Outdoor Temperature`: Outdoor temp check on/off
-- `Scenario: Weather Forecast`: Forecast check on/off
+Quality/diagnostic entities (singleton entry):
 
-### Config Entities (Button)
-- `Reset Overrides`: Clears all dynamic overrides, reverts to default values
+- `binary_sensor.solar_data_problem` — “Data problem”: on unless the last applied result contained no `UNKNOWN` raw decision.
+- `sensor.solar_data_status` — “Data status” (`ok` / `degraded` / `unknown`).
 
-## Shading Recommendation Logic
+Note the implemented naming: recommendation names are German, the quality entities and the sidebar title (“Solar Window System”) are English. That asymmetry is a known, deferred minor (see [docs/MIGRATION.md](docs/MIGRATION.md#11-bekannte-einschränkungen)).
 
-### Master Override
-Weather warning sensor (optional): When ON, **all** shading recommendations are suppressed.
+## Panel
 
-### Scenario Logic (OR combination)
-Shading is recommended when:
-1. **Indoor Temperature Scenario** ACTIVE: `indoor_temp > threshold_indoor`
-2. **Outdoor Temperature Scenario** ACTIVE: `outdoor_temp > threshold_outdoor`
-3. **Forecast Scenario** ACTIVE: `forecast_high > threshold_forecast` AND `indoor_temp > threshold_forecast - 2`
+Admin-only sidebar panel **“Solar Window System”** (`panel_custom`, `require_admin=True`, URL path `solar-window-system`, assets served with cache headers disabled and versioned by the manifest version). It never computes rules in the browser — the backend evaluates, the panel renders.
 
-**AND** at least one scenario triggers **AND** `solar_energy > threshold_radiation`
+- **Live & debug**: current recommendations per window, reason traces, sun position, and data-quality state (polled `solar_window_system/get_state` every 5 s during editing).
+- **Day diagrams**: per-window day chart (`get_day_chart`) with backend-computed POA (beam/diffuse) and shading bands; gaps stay gaps (NO irradiance fallback plotted).
+- **Draft editing**: per-user drafts (not per-connection) with revision compare-and-swap. `save_draft` → `preview_current` (cloned builder, live state untouched) → `apply_draft` persists first, then swaps the live config synchronously **without reload for non-structural changes**; structural changes (windows added/removed — including the first import) report `reload_required` and offer an explicit admin **entry-reload** command (`reload_integration`, not an HA restart). `discard_draft` drops the draft. Rule diagrams explain each setting and its trace effect. A fresh entry with zero windows shows a **“Fenster importieren”** intake section in the live view (paste legacy JSON → import into draft → apply; no auto-apply) — there is no manual add-window form yet. Entity bindings are **not** panel-editable: they come from the config flow defaults (`DEFAULT_ENTITY_IDS`) and are carried into every draft from the current config; `dhi` has no default binding (the engine falls back to an Erbs diffuse estimate).
+- **Simulation**: run a draft or the active config against history (`run_simulation` / `cancel_simulation`) from recorder data (15-min grid, raw), the archive (hourly, statistics path for large ranges), or manual series. Results show held durations/intervals per window × rule, `UNKNOWN` share, source mix, and `not_live_equivalent` / `resolution_limited` badges. Work is bounded (preflight > 20,000 points rejected before any DB/HTTP access), computed in the executor, and cancellable.
 
-### Inheritance
-- Window overrides have priority
-- If not set: Group values
-- If not set: Global defaults
-- Button "Reset Overrides" clears Window/Group overrides
+WebSocket commands (namespace `solar_window_system/`): `get_state`, `get_config`, `save_draft`, `discard_draft`, `preview_current`, `apply_draft`, `reload_integration`, `run_simulation`, `cancel_simulation`, `get_day_chart`.
 
-## Development
+## Legacy import per CLI
 
-### DevContainer (Recommended)
+One-off import of the legacy `sun.yaml` `FENSTER` mapping (21 expected window IDs, strict validation, input never modified):
 
-The easiest way to develop is using the VS Code DevContainer:
+```bash
+python scripts/import_legacy_sun.py <path-to-sun.yaml> [--output draft.json]
+```
 
-1. Open the project in VS Code
-2. Press `F1` → "Dev Containers: Reopen in Container"
-3. Wait for the container to build (~2-3 minutes)
-4. Run `scripts/start-ha.sh` to start Home Assistant
-5. Open http://localhost:8123
+Exit `0` on success, `2` with a stderr message on parse/validation errors. Output is a deterministic mergeable subset — `windows`, `indoor_entity_ids`, `legacy_reference`, `source` — validated through the same config parser the panel uses. Old `azimuth_leeway_*` / `elevation_*` values steer nothing in the new engine and are carried only in `legacy_reference`.
 
-See `.devcontainer/README.md` for details.
+The subset is **not** a complete draft: paste it into the panel’s **“Fenster importieren”** section (shown when the entry has zero windows; the same merge is available inside the per-window editor), which strips `legacy_reference`/`source` and injects `name`/`site`/`engine` (plus default `entity_ids`/`thermal`) from the current config before `save_draft`. Verbatim CLI JSON is rejected fail-closed (pinned by test). Nothing is activated automatically.
 
-### Local Development
+## Shadow-mode principle
 
-Alternatively, you can develop locally with:
-- Python 3.14+
-- See `scripts/README.md` for setup instructions
+New `solar_*` entities are inert by design: no automation reads them until you deliberately point one at them. Install the files, restart once (owner OK required), run the config flow and import your windows in the panel (entry reload if structural — not a second HA restart), smoke-check, then switch **one** window in your blueprint, observe, and only then roll out window by window. The window-close notification automation is separate from this integration and switches to `close_window` only after cutover. Exact steps, rollback, and the later `sun.yaml` cleanup checklist: [docs/MIGRATION.md](docs/MIGRATION.md).
+
+## Development & tests
+
+Baseline: Home Assistant **2026.12.2**, Python **3.14.2**, Node (frontend tests, no dependencies).
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-test.txt   # pytest-homeassistant 2026.12.2 + ruff + pyright
+
+# Full suite (needs the .venv with HA, for integration/panel/websocket tests)
+.venv/bin/python3 -m pytest -q
+
+# Engine only, bare interpreter — no HA, no pvlib (in CI this job installs pytest only)
+python3 -m pytest tests/engine -q
+
+# Frontend view-model tests (node --test, no npm install needed)
+node --test tests/frontend/*.test.mjs
+
+# Quality gate: ruff format --check, ruff lint, pyright, full pytest, node tests
+PATH="$PWD/.venv/bin:$PATH" bash scripts/quality-gate.sh
+
+# Package build (sdist + wheel via setuptools, see pyproject.toml)
+.venv/bin/python3 -m build
+```
+
+CI (`.github/workflows/ci.yaml`) runs four jobs: `lint` (ruff + pyright, `requirements-test.txt`), `test` (full `pytest tests/`), `engine` (bare `pytest tests/engine/` with HA verifiably absent), and `frontend` (`node --test tests/frontend/*.test.mjs`).
+
+## Documentation
+
+- [docs/MIGRATION.md](docs/MIGRATION.md) — deployment & shadow-mode runbook (old state, install, the one restart, smoke checklist, per-window cutover, rollback, `sun.yaml` cleanup, known limitations).
+- [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) — replay calibration report (archived heat days, owner review; no invented target values).
+- [QUALITY_GATE.md](QUALITY_GATE.md) · [scripts/README.md](scripts/README.md) · [CLAUDE.md](CLAUDE.md)
 
 ## License
 
-MIT License - see LICENSE file for details
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,101 @@
+{
+  "metadata": {
+    "generator": "scripts/generate_reference_fixtures.py",
+    "pvlib_version": "0.16.1",
+    "site": {
+      "latitude_deg": 50.29,
+      "longitude_deg": 8.87
+    },
+    "tolerance_deg": 0.2,
+    "refraction": "none (geometric topocentric elevation, no atmospheric refraction)",
+    "method": "pvlib.solarposition.spa_python (NREL SPA), altitude=0, pressure=0, temperature=12, delta_t=67.0, how='numpy'; elevation is the geometric topocentric elevation without atmospheric refraction (pressure=0 makes spa.atmospheric_refraction_correction() return 0; verified equal to 90 - zenith and apparent_elevation)",
+    "azimuth_convention": "degrees clockwise from north",
+    "reproduction": "uv venv --python 3.14 /tmp/opencode/pvlib-venv && uv pip install --python /tmp/opencode/pvlib-venv/bin/python pvlib==0.16.1 && /tmp/opencode/pvlib-venv/bin/python scripts/generate_reference_fixtures.py"
+  },
+  "cases": [
+    {
+      "label": "summer_solstice_near_sunrise_below_horizon",
+      "time_utc": "2026-06-21T03:15:00+00:00",
+      "elevation_deg": -0.6716,
+      "azimuth_deg": 50.4565
+    },
+    {
+      "label": "summer_solstice_near_sunrise",
+      "time_utc": "2026-06-21T03:30:00+00:00",
+      "elevation_deg": 1.2133,
+      "azimuth_deg": 53.3342
+    },
+    {
+      "label": "summer_solstice_morning",
+      "time_utc": "2026-06-21T04:00:00+00:00",
+      "elevation_deg": 5.1911,
+      "azimuth_deg": 58.9569
+    },
+    {
+      "label": "summer_solstice_midmorning",
+      "time_utc": "2026-06-21T07:00:00+00:00",
+      "elevation_deg": 32.6167,
+      "azimuth_deg": 91.8024
+    },
+    {
+      "label": "summer_solstice_solar_noon",
+      "time_utc": "2026-06-21T11:30:00+00:00",
+      "elevation_deg": 63.1373,
+      "azimuth_deg": 181.8619
+    },
+    {
+      "label": "summer_solstice_afternoon",
+      "time_utc": "2026-06-21T17:00:00+00:00",
+      "elevation_deg": 21.9179,
+      "azimuth_deg": 280.7507
+    },
+    {
+      "label": "summer_solstice_near_sunset",
+      "time_utc": "2026-06-21T19:30:00+00:00",
+      "elevation_deg": 0.2817,
+      "azimuth_deg": 308.0668
+    },
+    {
+      "label": "winter_solstice_near_sunrise_below_horizon",
+      "time_utc": "2026-12-21T07:15:00+00:00",
+      "elevation_deg": -1.699,
+      "azimuth_deg": 125.9534
+    },
+    {
+      "label": "winter_solstice_near_sunrise",
+      "time_utc": "2026-12-21T07:30:00+00:00",
+      "elevation_deg": 0.2038,
+      "azimuth_deg": 128.8187
+    },
+    {
+      "label": "winter_solstice_morning",
+      "time_utc": "2026-12-21T08:00:00+00:00",
+      "elevation_deg": 3.7764,
+      "azimuth_deg": 134.7008
+    },
+    {
+      "label": "winter_solstice_solar_noon",
+      "time_utc": "2026-12-21T11:30:00+00:00",
+      "elevation_deg": 16.2524,
+      "azimuth_deg": 181.7742
+    },
+    {
+      "label": "winter_solstice_afternoon",
+      "time_utc": "2026-12-21T14:00:00+00:00",
+      "elevation_deg": 8.4713,
+      "azimuth_deg": 216.0212
+    },
+    {
+      "label": "winter_solstice_near_sunset",
+      "time_utc": "2026-12-21T15:15:00+00:00",
+      "elevation_deg": 0.2208,
+      "azimuth_deg": 231.1531
+    },
+    {
+      "label": "equinox_solar_noon",
+      "time_utc": "2026-03-20T11:00:00+00:00",
+      "elevation_deg": 39.186,
+      "azimuth_deg": 169.6661
+    }
+  ]
+}

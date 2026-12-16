@@ -1,136 +1,136 @@
-"""Binary sensor entities for Solar Window System."""
+"""Binary sensor platform: recommendation entities and the data problem.
 
-from typing import TYPE_CHECKING
+hass.data contract (prepared by integration setup, Task 7)::
 
-from homeassistant.components.binary_sensor import (
-    BinarySensorDeviceClass,
-    BinarySensorEntity,
-)
+    hass.data[DOMAIN][entry_id] = {
+        "runtime": DecisionRuntime,
+        "coordinator": SolarCoordinator,
+        "config": SystemConfig,
+        "snapshot_config": SnapshotConfig,
+    }
+
+Each recommendation entity per (window, RuleKind) is a CoordinatorEntity
+plus RestoreEntity. On add it restores the last written state into the
+runtime (ON/OFF only) or marks its restore-barrier key, then reads its
+state exclusively from ``runtime.confirmed``. Recommendation entities
+carry no device_class - in particular never "opening" - so automations
+referencing window/door semantics do not react to recommendations. The
+data problem entity is on unless the last applied result had no UNKNOWN
+raw decision.
+"""
+
+from __future__ import annotations
+
+from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.const import EntityCategory
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, LEVEL_GROUP, LEVEL_WINDOW
+from .const import DOMAIN
+from .coordinator import SolarCoordinator
+from .engine.engine import SystemConfig, WindowConfig
+from .engine.rules import Decision, RuleKind
+from .runtime import DecisionRuntime
 
-if TYPE_CHECKING:
-    from .coordinator import SolarCalculationCoordinator
+RULE_LABELS: dict[RuleKind, str] = {
+    RuleKind.SHADING: "Beschattung",
+    RuleKind.CLOSE_WINDOW: "Fenster schließen",
+    RuleKind.VENTILATE: "Lüften",
+    RuleKind.WIND_COOLING: "Windkühlung",
+}
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
-    async_add_entities,
+    async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up binary sensor entities from a config entry."""
-    coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
-    entities = []
+    """Add recommendation and data-problem entities from hass.data."""
+    entry_data = hass.data[DOMAIN][entry.entry_id]
+    runtime: DecisionRuntime = entry_data["runtime"]
+    coordinator: SolarCoordinator = entry_data["coordinator"]
+    config: SystemConfig = entry_data["config"]
 
-    # Create shading recommendation sensors for each window
-    for window_id in coordinator.windows:
-        entities.append(ShadingRecommendationBinarySensor(coordinator, LEVEL_WINDOW, window_id))
-
-    # Create shading recommendation sensors for each group
-    for group_id in coordinator.groups:
-        entities.append(ShadingRecommendationBinarySensor(coordinator, LEVEL_GROUP, group_id))
-
-    # Create global shading recommendation sensor
-    entities.append(ShadingRecommendationBinarySensor(coordinator, "global", "global"))
-
+    entities: list[BinarySensorEntity] = [
+        RecommendationEntity(coordinator, runtime, entry.entry_id, window, kind)
+        for window in config.windows
+        for kind in RuleKind
+    ]
+    entities.append(DataProblemEntity(coordinator, runtime, entry.entry_id))
+    runtime.register_window_ids(window.window_id for window in config.windows)
     async_add_entities(entities)
 
 
-class ShadingRecommendationBinarySensor(CoordinatorEntity, BinarySensorEntity):
-    """Binary sensor indicating if shading is recommended."""
+class RecommendationEntity(CoordinatorEntity[SolarCoordinator], RestoreEntity, BinarySensorEntity):
+    """One confirmed recommendation; state comes only from the runtime."""
 
-    coordinator: SolarCalculationCoordinator
-
-    def __init__(self, coordinator: SolarCalculationCoordinator, level: str, entity_id: str):
-        """Initialize the binary sensor.
-
-        Args:
-            coordinator: DataUpdateCoordinator instance
-            level: One of LEVEL_WINDOW, LEVEL_GROUP, or "global"
-            entity_id: Identifier for the entity (window_id, group_id, or "global")
-        """
+    def __init__(
+        self,
+        coordinator: SolarCoordinator,
+        runtime: DecisionRuntime,
+        entry_id: str,
+        window: WindowConfig,
+        kind: RuleKind,
+    ) -> None:
         super().__init__(coordinator)
-        self._level = level
-        self._entity_id = entity_id
+        self._runtime = runtime
+        self._window_id = window.window_id
+        self._kind = kind
+        self._attr_unique_id = (
+            f"solar_window_system_{entry_id}_{window.window_id}_{kind.value}_recommendation"
+        )
+        self.entity_id = f"binary_sensor.solar_{window.window_id}_{kind.value}"
+        self._attr_name = f"{window.name} {RULE_LABELS[kind]}"
 
     @property
-    def unique_id(self):
-        """Return a unique ID for this sensor."""
-        return f"{DOMAIN}_{self._level}_{self._entity_id}_shading_recommended"
+    def is_on(self) -> bool | None:
+        decision = self._runtime.confirmed(self._window_id, self._kind)
+        if decision is None:
+            return None
+        return decision is Decision.ON
 
     @property
-    def name(self):
-        """Return the name of the sensor."""
-        if self._level == LEVEL_WINDOW:
-            display_name = self.coordinator.windows.get(self._entity_id, {}).get(
-                "name", self._entity_id
-            )
-            return f"{display_name} Verschattung empfohlen"
-        elif self._level == LEVEL_GROUP:
-            display_name = self.coordinator.groups.get(self._entity_id, {}).get(
-                "name", self._entity_id
-            )
-            return f"{display_name} Verschattung empfohlen"
+    def extra_state_attributes(self) -> dict[str, str]:
+        return {"window_id": self._window_id, "rule": self._kind.value}
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last_state = await self.async_get_last_state()
+        if last_state is not None and last_state.state in ("on", "off"):
+            decision = Decision.ON if last_state.state == "on" else Decision.OFF
+            self._runtime.restore(self._window_id, self._kind, decision, at=dt_util.now())
         else:
-            return "Global Verschattung empfohlen"
+            self._runtime.mark_restored(self._window_id, self._kind)
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self.async_write_ha_state()
+
+
+class DataProblemEntity(CoordinatorEntity[SolarCoordinator], BinarySensorEntity):
+    """Diagnostic binary sensor: on unless the last result was fully known."""
+
+    def __init__(
+        self,
+        coordinator: SolarCoordinator,
+        runtime: DecisionRuntime,
+        entry_id: str,
+    ) -> None:
+        super().__init__(coordinator)
+        self._runtime = runtime
+        self._attr_unique_id = f"solar_window_system_{entry_id}_data_problem"
+        self.entity_id = "binary_sensor.solar_data_problem"
+        self._attr_name = "Data problem"
+        self._attr_entity_category = EntityCategory.DIAGNOSTIC
 
     @property
-    def is_on(self):
-        """Return True if shading is recommended."""
-        # Get the data key based on level
-        if self._level == LEVEL_GROUP:
-            data_key = f"group_{self._entity_id}"
-        else:
-            data_key = self._entity_id
+    def is_on(self) -> bool:
+        return self._runtime.last_raw_unknown is not False
 
-        # Get the data from coordinator
-        if self.coordinator.data and data_key in self.coordinator.data:
-            return self.coordinator.data[data_key].get("shading_recommended", False)
-
-        return False
-
-    @property
-    def device_class(self):
-        """Return the device class."""
-        return BinarySensorDeviceClass.WINDOW
-
-    @property
-    def icon(self):
-        """Return the icon based on state."""
-        if self.is_on:
-            return "mdi:blinds-closed"
-        return "mdi:blinds-open"
-
-    @property
-    def device_info(self):
-        """Return device information."""
-        if self._level == "global":
-            return DeviceInfo(
-                identifiers={(DOMAIN, "global")},
-                name="Solar Window System Global",
-                manufacturer="Solar Window System",
-            )
-        elif self._level == LEVEL_GROUP:
-            group_name = self.coordinator.groups.get(self._entity_id, {}).get(
-                "name", self._entity_id
-            )
-            return DeviceInfo(
-                identifiers={(DOMAIN, f"group_{self._entity_id}")},
-                name=f"Gruppe: {group_name}",
-                manufacturer="Solar Window System",
-                via_device=(DOMAIN, "global"),
-            )
-        else:  # window
-            window_name = self.coordinator.windows.get(self._entity_id, {}).get(
-                "name", self._entity_id
-            )
-            return DeviceInfo(
-                identifiers={(DOMAIN, f"window_{self._entity_id}")},
-                name=f"Fenster: {window_name}",
-                manufacturer="Solar Window System",
-                via_device=(DOMAIN, "global"),
-            )
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self.async_write_ha_state()

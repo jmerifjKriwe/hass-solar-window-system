@@ -1,422 +1,120 @@
-"""Tests for config flow with checkbox-based optional sensor handling."""
+"""Config-flow tests: singleton, hass.config defaults, created entry shape."""
 
-from unittest.mock import MagicMock, patch
+from __future__ import annotations
 
 import pytest
 
-from custom_components.solar_window_system.config_flow import ConfigFlow
-from custom_components.solar_window_system.const import (
-    CONF_G_VALUE,
-    CONF_IRRADIANCE_DIFFUSE_SENSOR,
-    CONF_IRRADIANCE_SENSOR,
-    CONF_PROPERTIES,
-    CONF_SENSORS,
-    CONF_TEMP_INDOOR,
-    CONF_TEMP_OUTDOOR,
-    CONF_USE_IRRADIANCE_DIFFUSE,
-    CONF_USE_TEMP_INDOOR,
-    CONF_USE_TEMP_OUTDOOR,
-    CONF_USE_WEATHER_CONDITION,
-    CONF_USE_WEATHER_WARNING,
-    CONF_WEATHER_CONDITION,
-    CONF_WEATHER_WARNING,
-    DEFAULT_G_VALUE,
-    DOMAIN,
-)
+pytest.importorskip("homeassistant")
+
+from homeassistant.config_entries import SOURCE_USER  # noqa: E402
+from homeassistant.data_entry_flow import FlowResultType  # noqa: E402
+from pytest_homeassistant.common import MockConfigEntry  # noqa: E402
+
+from custom_components.solar_window_system.config import initial_entry_data  # noqa: E402
+from custom_components.solar_window_system.const import DEFAULT_ENTITY_IDS, DOMAIN  # noqa: E402
 
 
-@pytest.fixture
-def mock_config_entry():
-    """Create a mock config entry with initial sensors."""
-    entry = MagicMock()
-    entry.entry_id = "test_entry_id"
-    entry.data = {
-        "name": "Test Solar System",
-        CONF_SENSORS: {
-            CONF_IRRADIANCE_SENSOR: "sensor.irradiance",
-            CONF_IRRADIANCE_DIFFUSE_SENSOR: "sensor.irradiance_diffuse",
-            CONF_TEMP_OUTDOOR: "sensor.temp_outdoor",
-            CONF_TEMP_INDOOR: "sensor.temp_indoor",
-            CONF_WEATHER_WARNING: "binary_sensor.weather_warning",
-            CONF_WEATHER_CONDITION: "sensor.weather_condition",
+@pytest.fixture(autouse=True)
+def auto_enable_custom_integrations(enable_custom_integrations):
+    return enable_custom_integrations
+
+
+async def _init_flow(hass):
+    return await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+
+
+async def test_flow_defaults_come_from_hass_config(hass) -> None:
+    hass.config.latitude = 50.123456
+    hass.config.longitude = 8.654321
+    hass.config.elevation = 321
+    await hass.config.async_set_time_zone("Europe/Berlin")
+
+    result = await _init_flow(hass)
+    assert result["type"] == FlowResultType.FORM
+
+    result2 = await hass.config_entries.flow.async_configure(result["flow_id"], user_input={})
+    assert result2["type"] == FlowResultType.CREATE_ENTRY
+    entry = result2["result"]
+    assert entry.title == "Solar Window System"
+    assert entry.data["name"] == "Solar Window System"
+    assert entry.data["site"]["latitude_deg"] == pytest.approx(50.123456)
+    assert entry.data["site"]["longitude_deg"] == pytest.approx(8.654321)
+    assert entry.data["site"]["elevation_m"] == pytest.approx(321)
+    assert entry.data["site"]["timezone_name"] == "Europe/Berlin"
+    assert entry.data["revision"] == 0
+    assert entry.data["windows"] == []
+    assert entry.data["indoor_entity_ids"] == {}
+    assert entry.data["thermal"] == {}
+    assert entry.data["entity_ids"]["forecast_2h"] == list(DEFAULT_ENTITY_IDS["forecast_2h"])
+    await hass.async_block_till_done()
+
+
+async def test_flow_explicit_input_creates_entry(hass) -> None:
+    result = await _init_flow(hass)
+    assert result["type"] == FlowResultType.FORM
+
+    result2 = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        user_input={
+            "name": "My Windows",
+            "latitude_deg": 51.0,
+            "longitude_deg": 9.0,
+            "elevation_m": 55,
+            "timezone_name": "UTC",
         },
-        CONF_PROPERTIES: {
-            CONF_G_VALUE: 0.75,
-        },
-    }
-    return entry
+    )
+    assert result2["type"] == FlowResultType.CREATE_ENTRY
+    entry = result2["result"]
+    assert entry.data["name"] == "My Windows"
+    assert entry.data["site"]["latitude_deg"] == pytest.approx(51.0)
+    assert entry.data["site"]["timezone_name"] == "UTC"
+    await hass.async_block_till_done()
+    # The created entry loads through async_setup_entry (config_flow manager
+    # schedules setup); by the time we finish it should be loaded or at
+    # least present with the store written by setup.
+    assert hass.data[DOMAIN][entry.entry_id]["runtime"].config_revision == 0
 
 
-@pytest.mark.asyncio
-async def test_reconfigure_checkbox_removes_sensor():
-    """Test that unchecking a sensor checkbox removes the sensor.
+async def test_flow_singleton_aborts_when_entry_exists(hass) -> None:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=DOMAIN,
+        entry_id="existing_entry_1",
+        title="Solar Window System",
+        data=initial_entry_data(
+            "Solar Window System",
+            latitude_deg=50.0,
+            longitude_deg=8.0,
+            elevation_m=0,
+            timezone_name="UTC",
+        ),
+    )
+    entry.add_to_hass(hass)
 
-    This tests the checkbox-based removal:
-    1. User opens reconfigure
-    2. User unchecks the checkbox for an optional sensor
-    3. User saves
-    4. The sensor is removed from the saved data
-    """
-    entry = MagicMock()
-    entry.entry_id = "test_entry_id"
-    entry.data = {
-        "name": "Test Solar System",
-        CONF_SENSORS: {
-            CONF_IRRADIANCE_SENSOR: "sensor.irradiance",
-            CONF_TEMP_INDOOR: "sensor.temp_indoor",
-        },
-        CONF_PROPERTIES: {
-            CONF_G_VALUE: 0.75,
-        },
-    }
+    result = await _init_flow(hass)
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "already_configured"
 
-    flow = ConfigFlow()
-    flow.hass = MagicMock()
 
-    with patch.object(flow, "_get_reconfigure_entry", return_value=entry):
-        # User unchecks temp_indoor checkbox but keeps the entity value
-        user_input = {
-            "name": "Test Solar System",
-            CONF_IRRADIANCE_SENSOR: "sensor.irradiance",
-            CONF_USE_TEMP_INDOOR: False,  # Checkbox unchecked = remove sensor
-            CONF_TEMP_INDOOR: "sensor.temp_indoor",  # Entity still has value
-            CONF_USE_TEMP_OUTDOOR: False,  # Checkbox unchecked = remove sensor
-            CONF_TEMP_OUTDOOR: "sensor.temp_outdoor",
-            CONF_USE_IRRADIANCE_DIFFUSE: False,
-            CONF_IRRADIANCE_DIFFUSE_SENSOR: None,
-            CONF_USE_WEATHER_WARNING: False,
-            CONF_WEATHER_WARNING: None,
-            CONF_USE_WEATHER_CONDITION: False,
-            CONF_WEATHER_CONDITION: None,
-            CONF_PROPERTIES: {
-                CONF_G_VALUE: 0.75,
-            },
+def test_translations_cover_config_flow_fields_without_key_refs() -> None:
+    import json
+    from pathlib import Path
+
+    root = (
+        Path(__file__).parent.parent / "custom_components" / "solar_window_system" / "translations"
+    )
+    for lang in ("en", "de"):
+        raw = (root / f"{lang}.json").read_text(encoding="utf-8")
+        assert "[%key:" not in raw
+        data = json.loads(raw)
+        fields = data["config"]["step"]["user"]["data"]
+        assert set(fields) == {
+            "name",
+            "latitude_deg",
+            "longitude_deg",
+            "elevation_m",
+            "timezone_name",
         }
-
-        captured_updates = {}
-
-        def mock_update_reload_and_abort(entry_obj, data_updates):
-            captured_updates["data"] = data_updates
-            return MagicMock()
-
-        with patch.object(
-            flow, "async_update_reload_and_abort", side_effect=mock_update_reload_and_abort
-        ):
-            await flow.async_step_reconfigure(user_input)
-
-        updated_sensors = captured_updates["data"][CONF_SENSORS]
-        print(f"Updated sensors after checkbox uncheck: {updated_sensors}")
-
-        # Unchecked sensor should be removed
-        assert CONF_TEMP_INDOOR not in updated_sensors
-
-        # Required sensor should still be there
-        assert CONF_IRRADIANCE_SENSOR in updated_sensors
-
-
-@pytest.mark.asyncio
-async def test_reconfigure_checkbox_keeps_sensor():
-    """Test that checked checkbox keeps the sensor."""
-    entry = MagicMock()
-    entry.entry_id = "test_entry_id"
-    entry.data = {
-        "name": "Test Solar System",
-        CONF_SENSORS: {
-            CONF_IRRADIANCE_SENSOR: "sensor.irradiance",
-            CONF_TEMP_INDOOR: "sensor.temp_indoor",
-        },
-        CONF_PROPERTIES: {
-            CONF_G_VALUE: 0.75,
-        },
-    }
-
-    flow = ConfigFlow()
-    flow.hass = MagicMock()
-
-    with patch.object(flow, "_get_reconfigure_entry", return_value=entry):
-        # User keeps temp_indoor checkbox checked
-        user_input = {
-            "name": "Test Solar System",
-            CONF_IRRADIANCE_SENSOR: "sensor.irradiance",
-            CONF_USE_TEMP_INDOOR: True,  # Checkbox checked = keep sensor
-            CONF_TEMP_INDOOR: "sensor.temp_indoor",
-            CONF_USE_TEMP_OUTDOOR: True,  # Checkbox checked = keep sensor
-            CONF_TEMP_OUTDOOR: "sensor.temp_outdoor",
-            CONF_USE_IRRADIANCE_DIFFUSE: False,
-            CONF_IRRADIANCE_DIFFUSE_SENSOR: None,
-            CONF_USE_WEATHER_WARNING: False,
-            CONF_WEATHER_WARNING: None,
-            CONF_USE_WEATHER_CONDITION: False,
-            CONF_WEATHER_CONDITION: None,
-            CONF_PROPERTIES: {
-                CONF_G_VALUE: 0.75,
-            },
-        }
-
-        captured_updates = {}
-
-        def mock_update_reload_and_abort(entry_obj, data_updates):
-            captured_updates["data"] = data_updates
-            return MagicMock()
-
-        with patch.object(
-            flow, "async_update_reload_and_abort", side_effect=mock_update_reload_and_abort
-        ):
-            await flow.async_step_reconfigure(user_input)
-
-        updated_sensors = captured_updates["data"][CONF_SENSORS]
-        print(f"Updated sensors with checkbox checked: {updated_sensors}")
-
-        # Checked sensor should be kept
-        assert CONF_TEMP_INDOOR in updated_sensors
-        assert updated_sensors[CONF_TEMP_INDOOR] == "sensor.temp_indoor"
-
-
-@pytest.mark.asyncio
-async def test_reconfigure_validation_error_when_checkbox_no_entity():
-    """Test that validation fails when checkbox is checked but no entity selected."""
-    entry = MagicMock()
-    entry.entry_id = "test_entry_id"
-    entry.data = {
-        "name": "Test Solar System",
-        CONF_SENSORS: {
-            CONF_IRRADIANCE_SENSOR: "sensor.irradiance",
-        },
-        CONF_PROPERTIES: {},
-    }
-
-    flow = ConfigFlow()
-    flow.hass = MagicMock()
-
-    with patch.object(flow, "_get_reconfigure_entry", return_value=entry):
-        # User checks checkbox but doesn't select entity
-        user_input = {
-            "name": "Test Solar System",
-            CONF_IRRADIANCE_SENSOR: "sensor.irradiance",
-            CONF_USE_TEMP_INDOOR: True,  # Checkbox checked
-            CONF_TEMP_INDOOR: None,  # But no entity selected!
-            CONF_USE_TEMP_OUTDOOR: True,  # Checkbox checked
-            CONF_TEMP_OUTDOOR: "sensor.temp_outdoor",
-            CONF_USE_IRRADIANCE_DIFFUSE: False,
-            CONF_IRRADIANCE_DIFFUSE_SENSOR: None,
-            CONF_USE_WEATHER_WARNING: False,
-            CONF_WEATHER_WARNING: None,
-            CONF_USE_WEATHER_CONDITION: False,
-            CONF_WEATHER_CONDITION: None,
-            CONF_PROPERTIES: {
-                CONF_G_VALUE: DEFAULT_G_VALUE,
-            },
-        }
-
-        result = await flow.async_step_reconfigure(user_input)
-
-        # Should return form with errors, not update entry
-        assert "errors" in result
-        errors = result.get("errors")
-        assert errors is not None
-        assert errors.get(CONF_TEMP_INDOOR) == "missing_entity_for_enabled_sensor"
-
-
-@pytest.mark.asyncio
-async def test_reconfigure_validation_error_empty_string():
-    """Test that validation fails when checkbox is checked but entity is empty string."""
-    entry = MagicMock()
-    entry.entry_id = "test_entry_id"
-    entry.data = {
-        "name": "Test Solar System",
-        CONF_SENSORS: {
-            CONF_IRRADIANCE_SENSOR: "sensor.irradiance",
-        },
-        CONF_PROPERTIES: {},
-    }
-
-    flow = ConfigFlow()
-    flow.hass = MagicMock()
-
-    with patch.object(flow, "_get_reconfigure_entry", return_value=entry):
-        # User checks checkbox but entity is empty string
-        user_input = {
-            "name": "Test Solar System",
-            CONF_IRRADIANCE_SENSOR: "sensor.irradiance",
-            CONF_USE_TEMP_INDOOR: True,  # Checkbox checked
-            CONF_TEMP_INDOOR: "",  # Empty string - invalid!
-            CONF_USE_TEMP_OUTDOOR: True,  # Checkbox checked
-            CONF_TEMP_OUTDOOR: "sensor.temp_outdoor",
-            CONF_USE_IRRADIANCE_DIFFUSE: False,
-            CONF_IRRADIANCE_DIFFUSE_SENSOR: None,
-            CONF_USE_WEATHER_WARNING: False,
-            CONF_WEATHER_WARNING: None,
-            CONF_USE_WEATHER_CONDITION: False,
-            CONF_WEATHER_CONDITION: None,
-            CONF_PROPERTIES: {
-                CONF_G_VALUE: DEFAULT_G_VALUE,
-            },
-        }
-
-        result = await flow.async_step_reconfigure(user_input)
-
-        # Should return form with errors
-        assert "errors" in result
-        errors = result.get("errors")
-        assert errors is not None
-        assert errors.get(CONF_TEMP_INDOOR) == "missing_entity_for_enabled_sensor"
-
-
-@pytest.mark.asyncio
-async def test_reconfigure_form_has_checkbox_defaults():
-    """Test that the reconfigure form has correct checkbox defaults based on current config."""
-    entry = MagicMock()
-    entry.entry_id = "test_entry_id"
-    entry.data = {
-        "name": "Test Solar System",
-        CONF_SENSORS: {
-            CONF_IRRADIANCE_SENSOR: "sensor.irradiance",
-            CONF_TEMP_INDOOR: "sensor.temp_indoor",  # This sensor is configured
-            # TEMP_OUTDOOR is NOT configured
-        },
-        CONF_PROPERTIES: {
-            CONF_G_VALUE: 0.75,
-        },
-    }
-
-    flow = ConfigFlow()
-    flow.hass = MagicMock()
-
-    with patch.object(flow, "_get_reconfigure_entry", return_value=entry):
-        result = await flow.async_step_reconfigure(user_input=None)
-
-    schema = result.get("data_schema")
-    assert schema is not None
-
-    # Find checkbox defaults
-    checkbox_defaults = {}
-    for key in schema.schema.keys():
-        if hasattr(key, "schema"):
-            key_name = key.schema
-            if key_name.startswith("use_"):
-                default_val = key.default
-                if callable(default_val):
-                    default_val = default_val()
-                checkbox_defaults[key_name] = default_val
-
-    print(f"Checkbox defaults: {checkbox_defaults}")
-
-    # Configured sensors should have checked checkboxes (True)
-    assert checkbox_defaults.get(CONF_USE_TEMP_INDOOR) is True
-
-    # Not configured sensors should have unchecked checkboxes (False)
-    assert checkbox_defaults.get(CONF_USE_WEATHER_WARNING) is False
-    assert checkbox_defaults.get(CONF_USE_TEMP_OUTDOOR) is False
-
-
-@pytest.mark.asyncio
-async def test_reconfigure_adds_new_optional_sensor():
-    """Test that a new optional sensor can be added via reconfigure."""
-    entry = MagicMock()
-    entry.entry_id = "test_entry_id"
-    entry.data = {
-        "name": "Test Solar System",
-        CONF_SENSORS: {
-            CONF_IRRADIANCE_SENSOR: "sensor.irradiance",
-            # No optional sensors yet
-        },
-        CONF_PROPERTIES: {},
-    }
-
-    flow = ConfigFlow()
-    flow.hass = MagicMock()
-
-    with patch.object(flow, "_get_reconfigure_entry", return_value=entry):
-        # User adds temp_indoor sensor
-        user_input = {
-            "name": "Test Solar System",
-            CONF_IRRADIANCE_SENSOR: "sensor.irradiance",
-            CONF_USE_TEMP_INDOOR: True,  # Enable sensor
-            CONF_TEMP_INDOOR: "sensor.temp_indoor_new",  # Select entity
-            CONF_USE_TEMP_OUTDOOR: True,  # Enable sensor
-            CONF_TEMP_OUTDOOR: "sensor.temp_outdoor",
-            CONF_USE_IRRADIANCE_DIFFUSE: False,
-            CONF_IRRADIANCE_DIFFUSE_SENSOR: None,
-            CONF_USE_WEATHER_WARNING: False,
-            CONF_WEATHER_WARNING: None,
-            CONF_USE_WEATHER_CONDITION: False,
-            CONF_WEATHER_CONDITION: None,
-            CONF_PROPERTIES: {
-                CONF_G_VALUE: DEFAULT_G_VALUE,
-            },
-        }
-
-        captured_updates = {}
-
-        def mock_update_reload_and_abort(entry_obj, data_updates):
-            captured_updates["data"] = data_updates
-            return MagicMock()
-
-        with patch.object(
-            flow, "async_update_reload_and_abort", side_effect=mock_update_reload_and_abort
-        ):
-            await flow.async_step_reconfigure(user_input)
-
-        updated_sensors = captured_updates["data"][CONF_SENSORS]
-    print(f"Updated sensors after adding new sensor: {updated_sensors}")
-
-    # New sensor should be added
-    assert CONF_TEMP_INDOOR in updated_sensors
-    assert updated_sensors[CONF_TEMP_INDOOR] == "sensor.temp_indoor_new"
-
-
-@pytest.mark.asyncio
-async def test_reconfigure_properties_persisted():
-    """Test that reconfigure properly saves property values."""
-    entry = MagicMock()
-    entry.entry_id = "test_entry_id"
-    entry.data = {
-        "name": "Test Solar System",
-        CONF_SENSORS: {
-            CONF_IRRADIANCE_SENSOR: "sensor.irradiance",
-        },
-        CONF_PROPERTIES: {
-            CONF_G_VALUE: 0.75,
-        },
-    }
-
-    flow = ConfigFlow()
-    flow.hass = MagicMock()
-
-    with patch.object(flow, "_get_reconfigure_entry", return_value=entry):
-        user_input = {
-            "name": "Test Solar System",
-            CONF_IRRADIANCE_SENSOR: "sensor.irradiance",
-            CONF_USE_TEMP_INDOOR: False,
-            CONF_TEMP_INDOOR: None,
-            CONF_USE_TEMP_OUTDOOR: True,
-            CONF_TEMP_OUTDOOR: "sensor.temp_outdoor",
-            CONF_USE_IRRADIANCE_DIFFUSE: False,
-            CONF_IRRADIANCE_DIFFUSE_SENSOR: None,
-            CONF_USE_WEATHER_WARNING: False,
-            CONF_WEATHER_WARNING: None,
-            CONF_USE_WEATHER_CONDITION: False,
-            CONF_WEATHER_CONDITION: None,
-            CONF_PROPERTIES: {
-                CONF_G_VALUE: 0.85,  # Changed from 0.75 to 0.85
-            },
-        }
-
-        captured_updates = {}
-
-        def mock_update_reload_and_abort(entry_obj, data_updates):
-            captured_updates["data"] = data_updates
-            return MagicMock()
-
-        with patch.object(
-            flow, "async_update_reload_and_abort", side_effect=mock_update_reload_and_abort
-        ):
-            await flow.async_step_reconfigure(user_input)
-
-        # Verify property was updated
-        updated_properties = captured_updates["data"][CONF_PROPERTIES]
-        assert updated_properties[CONF_G_VALUE] == 0.85
-
-
-if __name__ == "__main__":
-    pytest.main([__file__, "-v", "-s"])
+        assert all(isinstance(v, str) and v for v in fields.values())
+        assert data["config"]["error"]["invalid_config"]
+        assert data["config"]["abort"]["already_configured"]

@@ -1,0 +1,493 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Solar Window System – Mock-Harness (nur Entwicklung)</title>
+<style>
+  body { font-family: sans-serif; margin: 16px; background: #fafafa; color: #212121; }
+  .scene-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .scene-bar button { padding: 6px 12px; cursor: pointer; }
+  .scene-bar button[aria-pressed="true"] { font-weight: 700; outline: 2px solid #03a9f4; }
+  pre { background: #eee; padding: 8px; overflow-x: auto; }
+</style>
+</head>
+<body>
+<p>
+  Dev-only mock harness: lädt dieselben Module wie das HA-Panel
+  (<code>panel.js</code>, <code>api.js</code>, …) mit Fixture-Antworten statt
+  einer HA-Verbindung. Diese Seite wird nirgends in HA registriert.
+  Server muss das Repo-Root bedienen, z. B.
+  <code>python3 -m http.server</code> im Repo-Root und
+  <code>http://localhost:8000/tests/frontend/mock/</code> öffnen.
+</p>
+<div class="scene-bar" id="scene-bar">
+  <button type="button" data-scene="normal" aria-pressed="true">Normal gemischt</button>
+  <button type="button" data-scene="ok">Alles bekannt / OK</button>
+  <button type="button" data-scene="empty">Leere Fensterliste</button>
+  <button type="button" data-scene="draft">Entwurf-Szene</button>
+  <button type="button" data-scene="first">Erst-Import (0 Fenster)</button>
+</div>
+<button type="button" id="error-toggle">Backend-Fehler (get_state) simulieren</button>
+<p>Letzte Transport-Nachricht: <code id="last-msg">(noch keine)</code></p>
+<div id="panel-host"></div>
+
+<script type="module">
+import "../../../custom_components/solar_window_system/frontend/panel.js?v=mock-6";
+
+const LOAD_W1 = { beam_wm2: 640.0, diffuse_wm2: 90.0, total_wm2: 730.0, total_w: 876.0, visible: true, shading_factor: 0.0, effective_area_m2: 1.2 };
+
+function trace(decision, reason, conditions) {
+  return {
+    decision, raw_decision: decision, mode: 2,
+    reason, reason_text_key: `reason.${reason}`,
+    conditions, load: null,
+  };
+}
+
+const FIXTURES = {
+  // Real-shaped get_state payload: shading ON with a condition chain,
+  // ventilate UNKNOWN (confirmed null), raw decisions degraded.
+  normal: {
+    entry_id: "mock_entry",
+    last_raw_unknown: true,
+    restore_complete: true,
+    windows: {
+      w1: { shading: "on", close_window: "off", ventilate: null, wind_cooling: "off" },
+      w2: { shading: "off", close_window: "off", ventilate: "on", wind_cooling: "unknown" },
+    },
+    last_result: {
+      taken_at: "2026-06-01T10:00:00+02:00",
+      policy: "live",
+      not_live_equivalent: false,
+      resolution_limited: false,
+      windows: {
+        w1: {
+          load: LOAD_W1,
+          rules: {
+            shading: trace("on", "shading_active", [
+              { key: "visible", state: "TRUE", value: null, threshold: null },
+              { key: "poa_total", state: "TRUE", value: 730.0, threshold: 300.0 },
+              { key: "poa_posterior_diffuse", state: "FALSE", value: 90.0, threshold: 1000.0 },
+            ]),
+            ventilate: {
+              decision: "unknown", raw_decision: "unknown", mode: 0,
+              reason: "mandatory_input_missing",
+              reason_text_key: "reason.mandatory_input_missing",
+              conditions: [{ key: "indoor_temp", state: "UNKNOWN", value: null, threshold: null }],
+              load: null,
+            },
+          },
+          modes: [],
+        },
+        w2: { load: null, rules: {}, modes: [] },
+      },
+    },
+  },
+  ok: {
+    entry_id: "mock_entry",
+    last_raw_unknown: false,
+    restore_complete: true,
+    windows: {
+      w1: { shading: "off", close_window: "off", ventilate: "off", wind_cooling: "off" },
+    },
+    last_result: null,
+  },
+  empty: {
+    entry_id: "mock_entry",
+    last_raw_unknown: null,
+    restore_complete: false,
+    windows: {},
+    last_result: null,
+  },
+  draft: null, // filled from normal below
+  first: null, // zero-window fresh entry; filled from empty below
+};
+FIXTURES.draft = FIXTURES.normal;
+FIXTURES.first = structuredClone(FIXTURES.empty);
+
+function mockWindow(window_id, name, azimuth_deg) {
+  return {
+    window_id, name,
+    geometry: {
+      window_id, azimuth_deg, tilt_deg: 90.0,
+      width_m: 1.8, height_m: 1.4, frame_width_m: 0.125,
+      shade_depth_m: 0.6, shade_offset_m: 0.1,
+    },
+    schwelle_poa_an: 300.0, schwelle_poa_diffus: 1000.0, schwelle_poa_c: 1000.0,
+    temp_innen_a: 22.0, temp_innen_b: 26.0, temp_innen_c: 26.0,
+    temp_aussen_a: 30.0, temp_aussen_b: 35.0, temp_aussen_c: 35.0,
+    temp_prognose_c: 35.0, schutzraum: false, start_hour: null,
+  };
+}
+
+function initialActiveConfig() {
+  return {
+    name: "Solar Window System",
+    site: { latitude_deg: 50.29123, longitude_deg: 8.87123, elevation_m: 123.0, timezone_name: "Europe/Berlin" },
+    engine: { preset_factor: 1.0, sensitivity: 1.0 },
+    entity_ids: { ghi: "sensor.weather_station_solar_radiation" },
+    indoor_entity_ids: { w1: "sensor.indoor_w1", w2: "sensor.indoor_w2" },
+    thermal: {},
+    windows: [mockWindow("w1", "Wohnzimmer Süd", 180.0), mockWindow("w2", "Küche West", 270.0)],
+  };
+}
+
+// In-memory fixture backend: stands in for websocket_api.py responses.
+const backend = {
+  active: initialActiveConfig(),
+  draft: null,
+  revision: 7,
+  errorState: false,
+  cancelledJobs: new Set(),
+};
+
+function resetBackend(scene) {
+  backend.active = initialActiveConfig();
+  backend.draft = null;
+  backend.revision = 7;
+  backend.errorState = false;
+  backend.cancelledJobs = new Set();
+  if (scene === "draft") {
+    const draft = structuredClone(backend.active);
+    draft.windows[0].schwelle_poa_an = 150.0;
+    backend.draft = draft;
+  }
+  if (scene === "first") {
+    // Fresh config-flow entry: no windows yet (revision 0).
+    backend.active.windows = [];
+    backend.active.indoor_entity_ids = {};
+    backend.revision = 0;
+  }
+}
+
+function windowOf(config, windowId) {
+  return (config?.windows ?? []).find((w) => w.window_id === windowId) ?? null;
+}
+
+const DAY_HOURS = [4, 6, 8, 9, 10, 11, 12, 14, 16, 18, 19, 20];
+const DAY_BEAM = [0, 0, null, 120, 380, 640, 730, 690, 480, 220, 40, 0];
+
+function dayChart(msg) {
+  const activeWin = windowOf(backend.active, msg.window_id);
+  if (!activeWin) {
+    return { error: "unknown_window", window_id: msg.window_id };
+  }
+  const isDraft = msg.config_source === "draft";
+  const draftWin = isDraft ? windowOf(backend.draft ?? backend.active, msg.window_id) : null;
+  const pad = (n) => String(n).padStart(2, "0");
+  const points = DAY_HOURS.map((hour, i) => {
+    const beam = DAY_BEAM[i];
+    const diffuse = beam === null ? null : 80.0;
+    const decision = beam === null ? "unknown" : beam >= activeWin.schwelle_poa_an ? "on" : "off";
+    const point = {
+      t: `${msg.day}T${pad(hour)}:00:00+02:00`,
+      ghi: beam === null ? null : beam + 80.0,
+      dhi: diffuse,
+      beam_wm2: beam,
+      diffuse_wm2: diffuse,
+      temp_outdoor: 18.0 + i,
+      temp_indoor: beam === null ? null : 22.0 + i * 0.1,
+      decision,
+      raw_decision: decision,
+      unknown: decision === "unknown",
+    };
+    if (isDraft) {
+      const draftDecision =
+        beam === null ? "unknown" : beam >= (draftWin?.schwelle_poa_an ?? 300.0) ? "on" : "off";
+      point.draft_decision = draftDecision;
+      point.draft_changed = draftDecision !== decision;
+    }
+    return point;
+  });
+  const result = {
+    entry_id: msg.entry_id,
+    window_id: msg.window_id,
+    day: msg.day,
+    source: msg.source,
+    not_live_equivalent: true,
+    resolution_limited: false,
+    points,
+    thresholds: { direct: activeWin.schwelle_poa_an, diffus: activeWin.schwelle_poa_diffus, c: activeWin.schwelle_poa_c },
+    sun: { elevation_deg: 38.5, azimuth_deg: 205.2 },
+  };
+  if (isDraft) {
+    result.draft_thresholds = {
+      direct: draftWin?.schwelle_poa_an ?? activeWin.schwelle_poa_an,
+      diffus: draftWin?.schwelle_poa_diffus ?? 1000.0,
+      c: draftWin?.schwelle_poa_c ?? 1000.0,
+    };
+  }
+  return result;
+}
+
+function previewCurrent(msg) {
+  const draft = msg.draft ?? backend.draft ?? backend.active;
+  const win = windowOf(draft, "w1");
+  const threshold = win?.schwelle_poa_an ?? 300.0;
+  const decision = 730.0 >= threshold ? "on" : "off";
+  return {
+    entry_id: msg.entry_id,
+    taken_at: "2026-06-01T10:00:00+02:00",
+    result: {
+      taken_at: "2026-06-01T10:00:00+02:00",
+      policy: "live",
+      not_live_equivalent: false,
+      resolution_limited: false,
+      windows: {
+        w1: {
+          load: LOAD_W1,
+          rules: {
+            shading: trace(decision, decision === "on" ? "shading_active" : "heat_release", [
+              { key: "visible", state: "TRUE", value: null, threshold: null },
+              { key: "poa_total", state: decision === "on" ? "TRUE" : "FALSE", value: 730.0, threshold },
+            ]),
+            ventilate: {
+              decision: "unknown", raw_decision: "unknown", mode: 0,
+              reason: "mandatory_input_missing",
+              reason_text_key: "reason.mandatory_input_missing",
+              conditions: [{ key: "indoor_temp", state: "UNKNOWN", value: null, threshold: null }],
+              load: null,
+            },
+          },
+          modes: [],
+        },
+        w2: { load: null, rules: {}, modes: [] },
+      },
+    },
+  };
+}
+
+function simulationResult(msg) {
+  const source = msg.source;
+  let warnings = [];
+  if (source !== "manual" && msg.start && msg.end) {
+    const hours = (new Date(msg.end).getTime() - new Date(msg.start).getTime()) / 3600000;
+    if (hours > 48) {
+      warnings = ["use_statistics"];
+    }
+  }
+  const mixBySource = {
+    recorder: { MEASURED: 120, ARCHIVE: 0, FORECAST: 40, EXTERNAL: 10, MODEL: 0 },
+    archive: { MEASURED: 0, ARCHIVE: 48, FORECAST: 0, EXTERNAL: 0, MODEL: 0 },
+    manual: { MEASURED: 18, ARCHIVE: 0, FORECAST: 12, EXTERNAL: 6, MODEL: 0 },
+  };
+  const points =
+    source === "manual"
+      ? Array.isArray(msg.snapshots)
+        ? msg.snapshots.length
+        : 0
+      : source === "archive"
+        ? 48
+        : 96;
+  const activeRun = {
+    w1: {
+      shading: {
+        on_hours: 5.5,
+        on_seconds: 19800,
+        unknown_share: 0.12,
+        intervals: [
+          {
+            start: "2026-06-01T10:00:00+02:00",
+            end: "2026-06-01T12:00:00+02:00",
+            decision: "on",
+            mode: 4,
+            reason: "solar_direct",
+            reason_text_key: "reason.solar_direct",
+          },
+        ],
+        truncated: false,
+      },
+    },
+  };
+  const hasDraft = backend.draft !== null;
+  const draftRun = hasDraft
+    ? {
+        w1: {
+          shading: {
+            on_hours: 4,
+            on_seconds: 14400,
+            unknown_share: 0.2,
+            intervals: [],
+            truncated: false,
+          },
+        },
+      }
+    : null;
+  const diff = hasDraft
+    ? {
+        w1: {
+          shading: {
+            window_id: "w1",
+            rule: "shading",
+            on_seconds_before: 19800,
+            on_seconds_after: 14400,
+            truncated: false,
+            intervals: [
+              {
+                start: "2026-06-01T11:00:00+02:00",
+                end: "2026-06-01T13:00:00+02:00",
+                before: "on",
+                after: "off",
+                after_mode: 5,
+                after_reason: "heat_release",
+                after_reason_text_key: "reason.heat_release",
+                mode: 5,
+                reason: "heat_release",
+                reason_text_key: "reason.heat_release",
+              },
+            ],
+          },
+        },
+      }
+    : null;
+  return {
+    job_id: msg.job_id,
+    cancelled: false,
+    source,
+    artificial: source === "manual",
+    load_source:
+      warnings.length > 0 ? "statistics" : source === "manual" ? "manual" : source,
+    not_live_equivalent: true,
+    resolution_limited: source === "archive" || warnings.length > 0,
+    warnings,
+    source_mix: mixBySource[source] ?? mixBySource.recorder,
+    points,
+    runs: { active: activeRun, draft: draftRun },
+    diff,
+  };
+}
+
+async function runSimulationFixture(msg) {
+  const delayMs = msg.source === "manual" ? 300 : 1200;
+  const started = Date.now();
+  while (Date.now() - started < delayMs) {
+    if (backend.cancelledJobs.has(msg.job_id)) {
+      return { job_id: msg.job_id, cancelled: true };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  if (backend.cancelledJobs.has(msg.job_id)) {
+    return { job_id: msg.job_id, cancelled: true };
+  }
+  return simulationResult(msg);
+}
+let currentScene = "normal";
+const lastMsgEl = document.getElementById("last-msg");
+
+// The entry id reaches the panel exclusively via panel.config below,
+// exactly as Home Assistant delivers it from panel.py registration.
+
+const fakeHass = {
+  connection: {
+    sendMessagePromise(msg) {
+      console.info("[mock] sendMessagePromise", msg);
+      lastMsgEl.textContent = JSON.stringify(msg);
+      const type = msg.type;
+      const entryOk = msg.entry_id === "mock_entry";
+      if (!entryOk) {
+        return Promise.resolve({ error: "entry_not_found", entry_id: msg.entry_id });
+      }
+      switch (type) {
+        case "solar_window_system/get_state": {
+          if (backend.errorState) {
+            return Promise.resolve({ error: "mock_backend_error", entry_id: "mock_entry" });
+          }
+          let state;
+          if (currentScene === "first" && (backend.active.windows ?? []).length > 0) {
+            // After apply+reload the imported windows are live.
+            const wins = {};
+            for (const w of backend.active.windows) {
+              wins[w.window_id] = { shading: "off", close_window: "off", ventilate: "off", wind_cooling: "off" };
+            }
+            state = { entry_id: "mock_entry", last_raw_unknown: false, restore_complete: true, windows: wins, last_result: null };
+          } else {
+            state = structuredClone(FIXTURES[currentScene]);
+          }
+          state.revision = backend.revision;
+          state.sun = { elevation_deg: 38.5, azimuth_deg: 205.2 };
+          return Promise.resolve(state);
+        }
+        case "solar_window_system/get_config":
+          return Promise.resolve({
+            entry_id: "mock_entry",
+            revision: backend.revision,
+            config: { ...structuredClone(backend.active), revision: backend.revision },
+            draft: backend.draft ? structuredClone(backend.draft) : null,
+          });
+        case "solar_window_system/save_draft": {
+          backend.draft = structuredClone(msg.draft);
+          delete backend.draft.revision;
+          return Promise.resolve({ saved: true, revision: backend.revision });
+        }
+        case "solar_window_system/discard_draft": {
+          const existed = backend.draft !== null;
+          backend.draft = null;
+          return Promise.resolve({ discarded: existed });
+        }
+        case "solar_window_system/preview_current":
+          return Promise.resolve(previewCurrent(msg));
+        case "solar_window_system/apply_draft": {
+          if (msg.expected_revision !== backend.revision) {
+            return Promise.resolve({
+              applied: false, error: "revision_conflict", current_revision: backend.revision,
+            });
+          }
+          const draft = msg.draft ?? backend.draft;
+          if (!draft) {
+            return Promise.resolve({ applied: false, error: "no_draft", current_revision: backend.revision });
+          }
+          const before = new Set((backend.active.windows ?? []).map((w) => w.window_id));
+          const after = new Set((draft.windows ?? []).map((w) => w.window_id));
+          const structural =
+            before.size !== after.size || [...before].some((id) => !after.has(id));
+          backend.active = structuredClone(draft);
+          backend.draft = null;
+          backend.revision += 1;
+          return Promise.resolve({ applied: true, revision: backend.revision, reload_required: structural });
+        }
+        case "solar_window_system/reload_integration":
+          return Promise.resolve({ reloaded: true });
+        case "solar_window_system/get_day_chart":
+          return Promise.resolve(dayChart(msg));
+        case "solar_window_system/run_simulation":
+          return runSimulationFixture(msg);
+        case "solar_window_system/cancel_simulation":
+          backend.cancelledJobs.add(msg.job_id);
+          return Promise.resolve({ cancelled: true });
+        default:
+          console.error("[mock] unexpected message shape", msg);
+          return Promise.resolve({ error: "unsupported_command" });
+      }
+    },
+  },
+};
+
+const host = document.getElementById("panel-host");
+const panel = document.createElement("solar-window-system-panel");
+panel.config = { entry_id: "mock_entry" };
+host.appendChild(panel);
+panel.hass = fakeHass;
+
+document.getElementById("error-toggle").addEventListener("click", () => {
+  backend.errorState = !backend.errorState;
+  console.info("[mock] errorState =", backend.errorState);
+});
+
+document.getElementById("scene-bar").addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-scene]");
+  if (!button) {
+    return;
+  }
+  currentScene = button.dataset.scene;
+  resetBackend(currentScene);
+  for (const btn of document.querySelectorAll("button[data-scene]")) {
+    btn.setAttribute("aria-pressed", String(btn === button));
+  }
+  // Remount so polling restarts immediately against the new fixture.
+  panel.remove();
+  host.appendChild(panel);
+  panel.hass = fakeHass;
+});
+</script>
+</body>
+</html>

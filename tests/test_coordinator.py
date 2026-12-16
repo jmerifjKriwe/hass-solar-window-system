@@ -1,635 +1,275 @@
-"""Tests for SolarCalculationCoordinator with subentries and overrides."""
+"""Tests for SolarCoordinator using the pytest-homeassistant hass fixture."""
 
-from typing import cast
+# ruff: noqa: I001
+# importorskip must run before the Home Assistant imports below (bare
+# system python has no homeassistant package and skips this module).
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
 
 import pytest
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
-from custom_components.solar_window_system.const import (
-    CONF_GEOMETRY,
-    CONF_GROUP_ID,
-    CONF_HEIGHT,
-    CONF_PROPERTIES,
-    CONF_SENSORS,
-    CONF_TEMP_INDOOR,
-    CONF_TEMP_OUTDOOR,
-    CONF_WIDTH,
-    DEFAULT_G_VALUE,
-    LEVEL_GROUP,
-    LEVEL_WINDOW,
+pytest.importorskip("homeassistant")
+
+from custom_components.solar_window_system.const import (  # noqa: E402
+    DEFAULT_ENTITY_IDS,
+    DEFAULT_EVAL_INTERVAL_S,
+    DOMAIN,
 )
-from custom_components.solar_window_system.coordinator import (
-    SolarCalculationCoordinator,
+from custom_components.solar_window_system.coordinator import (  # noqa: E402
+    SolarCoordinator,
 )
+from custom_components.solar_window_system.engine.engine import (  # noqa: E402
+    StepResult,
+    SystemConfig,
+    WindowConfig,
+)
+from custom_components.solar_window_system.engine.model import SiteConfig  # noqa: E402
+from custom_components.solar_window_system.engine.window import WindowGeometry  # noqa: E402
+from custom_components.solar_window_system.engine.rules import RuleKind  # noqa: E402
+from custom_components.solar_window_system.runtime import DecisionRuntime  # noqa: E402
+from custom_components.solar_window_system.snapshot import SnapshotConfig  # noqa: E402
+from homeassistant.helpers.update_coordinator import UpdateFailed  # noqa: E402
+
+SITE = SiteConfig(latitude_deg=50.29, longitude_deg=8.87, timezone_name="Europe/Berlin")
+WINDOW_ID = "w1"
 
 
-@pytest.fixture
-def mock_config():
-    """Fixture for mock global configuration."""
-    return {
-        CONF_SENSORS: {
-            "irradiance_sensor": "sensor.solar_irradiance",
-            "temp_outdoor": "sensor.outdoor_temperature",
-        },
-        "properties": {
-            "g_value": DEFAULT_G_VALUE,
-        },
+def make_engine_config() -> SystemConfig:
+    window = WindowConfig(
+        window_id=WINDOW_ID,
+        name="Test window",
+        geometry=WindowGeometry(
+            window_id=WINDOW_ID,
+            azimuth_deg=180.0,
+            width_m=1.2,
+            height_m=1.0,
+            frame_width_m=0.125,
+        ),
+        schwelle_poa_an=300.0,
+        schwelle_poa_diffus=100.0,
+        schwelle_poa_c=250.0,
+        temp_innen_a=22.0,
+        temp_innen_b=22.0,
+        temp_innen_c=22.0,
+        temp_aussen_a=15.0,
+        temp_aussen_b=15.0,
+        temp_aussen_c=15.0,
+        temp_prognose_c=28.0,
+    )
+    return SystemConfig(site=SITE, windows=(window,))
+
+
+def mark_all_restored(runtime: DecisionRuntime) -> None:
+    for kind in RuleKind:
+        runtime.mark_restored(WINDOW_ID, kind)
+
+
+def make_snapshot_config() -> SnapshotConfig:
+    started_at = datetime.now(UTC) - timedelta(minutes=5)
+    return SnapshotConfig(
+        entity_ids=dict(DEFAULT_ENTITY_IDS),
+        indoor_entity_ids={WINDOW_ID: "sensor.indoor_w1"},
+        site=SITE,
+        started_at=started_at,
+    )
+
+
+def make_coordinator(
+    hass, *, runtime: DecisionRuntime | None = None, restore_timeout_s: float = 10.0
+) -> SolarCoordinator:
+    coordinator = SolarCoordinator(
+        hass,
+        make_engine_config(),
+        make_snapshot_config(),
+        runtime=runtime,
+        restore_timeout_s=restore_timeout_s,
+    )
+    # Entities normally complete the restore barrier during platform setup;
+    # these step tests mark it explicitly so steps do not wait for it.
+    mark_all_restored(coordinator.runtime)
+    return coordinator
+
+
+async def set_all_states(hass) -> None:
+    values = {
+        "sensor.weather_station_solar_radiation": ("0.0", {"unit_of_measurement": "W/m²"}),
+        "sensor.weather_station_outdoor_temperature": ("21.5", {"unit_of_measurement": "°C"}),
+        "sensor.weather_station_wind_speed": ("10", {"unit_of_measurement": "km/h"}),
+        "sensor.weather_station_wind_gust_speed": ("15", {"unit_of_measurement": "km/h"}),
+        "sensor.pirateweather_daytime_high_temperature_0d": (
+            "26",
+            {"unit_of_measurement": "°C"},
+        ),
+        "sensor.pirateweather_daytime_high_temperature_time_0d": (
+            "2026-06-21T13:00:00+00:00",
+            {},
+        ),
+        "sensor.temperature_forecast_next_hour": (
+            "22",
+            {"unit_of_measurement": "°C", "in_1h": 22.0, "in_2h": 23.5},
+        ),
+        "binary_sensor.wetter_schlechtes_wetter": ("off", {}),
+        "input_boolean.solar_maintenance_mode": ("off", {}),
+        "sensor.indoor_w1": ("22.0", {"unit_of_measurement": "°C"}),
     }
+    for entity_id, (state, attributes) in values.items():
+        hass.states.async_set(entity_id, state, attributes)
 
 
-@pytest.fixture
-def mock_subentries():
-    """Fixture for mock subentries (windows and groups)."""
-    return {
-        "test_window": {
-            "type": "window",
-            "name": "Test Window",
-            CONF_GEOMETRY: {
-                CONF_WIDTH: 150,
-                CONF_HEIGHT: 120,
-                "azimuth": 180,
-                "tilt": 90,
-                "visible_azimuth_start": 150,
-                "visible_azimuth_end": 210,
-            },
-            CONF_PROPERTIES: {
-                "g_value": 0.6,
-                "frame_width": 10,
-                "window_recess": 0,
-                "shading_depth": 0,
-            },
-        },
-    }
+async def test_coordinator_step_stores_state_and_returns_result(hass) -> None:
+    coordinator = make_coordinator(hass)
+    assert coordinator.last_result is None
+    assert coordinator.update_interval == timedelta(seconds=DEFAULT_EVAL_INTERVAL_S)
+    assert coordinator.name == DOMAIN
+
+    await set_all_states(hass)
+
+    result = await coordinator.async_step()
+
+    assert isinstance(result, StepResult)
+    assert coordinator.last_result is result
+    assert WINDOW_ID in result.windows
+    assert result.engine_state.last_eval_at == result.evaluated_at
+    assert abs((datetime.now(UTC) - result.evaluated_at).total_seconds()) < 60
+
+    second = await coordinator.async_step()
+    assert coordinator.last_result is second
+    assert second.engine_state.last_eval_at == second.evaluated_at
+    assert second.evaluated_at >= result.evaluated_at
 
 
-@pytest.fixture
-def coordinator(hass, mock_config, mock_subentries) -> SolarCalculationCoordinator:
-    """Fixture for SolarCalculationCoordinator instance with subentries."""
-    return SolarCalculationCoordinator(hass, mock_config, mock_subentries, {})
+async def test_coordinator_update_data_wraps_step(hass) -> None:
+    coordinator = make_coordinator(hass)
+    await set_all_states(hass)
 
-
-async def test_coordinator_initialization(coordinator, mock_config, mock_subentries):
-    """Test coordinator initialization with subentries."""
-    # Cast to SolarCalculationCoordinator for type checking
-    coord = cast(SolarCalculationCoordinator, coordinator)
-
-    # Test coordinator is created
-    assert coord is not None
-
-    # Test DataUpdateCoordinator inheritance
-    assert isinstance(coord, DataUpdateCoordinator)
-
-    # Test config is stored
-    assert coord.config == mock_config
-
-    # Test windows are extracted from subentries
-    assert "test_window" in coord.windows
-    assert coord.windows["test_window"]["name"] == "Test Window"
-
-    # Test groups are empty (no groups in mock_subentries)
-    assert coord.groups == {}
-
-    # Test global_sensors are extracted
-    assert coord.global_sensors == mock_config[CONF_SENSORS]
-
-    # Test global_properties are extracted
-    assert coord.global_properties == mock_config["properties"]
-
-
-async def test_sun_is_visible_above_horizon(coordinator, mock_subentries):
-    """Test sun is visible when above horizon and within azimuth range."""
-    coord = cast(SolarCalculationCoordinator, coordinator)
-    result = coord._sun_is_visible(elevation=45, azimuth=180, window_id="test_window")
-    assert result is True
-
-
-async def test_sun_is_visible_below_horizon(coordinator):
-    """Test sun is not visible when below horizon."""
-    coord = cast(SolarCalculationCoordinator, coordinator)
-    result = coord._sun_is_visible(elevation=-5, azimuth=180, window_id="test_window")
-    assert result is False
-
-
-async def test_sun_is_visible_outside_azimuth_range(coordinator):
-    """Test sun is not visible when outside azimuth range."""
-    coord = cast(SolarCalculationCoordinator, coordinator)
-    result = coord._sun_is_visible(elevation=45, azimuth=90, window_id="test_window")
-    assert result is False
-
-
-async def test_sun_is_visible_blocked_by_shading(coordinator, hass, mock_config):
-    """Test sun is not visible when blocked by shading."""
-    # Create coordinator with window that has shading
-    subentries_with_shading = {
-        "window_with_shading": {
-            "type": "window",
-            "name": "Window with Shading",
-            CONF_GEOMETRY: {
-                CONF_WIDTH: 150,
-                CONF_HEIGHT: 120,
-                "azimuth": 180,
-                "tilt": 90,
-                "visible_azimuth_start": 150,
-                "visible_azimuth_end": 210,
-            },
-            CONF_PROPERTIES: {
-                "g_value": 0.6,
-                "frame_width": 10,
-                "window_recess": 30,
-                "shading_depth": 100,
-            },
-        },
-    }
-    coordinator_shading = SolarCalculationCoordinator(
-        hass, mock_config, subentries_with_shading, {}
-    )
-
-    # With shading_depth=100, window_recess=30:
-    # Correct shade_angle = atan2(31, 100) = 17.22°
-    # At elevation=15°, sun should be blocked
-    result = coordinator_shading._sun_is_visible(
-        elevation=15, azimuth=180, window_id="window_with_shading"
-    )
-    assert result is False
-
-
-async def test_sun_is_visible_above_shading_angle(hass, mock_config):
-    """Test sun is visible when above shading angle."""
-    # Create coordinator with window that has shading
-    subentries_with_shading = {
-        "window_with_shading": {
-            "type": "window",
-            "name": "Window with Shading",
-            CONF_GEOMETRY: {
-                CONF_WIDTH: 150,
-                CONF_HEIGHT: 120,
-                "azimuth": 180,
-                "tilt": 90,
-                "visible_azimuth_start": 150,
-                "visible_azimuth_end": 210,
-            },
-            CONF_PROPERTIES: {
-                "g_value": 0.6,
-                "frame_width": 10,
-                "window_recess": 30,
-                "shading_depth": 100,
-            },
-        },
-    }
-    coordinator_shading = SolarCalculationCoordinator(
-        hass, mock_config, subentries_with_shading, {}
-    )
-
-    # At elevation=45°, sun should be visible (above the shading angle of ~17°)
-    result = coordinator_shading._sun_is_visible(
-        elevation=45, azimuth=180, window_id="window_with_shading"
-    )
-    assert result is True
-
-
-@pytest.mark.asyncio
-async def test_safe_get_sensor_valid(hass, coordinator):
-    """Test _safe_get_sensor with valid numeric state."""
-    # Set up a sensor with a valid numeric state
-    hass.states.async_set("sensor.test_temp", "25.5")
-
-    # Call the method
-    result = await coordinator._safe_get_sensor("sensor.test_temp")
-
-    # Assert it returns the float value
-    assert result == 25.5
-
-
-@pytest.mark.asyncio
-async def test_safe_get_sensor_unknown(hass, coordinator):
-    """Test _safe_get_sensor with 'unknown' state."""
-    # Set up a sensor with 'unknown' state
-    hass.states.async_set("sensor.test_temp", "unknown")
-
-    # Call the method
-    result = await coordinator._safe_get_sensor("sensor.test_temp")
-
-    # Assert it returns None for unknown state
-    assert result is None
-
-
-@pytest.mark.asyncio
-async def test_safe_get_sensor_unavailable(hass, coordinator):
-    """Test _safe_get_sensor with 'unavailable' state."""
-    # Set up a sensor with 'unavailable' state
-    hass.states.async_set("sensor.test_temp", "unavailable")
-
-    # Call the method
-    result = await coordinator._safe_get_sensor("sensor.test_temp")
-
-    # Assert it returns None for unavailable state
-    assert result is None
-
-
-@pytest.mark.asyncio
-async def test_safe_get_sensor_missing(hass, coordinator):
-    """Test _safe_get_sensor with non-existent sensor."""
-    # Don't create the sensor - it should be missing
-
-    # Call the method
-    result = await coordinator._safe_get_sensor("sensor.nonexistent")
-
-    # Assert it returns None for missing sensor
-    assert result is None
-
-
-@pytest.mark.asyncio
-async def test_safe_get_sensor_with_default(hass, coordinator):
-    """Test _safe_get_sensor with default value."""
-    # Set up a sensor with 'unknown' state
-    hass.states.async_set("sensor.test_temp", "unknown")
-
-    # Call the method with a default value
-    result = await coordinator._safe_get_sensor("sensor.test_temp", default=20.0)
-
-    # Assert it returns the default value
-    assert result == 20.0
-
-
-async def test_estimate_diffuse_clear_sky(coordinator):
-    """Test diffuse estimation for clear sky conditions."""
-    # total=800, elevation=45, weather="sunny"
-    result = coordinator._estimate_diffuse(
-        irradiance_total=800, elevation=45, weather_condition="sunny"
-    )
-
-    # For sunny weather at 45° elevation:
-    # Base ratio = 0.2 + (0.3 * (1 - 45/90)) = 0.2 + 0.15 = 0.35
-    # Weather adjustment: "sunny" keeps base ratio
-    # Expected: 800 * 0.35 = 280
-    assert result == 280
-
-
-async def test_estimate_diffuse_cloudy(coordinator):
-    """Test diffuse estimation for cloudy conditions."""
-    # total=400, elevation=30, weather="cloudy" → expect 300-350 (~80%)
-    result = coordinator._estimate_diffuse(
-        irradiance_total=400, elevation=30, weather_condition="cloudy"
-    )
-
-    # For cloudy weather, base_ratio should be 0.8
-    # Expected: 400 * 0.8 = 320
-    assert 300 <= result <= 350
-
-
-async def test_estimate_diffuse_no_weather_condition(coordinator):
-    """Test diffuse estimation with no weather condition."""
-    # total=600, elevation=60, weather=None → expect 0 < result < total
-    result = coordinator._estimate_diffuse(
-        irradiance_total=600, elevation=60, weather_condition=None
-    )
-
-    # Should be between 0 and total
-    assert 0 < result < 600
-
-
-async def test_estimate_diffuse_low_sun(coordinator):
-    """Test diffuse estimation for low sun angle."""
-    # total=500, elevation=10, weather=None → expect result > total*0.4
-    result = coordinator._estimate_diffuse(
-        irradiance_total=500, elevation=10, weather_condition=None
-    )
-
-    # For low sun (10° elevation), base_ratio = 0.2 + (0.3 * (1 - 10/90)) = 0.2 + 0.267 = 0.467
-    # Expected: 500 * 0.467 = 233.5, which is > 200 (total*0.4)
-    assert result > 500 * 0.4
-
-
-@pytest.mark.asyncio
-async def test_async_update_returns_results(hass, coordinator):
-    """Test _async_update returns results dict with window data."""
-    # Set up sun state (above horizon)
-    hass.states.async_set(
-        "sun.sun",
-        "above_horizon",
-        {
-            "elevation": 45,
-            "azimuth": 180,
-        },
-    )
-
-    # Set up irradiance sensor
-    hass.states.async_set("sensor.solar_irradiance", "800")
-
-    # Set up temperature sensor (not used but good to have)
-    hass.states.async_set("sensor.outdoor_temperature", "28")
-
-    # Call _async_update_data
     result = await coordinator._async_update_data()
 
-    # Assert result is a dict with "test_window" key
-    assert isinstance(result, dict)
-    assert "test_window" in result
+    assert isinstance(result, StepResult)
+    assert coordinator.last_result is result
 
 
-@pytest.mark.asyncio
-async def test_async_update_night_returns_zero(hass, coordinator):
-    """Test _async_update returns zero results when sun is below horizon."""
-    # Set up sun state (below horizon - night)
-    hass.states.async_set(
-        "sun.sun",
-        "below_horizon",
-        {
-            "elevation": -10,
-            "azimuth": 180,
-        },
+async def test_coordinator_update_data_raises_update_failed_on_error(hass, monkeypatch) -> None:
+    coordinator = make_coordinator(hass)
+    monkeypatch.setattr(
+        coordinator.snapshot_builder,
+        "build",
+        Mock(side_effect=RuntimeError("boom")),
     )
 
-    # Set up sensors (should be ignored at night)
-    hass.states.async_set("sensor.solar_irradiance", "800")
-    hass.states.async_set("sensor.outdoor_temperature", "28")
-
-    # Call _async_update_data
-    result = await coordinator._async_update_data()
-
-    # Assert all energies are 0
-    assert "test_window" in result
-    window_result = result["test_window"]
-    assert window_result["direct"] == 0
-    assert window_result["diffuse"] == 0
-    assert window_result["combined"] == 0
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
 
 
-@pytest.mark.asyncio
-async def test_async_update_calculates_energy(hass, coordinator):
-    """Test _async_update calculates energy correctly."""
-    # Set up sun state (above horizon, south-facing)
-    hass.states.async_set(
-        "sun.sun",
-        "above_horizon",
-        {
-            "elevation": 45,
-            "azimuth": 180,  # South, matching window azimuth
-        },
+async def test_coordinator_creates_runtime_when_none(hass) -> None:
+    coordinator = make_coordinator(hass)
+    assert isinstance(coordinator.runtime, DecisionRuntime)
+    assert coordinator.engine_state is coordinator.runtime.state
+
+
+async def test_coordinator_uses_supplied_runtime(hass) -> None:
+    runtime = DecisionRuntime(make_engine_config())
+    coordinator = make_coordinator(hass, runtime=runtime)
+    assert coordinator.runtime is runtime
+
+
+async def test_coordinator_step_waits_for_restore_barrier(hass) -> None:
+    waiting_runtime = DecisionRuntime(make_engine_config())
+    waiting = SolarCoordinator(
+        hass,
+        make_engine_config(),
+        make_snapshot_config(),
+        runtime=waiting_runtime,
+        restore_timeout_s=5.0,
+    )
+    await set_all_states(hass)
+
+    task = asyncio.create_task(waiting.async_step())
+    await asyncio.sleep(0.05)
+    assert not task.done()
+    mark_all_restored(waiting_runtime)
+    result = await asyncio.wait_for(task, timeout=2.0)
+    assert isinstance(result, StepResult)
+    assert waiting.last_result is result
+
+
+async def test_coordinator_step_proceeds_after_restore_timeout(hass) -> None:
+    waiting_runtime = DecisionRuntime(make_engine_config())
+    coordinator = SolarCoordinator(
+        hass,
+        make_engine_config(),
+        make_snapshot_config(),
+        runtime=waiting_runtime,
+        restore_timeout_s=0.0,
+    )
+    await set_all_states(hass)
+    result = await coordinator.async_step()
+    assert isinstance(result, StepResult)
+    assert coordinator.last_result is result
+
+
+async def test_coordinator_step_logs_warning_on_restore_timeout(hass, caplog) -> None:
+    import logging
+
+    waiting_runtime = DecisionRuntime(make_engine_config())
+    coordinator = SolarCoordinator(
+        hass,
+        make_engine_config(),
+        make_snapshot_config(),
+        runtime=waiting_runtime,
+        restore_timeout_s=0.0,
+    )
+    await set_all_states(hass)
+    with caplog.at_level(
+        logging.WARNING, logger="custom_components.solar_window_system.coordinator"
+    ):
+        result = await coordinator.async_step()
+    assert coordinator.last_result is result
+    assert any(
+        "restore" in record.getMessage().lower() and "timed out" in record.getMessage().lower()
+        for record in caplog.records
     )
 
-    # Set up irradiance sensor
-    hass.states.async_set("sensor.solar_irradiance", "800")
 
-    # Call _async_update_data
-    result = await coordinator._async_update_data()
+async def test_coordinator_accepts_config_entry(hass) -> None:
+    from pytest_homeassistant.common import MockConfigEntry
 
-    # Assert energy values are calculated
-    assert "test_window" in result
-    window_result = result["test_window"]
-
-    # All values should be positive
-    assert window_result["direct"] > 0
-    assert window_result["diffuse"] > 0
-    assert window_result["combined"] > 0
-
-    # Combined should equal direct + diffuse
-    assert window_result["combined"] == window_result["direct"] + window_result["diffuse"]
-
-
-@pytest.mark.asyncio
-async def test_aggregation_includes_groups(hass, mock_config):
-    """Test that aggregation includes group results."""
-    # Create coordinator with window and group
-    subentries_with_group = {
-        "test_window": {
-            "type": "window",
-            "name": "Test Window",
-            CONF_GEOMETRY: {
-                CONF_WIDTH: 150,
-                CONF_HEIGHT: 120,
-                "azimuth": 180,
-                "tilt": 90,
-                "visible_azimuth_start": 150,
-                "visible_azimuth_end": 210,
-            },
-            CONF_PROPERTIES: {
-                "g_value": 0.6,
-                "frame_width": 10,
-                "window_recess": 0,
-                "shading_depth": 0,
-            },
-            CONF_GROUP_ID: "test_group",
-        },
-        "test_group": {
-            "type": "group",
-            "name": "Test Group",
-            "windows": ["test_window"],
-        },
-    }
-    coordinator = SolarCalculationCoordinator(hass, mock_config, subentries_with_group, {})
-
-    # Set up sun state (above horizon)
-    hass.states.async_set(
-        "sun.sun",
-        "above_horizon",
-        {
-            "elevation": 45,
-            "azimuth": 180,
-        },
+    entry = MockConfigEntry(domain=DOMAIN, entry_id="coord_entry_1")
+    entry.add_to_hass(hass)
+    coordinator = SolarCoordinator(
+        hass,
+        make_engine_config(),
+        make_snapshot_config(),
+        config_entry=entry,
     )
-
-    # Set up irradiance sensor
-    hass.states.async_set("sensor.solar_irradiance", "800")
-
-    # Call _async_update_data
-    result = await coordinator._async_update_data()
-
-    # Assert group_test_group is in results
-    assert "group_test_group" in result
-    group_result = result["group_test_group"]
-    assert "direct" in group_result
-    assert "diffuse" in group_result
-    assert "combined" in group_result
+    assert coordinator.config_entry is entry
 
 
-@pytest.mark.asyncio
-async def test_aggregation_includes_global(hass, coordinator):
-    """Test that aggregation includes global results."""
-    # Set up sun state (above horizon)
-    hass.states.async_set(
-        "sun.sun",
-        "above_horizon",
-        {
-            "elevation": 45,
-            "azimuth": 180,
-        },
+async def test_coordinator_builder_property_and_replace_configs(hass) -> None:
+    from dataclasses import replace as _dc_replace
+
+    coordinator = make_coordinator(hass)
+    assert coordinator.builder is coordinator.snapshot_builder
+    started_before = coordinator.builder.started_at
+
+    old_window = coordinator.engine_config.windows[0]
+    new_window = _dc_replace(old_window, schwelle_poa_an=500.0)
+    new_engine = _dc_replace(coordinator.engine_config, windows=(new_window,))
+    new_snapshot = SnapshotConfig(
+        entity_ids={"ghi": "sensor.changed_ghi"},
+        indoor_entity_ids={WINDOW_ID: "sensor.indoor_changed"},
+        site=SITE,
+        started_at=datetime.now(UTC) + timedelta(hours=1),
     )
+    coordinator.replace_configs(new_engine, new_snapshot)
 
-    # Set up irradiance sensor
-    hass.states.async_set("sensor.solar_irradiance", "800")
-
-    # Call _async_update_data
-    result = await coordinator._async_update_data()
-
-    # Assert global is in results
-    assert "global" in result
-    global_result = result["global"]
-    assert "direct" in global_result
-    assert "diffuse" in global_result
-    assert "combined" in global_result
-
-    # Global energy should be > 0 when sun is above horizon
-    assert global_result["combined"] > 0
-
-
-@pytest.mark.asyncio
-async def test_aggregation_sums_correctly(hass):
-    """Test that aggregation sums window values correctly."""
-    # Create subentries with two windows and a group
-    subentries_with_group = {
-        "window_1": {
-            "type": "window",
-            "name": "Window 1",
-            CONF_GEOMETRY: {
-                CONF_WIDTH: 100,
-                CONF_HEIGHT: 100,
-                "azimuth": 180,
-                "tilt": 90,
-                "visible_azimuth_start": 150,
-                "visible_azimuth_end": 210,
-            },
-            CONF_PROPERTIES: {
-                "g_value": 0.6,
-                "frame_width": 10,
-                "window_recess": 0,
-                "shading_depth": 0,
-            },
-        },
-        "window_2": {
-            "type": "window",
-            "name": "Window 2",
-            CONF_GEOMETRY: {
-                CONF_WIDTH: 100,
-                CONF_HEIGHT: 100,
-                "azimuth": 180,
-                "tilt": 90,
-                "visible_azimuth_start": 150,
-                "visible_azimuth_end": 210,
-            },
-            CONF_PROPERTIES: {
-                "g_value": 0.6,
-                "frame_width": 10,
-                "window_recess": 0,
-                "shading_depth": 0,
-            },
-        },
-        "test_group": {
-            "type": "group",
-            "name": "Test Group",
-            "windows": ["window_1", "window_2"],
-        },
-    }
-
-    config = {
-        CONF_SENSORS: {
-            "irradiance_sensor": "sensor.solar_irradiance",
-        },
-    }
-
-    coordinator = SolarCalculationCoordinator(hass, config, subentries_with_group, {})
-
-    # Set up sun state (above horizon)
-    hass.states.async_set(
-        "sun.sun",
-        "above_horizon",
-        {
-            "elevation": 45,
-            "azimuth": 180,
-        },
-    )
-
-    # Set up irradiance sensor
-    hass.states.async_set("sensor.solar_irradiance", "800")
-
-    # Call _async_update_data
-    result = await coordinator._async_update_data()
-
-    # Assert group sums windows correctly
-    assert "group_test_group" in result
-    group_result = result["group_test_group"]
-
-    # Group direct should equal window_1 direct + window_2 direct
-    expected_direct = result["window_1"]["direct"] + result["window_2"]["direct"]
-    assert group_result["direct"] == expected_direct
-
-    # Group diffuse should equal window_1 diffuse + window_2 diffuse
-    expected_diffuse = result["window_1"]["diffuse"] + result["window_2"]["diffuse"]
-    assert group_result["diffuse"] == expected_diffuse
-
-    # Group combined should equal window_1 combined + window_2 combined
-    expected_combined = result["window_1"]["combined"] + result["window_2"]["combined"]
-    assert group_result["combined"] == expected_combined
-
-
-# Tests for override functionality
-@pytest.mark.asyncio
-async def test_set_override(hass, mock_config, mock_subentries):
-    """Test setting an override value."""
-    coordinator = SolarCalculationCoordinator(hass, mock_config, mock_subentries, {})
-
-    # Set an override for a threshold
-    await coordinator.set_override(LEVEL_WINDOW, "test_window", "threshold_indoor", 26.0)
-
-    # Check override is stored
-    assert LEVEL_WINDOW in coordinator._overrides
-    assert "test_window" in coordinator._overrides[LEVEL_WINDOW]
-    assert coordinator._overrides[LEVEL_WINDOW]["test_window"]["threshold_indoor"] == 26.0
-
-
-@pytest.mark.asyncio
-async def test_get_effective_value_with_override(hass, mock_config, mock_subentries):
-    """Test getting effective value with override set."""
-    coordinator = SolarCalculationCoordinator(hass, mock_config, mock_subentries, {})
-
-    # Set an override
-    await coordinator.set_override(LEVEL_WINDOW, "test_window", "threshold_indoor", 26.0)
-
-    # Get effective value should return override
-    value = coordinator.get_effective_value(LEVEL_WINDOW, "test_window", "threshold_indoor")
-    assert value == 26.0
-
-
-@pytest.mark.asyncio
-async def test_get_effective_value_without_override(hass, mock_config, mock_subentries):
-    """Test getting effective value without override (returns default)."""
-    coordinator = SolarCalculationCoordinator(hass, mock_config, mock_subentries, {})
-
-    # Get effective value without override should return default
-    value = coordinator.get_effective_value(LEVEL_WINDOW, "test_window", "threshold_indoor")
-    assert value == 24.0  # DEFAULT_INSIDE_TEMP
-
-
-@pytest.mark.asyncio
-async def test_clear_overrides(hass, mock_config, mock_subentries):
-    """Test clearing overrides."""
-    coordinator = SolarCalculationCoordinator(hass, mock_config, mock_subentries, {})
-
-    # Set an override
-    await coordinator.set_override(LEVEL_WINDOW, "test_window", "threshold_indoor", 26.0)
-
-    # Clear overrides
-    await coordinator.clear_overrides(LEVEL_WINDOW, "test_window")
-
-    # Check override is cleared
-    assert "test_window" not in coordinator._overrides.get(LEVEL_WINDOW, {})
-
-
-@pytest.mark.asyncio
-async def test_subentries_extraction(hass, mock_config):
-    """Test windows and groups extraction from subentries."""
-    subentries = {
-        "window_1": {"type": "window", "name": "Window 1"},
-        "window_2": {"type": "window", "name": "Window 2"},
-        "group_1": {"type": "group", "name": "Group 1", "windows": ["window_1"]},
-        "other_key": {"type": "other", "name": "Other"},  # Should be ignored
-    }
-
-    coordinator = SolarCalculationCoordinator(hass, mock_config, subentries, {})
-
-    # Only windows and groups should be extracted
-    assert "window_1" in coordinator.windows
-    assert "window_2" in coordinator.windows
-    assert "group_1" in coordinator.groups
-    assert "other_key" not in coordinator.windows
-    assert "other_key" not in coordinator.groups
+    assert coordinator.engine_config is new_engine
+    # Builder bindings swapped without resetting start freshness.
+    assert coordinator.builder.config.entity_ids == {"ghi": "sensor.changed_ghi"}
+    assert coordinator.builder.config.indoor_entity_ids == {WINDOW_ID: "sensor.indoor_changed"}
+    assert coordinator.builder.started_at == started_before
+    # replace_configs alone does not touch the runtime (apply calls both).
+    assert coordinator.runtime.config is not new_engine

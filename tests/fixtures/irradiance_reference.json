@@ -1,0 +1,260 @@
+{
+  "metadata": {
+    "generator": "scripts/generate_reference_fixtures.py",
+    "pvlib_version": "0.16.1",
+    "site": {
+      "latitude_deg": 50.29,
+      "longitude_deg": 8.87
+    },
+    "tolerance_haydavies_wm2": 1.0,
+    "sun_source": "pvlib.solarposition.spa_python (NREL SPA), altitude=0, pressure=0, temperature=12, delta_t=67.0, how='numpy' (geometric elevation without refraction); sun angles rounded to 4 decimals before reference irradiance calculation; day_of_year from UTC timestamp",
+    "erbs": "pvlib.irradiance.erbs(ghi, solar_zenith, day_of_year) with Spencer extraterrestrial radiation from pvlib.irradiance.get_extra_radiation",
+    "haydavies": "pvlib.irradiance.haydavies(surface_tilt, surface_azimuth, dhi, dni, dni_extra, solar_zenith=..., solar_azimuth=...) with dni=(ghi-dhi)/cos(zenith); ground from pvlib.irradiance.get_ground_diffuse; beam from pvlib.irradiance.beam_component",
+    "low_sun_guard": "below 3 degrees elevation the engine returns beam/total None and uses the isotropic sky guard dhi * (1 + cos(tilt)) / 2; expected sky values in low_sun_cases are that guard, not pvlib haydavies",
+    "reproduction": "uv venv --python 3.14 /tmp/opencode/pvlib-venv && uv pip install --python /tmp/opencode/pvlib-venv/bin/python pvlib==0.16.1 && /tmp/opencode/pvlib-venv/bin/python scripts/generate_reference_fixtures.py"
+  },
+  "erbs_cases": [
+    {
+      "label": "summer_noon_erbs_south",
+      "time_utc": "2026-06-21T11:30:00+00:00",
+      "day_of_year": 172,
+      "ghi_wm2": 850.0,
+      "albedo": 0.2,
+      "sun": {
+        "elevation_deg": 63.1373,
+        "azimuth_deg": 181.8619
+      },
+      "surface": {
+        "azimuth_deg": 180.0,
+        "tilt_deg": 90.0
+      },
+      "expected": {
+        "erbs_dhi_wm2": 182.0608,
+        "erbs_dni_wm2": 748.7337,
+        "erbs_kt": 0.720944,
+        "dni_extra_wm2": 1321.6236,
+        "beam_wm2": 338.1397,
+        "sky_diffuse_wm2": 91.6743,
+        "ground_reflected_wm2": 85.0,
+        "total_wm2": 514.814
+      }
+    },
+    {
+      "label": "summer_morning_erbs_east",
+      "time_utc": "2026-06-21T07:00:00+00:00",
+      "day_of_year": 172,
+      "ghi_wm2": 600.0,
+      "albedo": 0.2,
+      "sun": {
+        "elevation_deg": 32.6167,
+        "azimuth_deg": 91.8024
+      },
+      "surface": {
+        "azimuth_deg": 90.0,
+        "tilt_deg": 90.0
+      },
+      "expected": {
+        "erbs_dhi_wm2": 99.0,
+        "erbs_dni_wm2": 929.4709,
+        "erbs_kt": 0.842251,
+        "dni_extra_wm2": 1321.6236,
+        "beam_wm2": 782.5017,
+        "sky_diffuse_wm2": 123.433,
+        "ground_reflected_wm2": 60.0,
+        "total_wm2": 965.9347
+      }
+    },
+    {
+      "label": "summer_afternoon_erbs_west",
+      "time_utc": "2026-06-21T17:00:00+00:00",
+      "day_of_year": 172,
+      "ghi_wm2": 450.0,
+      "albedo": 0.2,
+      "sun": {
+        "elevation_deg": 21.9179,
+        "azimuth_deg": 280.7507
+      },
+      "surface": {
+        "azimuth_deg": 270.0,
+        "tilt_deg": 90.0
+      },
+      "expected": {
+        "erbs_dhi_wm2": 74.25,
+        "erbs_dni_wm2": 1006.6234,
+        "erbs_kt": 0.912164,
+        "dni_extra_wm2": 1321.6236,
+        "beam_wm2": 917.4733,
+        "sky_diffuse_wm2": 146.9346,
+        "ground_reflected_wm2": 45.0,
+        "total_wm2": 1109.4079
+      }
+    },
+    {
+      "label": "winter_noon_erbs_south",
+      "time_utc": "2026-12-21T11:30:00+00:00",
+      "day_of_year": 355,
+      "ghi_wm2": 250.0,
+      "albedo": 0.2,
+      "sun": {
+        "elevation_deg": 16.2524,
+        "azimuth_deg": 181.7742
+      },
+      "surface": {
+        "azimuth_deg": 180.0,
+        "tilt_deg": 90.0
+      },
+      "expected": {
+        "erbs_dhi_wm2": 92.4485,
+        "erbs_dni_wm2": 562.947,
+        "erbs_kt": 0.632313,
+        "dni_extra_wm2": 1412.7086,
+        "beam_wm2": 540.1915,
+        "sky_diffuse_wm2": 154.115,
+        "ground_reflected_wm2": 25.0,
+        "total_wm2": 719.3065
+      }
+    }
+  ],
+  "haydavies_cases": [
+    {
+      "label": "summer_noon_haydavies_south",
+      "time_utc": "2026-06-21T11:30:00+00:00",
+      "day_of_year": 172,
+      "ghi_wm2": 850.0,
+      "dhi_wm2": 120.0,
+      "albedo": 0.2,
+      "sun": {
+        "elevation_deg": 63.1373,
+        "azimuth_deg": 181.8619
+      },
+      "surface": {
+        "azimuth_deg": 180.0,
+        "tilt_deg": 90.0
+      },
+      "expected": {
+        "dni_wm2": 818.3014,
+        "dni_extra_wm2": 1321.6236,
+        "beam_wm2": 369.5576,
+        "sky_diffuse_wm2": 60.4639,
+        "ground_reflected_wm2": 85.0,
+        "total_wm2": 515.0214
+      }
+    },
+    {
+      "label": "summer_morning_haydavies_east",
+      "time_utc": "2026-06-21T07:00:00+00:00",
+      "day_of_year": 172,
+      "ghi_wm2": 600.0,
+      "dhi_wm2": 100.0,
+      "albedo": 0.2,
+      "sun": {
+        "elevation_deg": 32.6167,
+        "azimuth_deg": 91.8024
+      },
+      "surface": {
+        "azimuth_deg": 90.0,
+        "tilt_deg": 90.0
+      },
+      "expected": {
+        "dni_wm2": 927.6157,
+        "dni_extra_wm2": 1321.6236,
+        "beam_wm2": 780.9398,
+        "sky_diffuse_wm2": 124.5308,
+        "ground_reflected_wm2": 60.0,
+        "total_wm2": 965.4706
+      }
+    },
+    {
+      "label": "summer_afternoon_haydavies_west",
+      "time_utc": "2026-06-21T17:00:00+00:00",
+      "day_of_year": 172,
+      "ghi_wm2": 450.0,
+      "dhi_wm2": 90.0,
+      "albedo": 0.2,
+      "sun": {
+        "elevation_deg": 21.9179,
+        "azimuth_deg": 280.7507
+      },
+      "surface": {
+        "azimuth_deg": 270.0,
+        "tilt_deg": 90.0
+      },
+      "expected": {
+        "dni_wm2": 964.4296,
+        "dni_extra_wm2": 1321.6236,
+        "beam_wm2": 879.0163,
+        "sky_diffuse_wm2": 172.5235,
+        "ground_reflected_wm2": 45.0,
+        "total_wm2": 1096.5398
+      }
+    },
+    {
+      "label": "summer_noon_haydavies_north_backside",
+      "time_utc": "2026-06-21T11:30:00+00:00",
+      "day_of_year": 172,
+      "ghi_wm2": 850.0,
+      "dhi_wm2": 120.0,
+      "albedo": 0.2,
+      "sun": {
+        "elevation_deg": 63.1373,
+        "azimuth_deg": 181.8619
+      },
+      "surface": {
+        "azimuth_deg": 0.0,
+        "tilt_deg": 90.0
+      },
+      "expected": {
+        "dni_wm2": 818.3014,
+        "dni_extra_wm2": 1321.6236,
+        "beam_wm2": 0.0,
+        "sky_diffuse_wm2": 22.8502,
+        "ground_reflected_wm2": 85.0,
+        "total_wm2": 107.8502
+      }
+    }
+  ],
+  "low_sun_cases": [
+    {
+      "label": "summer_sunrise_low_sun_explicit_dhi",
+      "time_utc": "2026-06-21T03:40:00+00:00",
+      "day_of_year": 172,
+      "ghi_wm2": 15.0,
+      "dhi_wm2": 8.0,
+      "albedo": 0.2,
+      "sun": {
+        "elevation_deg": 2.5099,
+        "azimuth_deg": 55.2269
+      },
+      "surface": {
+        "azimuth_deg": 90.0,
+        "tilt_deg": 90.0
+      },
+      "expected": {
+        "resolved_dhi_wm2": 8.0,
+        "sky_diffuse_wm2": 4.0,
+        "ground_reflected_wm2": 1.5
+      }
+    },
+    {
+      "label": "summer_sunrise_low_sun_erbs",
+      "time_utc": "2026-06-21T03:40:00+00:00",
+      "day_of_year": 172,
+      "ghi_wm2": 15.0,
+      "dhi_wm2": null,
+      "albedo": 0.2,
+      "sun": {
+        "elevation_deg": 2.5099,
+        "azimuth_deg": 55.2269
+      },
+      "surface": {
+        "azimuth_deg": 90.0,
+        "tilt_deg": 90.0
+      },
+      "expected": {
+        "resolved_dhi_wm2": 15.0,
+        "sky_diffuse_wm2": 7.5,
+        "ground_reflected_wm2": 1.5
+      }
+    }
+  ]
+}

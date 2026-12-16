@@ -1,0 +1,166 @@
+{
+  "entry_data": {
+    "name": "Solar Window System (acceptance reference)",
+    "revision": 0,
+    "site": {
+      "elevation_m": 0.0,
+      "latitude_deg": 50.29,
+      "longitude_deg": 8.87,
+      "timezone_name": "Europe/Berlin"
+    },
+    "windows": [
+      {
+        "geometry": {
+          "azimuth_deg": 208.0,
+          "height_m": 1.6,
+          "shade_depth_m": 0.15,
+          "shade_offset_m": 0.0,
+          "tilt_deg": 90.0,
+          "width_m": 1.0
+        },
+        "name": "EG WZ - Süd1",
+        "schutzraum": false,
+        "schwelle_poa_an": 300.0,
+        "schwelle_poa_c": 100.0,
+        "schwelle_poa_diffus": 200.0,
+        "temp_aussen_a": 21.0,
+        "temp_aussen_b": 26.0,
+        "temp_aussen_c": 23.5,
+        "temp_innen_a": 23.0,
+        "temp_innen_b": 23.0,
+        "temp_innen_c": 21.5,
+        "temp_prognose_c": 28.5,
+        "window_id": "eg_wz_sued1"
+      },
+      {
+        "geometry": {
+          "azimuth_deg": 298.0,
+          "height_m": 1.25,
+          "shade_depth_m": 0.15,
+          "shade_offset_m": 0.0,
+          "tilt_deg": 90.0,
+          "width_m": 1.17
+        },
+        "name": "EG Atelier - West",
+        "schutzraum": false,
+        "schwelle_poa_an": 250.0,
+        "schwelle_poa_c": 100.0,
+        "schwelle_poa_diffus": 200.0,
+        "temp_aussen_a": 21.0,
+        "temp_aussen_b": 26.0,
+        "temp_aussen_c": 23.5,
+        "temp_innen_a": 23.0,
+        "temp_innen_b": 23.0,
+        "temp_innen_c": 21.5,
+        "temp_prognose_c": 28.5,
+        "window_id": "eg_atelier_west"
+      },
+      {
+        "geometry": {
+          "azimuth_deg": 118.0,
+          "height_m": 1.25,
+          "shade_depth_m": 0.5,
+          "shade_offset_m": 0.14,
+          "tilt_deg": 90.0,
+          "width_m": 1.17
+        },
+        "name": "OG Büro - Ost",
+        "schutzraum": false,
+        "schwelle_poa_an": 250.0,
+        "schwelle_poa_c": 100.0,
+        "schwelle_poa_diffus": 200.0,
+        "temp_aussen_a": 21.0,
+        "temp_aussen_b": 26.0,
+        "temp_aussen_c": 23.5,
+        "temp_innen_a": 23.0,
+        "temp_innen_b": 23.0,
+        "temp_innen_c": 21.5,
+        "temp_prognose_c": 28.5,
+        "window_id": "og_buero_ost"
+      },
+      {
+        "geometry": {
+          "azimuth_deg": 28.0,
+          "height_m": 1.25,
+          "shade_depth_m": 0.15,
+          "shade_offset_m": 0.0,
+          "tilt_deg": 90.0,
+          "width_m": 1.17
+        },
+        "name": "EG WZ - Nord",
+        "schutzraum": false,
+        "schwelle_poa_an": 300.0,
+        "schwelle_poa_c": 100.0,
+        "schwelle_poa_diffus": 200.0,
+        "temp_aussen_a": 21.0,
+        "temp_aussen_b": 26.0,
+        "temp_aussen_c": 23.5,
+        "temp_innen_a": 23.0,
+        "temp_innen_b": 23.0,
+        "temp_innen_c": 21.5,
+        "temp_prognose_c": 28.5,
+        "window_id": "eg_wz_nord"
+      },
+      {
+        "geometry": {
+          "azimuth_deg": 208.0,
+          "height_m": 1.25,
+          "shade_depth_m": 0.15,
+          "shade_offset_m": 0.0,
+          "tilt_deg": 90.0,
+          "width_m": 1.17
+        },
+        "name": "OG Kind 1 - Süd",
+        "schutzraum": true,
+        "schwelle_poa_an": 200.0,
+        "schwelle_poa_c": 100.0,
+        "schwelle_poa_diffus": 150.0,
+        "temp_aussen_a": 21.0,
+        "temp_aussen_b": 26.0,
+        "temp_aussen_c": 23.5,
+        "temp_innen_a": 22.0,
+        "temp_innen_b": 23.0,
+        "temp_innen_c": 21.5,
+        "temp_prognose_c": 28.5,
+        "window_id": "og_kind1_sued"
+      },
+      {
+        "geometry": {
+          "azimuth_deg": 298.0,
+          "height_m": 1.0,
+          "shade_depth_m": 0.5,
+          "shade_offset_m": 0.14,
+          "tilt_deg": 90.0,
+          "width_m": 1.3
+        },
+        "name": "OG Allrum - West",
+        "schutzraum": false,
+        "schwelle_poa_an": 250.0,
+        "schwelle_poa_c": 100.0,
+        "schwelle_poa_diffus": 200.0,
+        "temp_aussen_a": 21.0,
+        "temp_aussen_b": 26.0,
+        "temp_aussen_c": 23.5,
+        "temp_innen_a": 23.0,
+        "temp_innen_b": 23.0,
+        "temp_innen_c": 21.5,
+        "temp_prognose_c": 28.5,
+        "window_id": "og_allrum_west"
+      }
+    ]
+  },
+  "metadata": {
+    "frame_width_note": "Legacy FENSTER entries carry no frame width; omitted so config.py applies its 0.125 m default.",
+    "schutzraum_note": "Legacy applied schutzraum_factor when 'kind' in fenster_id (backup line 1259); og_kind1_sued is therefore schutzraum=true, all others false.",
+    "source_file": "/home/kiesow/projects/homeassistant/backups/sun.yaml.2026-12-15.bak",
+    "source_note": "Value-faithful subset of the legacy FENSTER mapping (21 windows); azimuth = mittelpunkt_azimuth, width = breite, height = hoehe, shade = schatten_tiefe/schatten_offset, temps = temp_innen/aussen_szenario_a|b|c and temp_prognose_szenario_c. Geometry is vertical (tilt 90) per acceptance ruling.",
+    "window_sources": {
+      "eg_atelier_west": "lines 698-718",
+      "eg_wz_nord": "lines 824-844",
+      "eg_wz_sued1": "lines 845-865",
+      "og_allrum_west": "lines 950-970",
+      "og_buero_ost": "lines 992-1012",
+      "og_kind1_sued": "lines 1013-1033"
+    }
+  }
+}
