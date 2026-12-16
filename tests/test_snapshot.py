@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from custom_components.solar_window_system.config import (
+    initial_entry_data,
+    parse_entry_data,
+)
 from custom_components.solar_window_system.const import (
     DEFAULT_ENTITY_IDS,
     DEFAULT_EVAL_INTERVAL_S,
     DOMAIN,
 )
+from custom_components.solar_window_system.engine.engine import Policy, evaluate
 from custom_components.solar_window_system.engine.model import (
     KEY_DAILY_HIGH,
     KEY_DAILY_HIGH_PEAK_AT,
@@ -30,6 +35,11 @@ from custom_components.solar_window_system.engine.model import (
     SiteConfig,
     Source,
     indoor_temp_key,
+)
+from custom_components.solar_window_system.engine.rules import (
+    ConditionState,
+    Decision,
+    RuleKind,
 )
 from custom_components.solar_window_system.snapshot import (
     DEFAULT_SPECS,
@@ -735,3 +745,242 @@ def test_clone_for_config_shares_started_at_and_copies_seen() -> None:
     assert readings[indoor_temp_key("w1")].quality is Quality.STALE
     # Building on the clone never touched the live builder.
     assert builder.seen == seen_before
+
+
+# ---------------------------------------------------------------------------
+# Integration chain: layered entry -> parse_entry_data -> real SnapshotBuilder
+# against real hass states -> engine. These use the pytest-homeassistant hass
+# fixture; parse_entry_data supplies the effective indoor_entity_ids map that
+# the builder reads, and the builder resolves the actual entity states.
+
+
+_LAYERED_DEFAULTS = {
+    "schwelle_poa_an": 300.0,
+    "schwelle_poa_diffus": 100.0,
+    "schwelle_poa_c": 250.0,
+    "temp_innen_a": 22.0,
+    "temp_innen_b": 22.0,
+    "temp_innen_c": 22.0,
+    "temp_aussen_a": 15.0,
+    "temp_aussen_b": 15.0,
+    "temp_aussen_c": 15.0,
+    "temp_prognose_c": 28.0,
+}
+
+
+def layered_window(window_id: str, room_id: str | None = None) -> dict:
+    window = {
+        "window_id": window_id,
+        "name": f"Window {window_id}",
+        "geometry": {
+            "window_id": window_id,
+            "azimuth_deg": 180.0,
+            "tilt_deg": 90.0,
+            "width_m": 1.2,
+            "height_m": 1.0,
+            "frame_width_m": 0.125,
+            "shade_depth_m": 0.0,
+            "shade_offset_m": 0.0,
+        },
+        "schutzraum": False,
+        "start_hour": None,
+    }
+    if room_id is not None:
+        window["room_id"] = room_id
+    return window
+
+
+def layered_entry(
+    *,
+    defaults: dict,
+    rooms: list[dict] | None = None,
+    windows: list[dict],
+    indoor: dict | None = None,
+) -> dict:
+    data = initial_entry_data(
+        "Solar Window System",
+        latitude_deg=0.0,
+        longitude_deg=0.0,
+        timezone_name="UTC",
+    )
+    data["defaults"] = defaults
+    data["rooms"] = list(rooms or [])
+    data["windows"] = list(windows)
+    data["indoor_entity_ids"] = dict(indoor or {})
+    return data
+
+
+def set_indoor_state(hass, entity_id: str, value: str = "21.0") -> None:
+    hass.states.async_set(entity_id, value, {"unit_of_measurement": "°C"})
+
+
+def parse_and_build(hass, data: dict):
+    parsed = parse_entry_data(data)
+    now = datetime.now(UTC)
+    config = replace(
+        parsed.snapshot_config,
+        started_at=now - timedelta(minutes=5),
+    )
+    snapshot = SnapshotBuilder(hass, config).build(now)
+    return parsed, snapshot, now
+
+
+def set_default_input_states(hass) -> None:
+    values = {
+        "sensor.weather_station_solar_radiation": ("500", {"unit_of_measurement": "W/m²"}),
+        "sensor.weather_station_outdoor_temperature": ("21.5", {"unit_of_measurement": "°C"}),
+        "sensor.weather_station_wind_speed": ("10", {"unit_of_measurement": "km/h"}),
+        "sensor.weather_station_wind_gust_speed": ("15", {"unit_of_measurement": "km/h"}),
+        "sensor.pirateweather_daytime_high_temperature_0d": (
+            "26",
+            {"unit_of_measurement": "°C"},
+        ),
+        "sensor.pirateweather_daytime_high_temperature_time_0d": (
+            "2026-06-21T13:00:00+00:00",
+            {},
+        ),
+        "sensor.temperature_forecast_next_hour": (
+            "22",
+            {"unit_of_measurement": "°C", "in_1h": 22.0, "in_2h": 23.5},
+        ),
+        "binary_sensor.wetter_schlechtes_wetter": ("off", {}),
+        "input_boolean.solar_maintenance_mode": ("off", {}),
+    }
+    for entity_id, (state, attributes) in values.items():
+        hass.states.async_set(entity_id, state, attributes)
+
+
+async def test_global_indoor_default_reaches_snapshot_reading(hass) -> None:
+    set_indoor_state(hass, "sensor.indoor_global", "21.0")
+    data = layered_entry(
+        defaults={**_LAYERED_DEFAULTS, "indoor_entity_id": "sensor.indoor_global"},
+        windows=[layered_window("w1")],
+    )
+    parsed, snapshot, _ = parse_and_build(hass, data)
+
+    assert parsed.snapshot_config.indoor_entity_ids == {"w1": "sensor.indoor_global"}
+    reading = snapshot.readings[indoor_temp_key("w1")]
+    assert reading.source is Source.MEASURED
+    assert reading.quality is Quality.OK
+    assert reading.value == pytest.approx(21.0)
+
+
+async def test_room_indoor_overrides_global_default(hass) -> None:
+    set_indoor_state(hass, "sensor.indoor_global", "20.0")
+    set_indoor_state(hass, "sensor.indoor_room", "24.5")
+    data = layered_entry(
+        defaults={**_LAYERED_DEFAULTS, "indoor_entity_id": "sensor.indoor_global"},
+        rooms=[
+            {
+                "id": "r1",
+                "name": "Room 1",
+                "indoor_entity_id": "sensor.indoor_room",
+                "overrides": {},
+            }
+        ],
+        windows=[layered_window("w_room", room_id="r1"), layered_window("w_global")],
+    )
+    parsed, snapshot, _ = parse_and_build(hass, data)
+
+    assert parsed.snapshot_config.indoor_entity_ids == {
+        "w_room": "sensor.indoor_room",
+        "w_global": "sensor.indoor_global",
+    }
+    room_reading = snapshot.readings[indoor_temp_key("w_room")]
+    assert room_reading.source is Source.MEASURED
+    assert room_reading.quality is Quality.OK
+    assert room_reading.value == pytest.approx(24.5)
+    global_reading = snapshot.readings[indoor_temp_key("w_global")]
+    assert global_reading.source is Source.MEASURED
+    assert global_reading.quality is Quality.OK
+    assert global_reading.value == pytest.approx(20.0)
+
+
+async def test_window_indoor_overrides_room(hass) -> None:
+    set_indoor_state(hass, "sensor.indoor_global", "20.0")
+    set_indoor_state(hass, "sensor.indoor_room", "24.5")
+    set_indoor_state(hass, "sensor.indoor_window", "26.0")
+    data = layered_entry(
+        defaults={**_LAYERED_DEFAULTS, "indoor_entity_id": "sensor.indoor_global"},
+        rooms=[
+            {
+                "id": "r1",
+                "name": "Room 1",
+                "indoor_entity_id": "sensor.indoor_room",
+                "overrides": {},
+            }
+        ],
+        windows=[layered_window("w_window", room_id="r1"), layered_window("w_room", room_id="r1")],
+        indoor={"w_window": "sensor.indoor_window"},
+    )
+    parsed, snapshot, _ = parse_and_build(hass, data)
+
+    assert parsed.snapshot_config.indoor_entity_ids == {
+        "w_window": "sensor.indoor_window",
+        "w_room": "sensor.indoor_room",
+    }
+    window_reading = snapshot.readings[indoor_temp_key("w_window")]
+    assert window_reading.source is Source.MEASURED
+    assert window_reading.quality is Quality.OK
+    assert window_reading.value == pytest.approx(26.0)
+    room_reading = snapshot.readings[indoor_temp_key("w_room")]
+    assert room_reading.source is Source.MEASURED
+    assert room_reading.quality is Quality.OK
+    assert room_reading.value == pytest.approx(24.5)
+
+
+async def test_window_without_indoor_anywhere_has_no_reading_and_engine_unknown(hass) -> None:
+    set_default_input_states(hass)
+    data = layered_entry(
+        defaults=dict(_LAYERED_DEFAULTS),
+        rooms=[{"id": "r1", "name": "Room 1", "overrides": {}}],
+        windows=[layered_window("w_none"), layered_window("w_room", room_id="r1")],
+    )
+    # Put the configured site at local solar noon so the evaluation is daytime.
+    now_utc = datetime.now(UTC)
+    site_now_hours = now_utc.hour + now_utc.minute / 60.0
+    longitude = ((12.0 - site_now_hours) * 15.0 + 180.0) % 360.0 - 180.0
+    data["site"] = {
+        "latitude_deg": 0.0,
+        "longitude_deg": longitude,
+        "elevation_m": 0.0,
+        "timezone_name": "UTC",
+    }
+    parsed, snapshot, now = parse_and_build(hass, data)
+
+    assert parsed.snapshot_config.indoor_entity_ids == {}
+    for window_id in ("w_none", "w_room"):
+        assert indoor_temp_key(window_id) not in snapshot.readings
+
+    result = evaluate(snapshot, parsed.engine_config, None, now, Policy.LIVE)
+    window = result.windows["w_none"]
+    shading = window.rules[RuleKind.SHADING]
+    assert shading.raw_decision is Decision.UNKNOWN
+    mode5 = next(mode for mode in window.modes if mode.mode == 5)
+    assert mode5.state is ConditionState.UNKNOWN
+    assert any(
+        condition.key == "indoor_above_ziel_b"
+        and condition.state is ConditionState.UNKNOWN
+        and condition.reason == "missing"
+        for condition in mode5.conditions
+    )
+
+
+@pytest.mark.parametrize("state_value", [None, "unavailable"])
+async def test_missing_or_unavailable_indoor_entity_resolves_missing(
+    hass, state_value: str | None
+) -> None:
+    entity_id = "sensor.indoor_configured"
+    if state_value is not None:
+        hass.states.async_set(entity_id, state_value, {"unit_of_measurement": "°C"})
+    data = layered_entry(
+        defaults={**_LAYERED_DEFAULTS, "indoor_entity_id": entity_id},
+        windows=[layered_window("w1")],
+    )
+    parsed, snapshot, _ = parse_and_build(hass, data)
+
+    assert parsed.snapshot_config.indoor_entity_ids == {"w1": entity_id}
+    reading = snapshot.readings[indoor_temp_key("w1")]
+    assert reading.quality is Quality.MISSING
+    assert reading.value is None
+    assert reading.source is Source.MEASURED
