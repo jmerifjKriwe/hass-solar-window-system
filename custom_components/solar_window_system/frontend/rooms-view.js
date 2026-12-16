@@ -118,10 +118,11 @@ export function deriveOriginsForWindow(windowConfig, rooms) {
  * Build the room list rows plus the count of unassigned windows.
  *
  * config is the entry-shaped config ({rooms, windows}, or the get_config
- * response with a nested config). Rooms are sorted by name; a window
- * without a room_id or referencing an unknown room counts as unassigned.
- * Returns { rooms: [{id, name, indoorEntityId, windowCount,
- * overrideCount}], unassignedWindowCount }.
+ * response with a nested config). Rooms keep the entry's rooms array order
+ * (the backend preserves that order, and the panel reorders/deletes rooms
+ * in place); a window without a room_id or referencing an unknown room
+ * counts as unassigned. Returns { rooms: [{id, name, indoorEntityId,
+ * windowCount, overrideCount}], unassignedWindowCount }.
  */
 export function buildRoomRows(config) {
   let source = {};
@@ -181,10 +182,6 @@ export function buildRoomRows(config) {
   for (const room of rooms) {
     room.windowCount = counts.get(room.id) ?? 0;
   }
-  rooms.sort((a, b) => {
-    const byName = a.name.localeCompare(b.name, "de");
-    return byName !== 0 ? byName : a.id.localeCompare(b.id);
-  });
   return { rooms, unassignedWindowCount };
 }
 
@@ -630,4 +627,219 @@ export function applyNewWindowToDraft(draft, fields) {
   }
   next.windows.push(win);
   return next;
+}
+
+
+/**
+ * Remove one window from a draft config without mutating draft.
+ * Drops the window (with its room_id assignment) and the matching
+ * indoor_entity_ids override. Duplicate or unknown ids are a no-op with
+ * an error. Removing the last window is allowed (the list may be empty)
+ * and returns a warning that the window list is now empty and the indoor
+ * binding for that window is gone (global defaults are untouched; the
+ * backend rejects indoor_entity_ids keys without a matching window).
+ * Returns { ok, draft, warnings, error? }.
+ */
+export function removeWindowFromDraft(draft, windowId) {
+  const next = isPlainObject(draft) ? clonePlainData(draft) : {};
+  const id = typeof windowId === "string" ? windowId : "";
+  const windows = Array.isArray(next.windows) ? next.windows : [];
+  const matches = windows.filter(
+    (win) => isPlainObject(win) && win.window_id === id,
+  );
+  if (id === "" || matches.length === 0) {
+    return {
+      ok: false,
+      draft: next,
+      warnings: [],
+      error: `Fenster „${id}“ ist im Entwurf nicht vorhanden.`,
+    };
+  }
+  if (matches.length > 1) {
+    return {
+      ok: false,
+      draft: next,
+      warnings: [],
+      error: `Fenster-ID „${id}“ ist im Entwurf mehrfach vorhanden und kann nicht eindeutig entfernt werden.`,
+    };
+  }
+  next.windows = windows.filter(
+    (win) => !(isPlainObject(win) && win.window_id === id),
+  );
+  if (
+    isPlainObject(next.indoor_entity_ids) &&
+    Object.prototype.hasOwnProperty.call(next.indoor_entity_ids, id)
+  ) {
+    delete next.indoor_entity_ids[id];
+  }
+  const warnings = [];
+  if (next.windows.length === 0) {
+    warnings.push(
+      "Es war das letzte Fenster: Die Fensterliste ist danach leer; die Indoor-Bindung und die fensterspezifischen Werte dieses Fensters entfallen (globale Standardwerte bleiben erhalten).",
+    );
+  }
+  return { ok: true, draft: next, warnings };
+}
+
+/**
+ * Delete a room from a draft config without mutating draft. The room is
+ * removed from rooms; every window whose room_id references it keeps all
+ * of its data and simply loses room_id (it becomes roomless, never
+ * deleted). Unknown rooms are a no-op with an error.
+ * Returns { ok, draft, error? }.
+ */
+export function deleteRoom(draft, roomId) {
+  const next = isPlainObject(draft) ? clonePlainData(draft) : {};
+  const rooms = Array.isArray(next.rooms) ? next.rooms : [];
+  const id = typeof roomId === "string" ? roomId : "";
+  if (id === "" || !rooms.some((room) => isPlainObject(room) && room.id === id)) {
+    return {
+      ok: false,
+      draft: next,
+      error: `Raum „${id}“ ist im Entwurf nicht vorhanden.`,
+    };
+  }
+  next.rooms = rooms.filter((room) => !(isPlainObject(room) && room.id === id));
+  if (Array.isArray(next.windows)) {
+    for (const win of next.windows) {
+      if (isPlainObject(win) && win.room_id === id) {
+        delete win.room_id;
+      }
+    }
+  }
+  return { ok: true, draft: next };
+}
+
+/**
+ * Move a room one position up (-1) or down (+1) in the draft's rooms
+ * array without mutating draft. The backend preserves rooms array order,
+ * so this order is what persists. Boundary moves are a no-op (ok true,
+ * moved false); unknown rooms or other deltas error.
+ * Returns { ok, draft, moved, error? }.
+ */
+export function moveRoom(draft, roomId, delta) {
+  const next = isPlainObject(draft) ? clonePlainData(draft) : {};
+  const rooms = Array.isArray(next.rooms) ? next.rooms : [];
+  const id = typeof roomId === "string" ? roomId : "";
+  if (delta !== -1 && delta !== 1) {
+    return {
+      ok: false,
+      draft: next,
+      moved: false,
+      error: "Raum-Reihenfolge kann nur um eine Position verschoben werden.",
+    };
+  }
+  const index = rooms.findIndex((room) => isPlainObject(room) && room.id === id);
+  if (index === -1) {
+    return {
+      ok: false,
+      draft: next,
+      moved: false,
+      error: `Raum „${id}“ ist im Entwurf nicht vorhanden.`,
+    };
+  }
+  const target = index + delta;
+  if (target < 0 || target >= rooms.length) {
+    return { ok: true, draft: next, moved: false };
+  }
+  const reordered = [...rooms];
+  const [entry] = reordered.splice(index, 1);
+  reordered.splice(target, 0, entry);
+  next.rooms = reordered;
+  return { ok: true, draft: next, moved: true };
+}
+
+/**
+ * Deterministic room-id slug mirroring Home Assistant entity-id slugify
+ * for the characters relevant here: lowercase, umlauts/diacritics
+ * stripped to their base letter (ä->a, ö->o, ü->u), ß->ss, runs of
+ * non-alphanumerics collapsed to "_" and trimmed. Empty when nothing
+ * usable remains.
+ */
+export function slugifyRoomName(value) {
+  if (typeof value !== "string") {
+    return "";
+  }
+  const lowered = value.trim().toLowerCase();
+  if (lowered === "") {
+    return "";
+  }
+  return lowered
+    .replace(/ß/g, "ss")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+}
+
+/**
+ * Derive rooms from window names (prefix before the first " - ") and
+ * assign each matching window a room_id, without mutating inputs.
+ *
+ * Room name is the trimmed prefix; room id is slugifyRoomName(prefix).
+ * Existing rooms matched by id are reused (including their name and
+ * bindings) and are never duplicated. Duplicate prefixes share one room;
+ * distinct prefixes that slug to the same new id reuse that room and
+ * emit a warning. Windows without " - " (or with an empty/unusable
+ * prefix) stay roomless. New rooms are appended after existing rooms in
+ * first-seen order and carry indoor_entity_id: null, overrides: {}.
+ * Returns { rooms, windows, warnings }.
+ */
+export function deriveRoomsFromWindows(windows, existingRooms) {
+  const windowsList = Array.isArray(windows) ? clonePlainData(windows) : [];
+  const existingList = Array.isArray(existingRooms)
+    ? clonePlainData(existingRooms)
+    : [];
+  const rooms = existingList.map((room) => (isPlainObject(room) ? room : room));
+  const byId = new Map();
+  for (const room of rooms) {
+    if (isPlainObject(room) && isNonEmptyString(room.id) && !byId.has(room.id)) {
+      byId.set(room.id, room);
+    }
+  }
+  const createdPrefixById = new Map();
+  const warnings = [];
+  const derivedWindows = windowsList.map((rawWindow) => {
+    const win = isPlainObject(rawWindow) ? rawWindow : rawWindow;
+    if (!isPlainObject(win)) {
+      return win;
+    }
+    const name = typeof win.name === "string" ? win.name : "";
+    const separatorIndex = name.indexOf(" - ");
+    if (separatorIndex <= 0) {
+      return win;
+    }
+    const prefix = name.slice(0, separatorIndex).trim();
+    if (prefix === "") {
+      return win;
+    }
+    const slug = slugifyRoomName(prefix);
+    if (slug === "") {
+      warnings.push(
+        `Fenster „${typeof win.window_id === "string" ? win.window_id : name}“: Raum-Präfix „${prefix}“ ergibt keine gültige Raum-ID; Fenster bleibt ohne Raum.`,
+      );
+      return win;
+    }
+    if (!byId.has(slug)) {
+      const room = {
+        id: slug,
+        name: prefix,
+        indoor_entity_id: null,
+        overrides: {},
+      };
+      rooms.push(room);
+      byId.set(slug, room);
+      createdPrefixById.set(slug, prefix);
+    } else if (
+      createdPrefixById.has(slug) &&
+      createdPrefixById.get(slug) !== prefix
+    ) {
+      warnings.push(
+        `Raum-ID „${slug}“ entsteht aus mehreren Präfixen; „${prefix}“ wird dem Raum „${createdPrefixById.get(slug)}“ zugeordnet.`,
+      );
+    }
+    win.room_id = slug;
+    return win;
+  });
+  return { rooms, windows: derivedWindows, warnings };
 }

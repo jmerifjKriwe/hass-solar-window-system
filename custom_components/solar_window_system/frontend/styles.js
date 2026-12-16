@@ -473,6 +473,34 @@ export const PANEL_CSS = `
   background: var(--secondary-background-color, #f5f5f5);
 }
 
+.room-row-actions,
+.window-remove-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  align-items: center;
+  margin-top: 8px;
+}
+
+.inline-confirm {
+  flex: 1 1 100%;
+  color: var(--warning-color, #ff9800);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.action-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.import-derive-option {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0;
+}
+
 .room-name {
   font-weight: 600;
 }

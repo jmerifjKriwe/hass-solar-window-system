@@ -195,7 +195,7 @@ async function createHarness(options = {}) {
     calls.push(msg);
     switch (msg.type) {
       case "solar_window_system/get_state":
-        return Promise.resolve({ ...stateFixture(), revision });
+        return Promise.resolve({ ...stateFixture(), ...(options.state ?? {}), revision });
       case "solar_window_system/get_config": {
         const meta =
           typeof options.getConfigMeta === "function"
@@ -339,6 +339,17 @@ function deferred() {
     resolve = res;
   });
   return { promise, resolve };
+}
+
+function clickTarget(attrName, attrValue) {
+  const node = {
+    hasAttribute: (name) => name === attrName,
+    getAttribute: (name) => (name === attrName ? attrValue : null),
+    closest(sel) {
+      return sel === "button" ? node : null;
+    },
+  };
+  return { target: node };
 }
 
 describe("panel backend metadata and fallback", () => {
@@ -1101,6 +1112,303 @@ describe("panel create window form", () => {
       assert.ok(
         html.includes("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"),
       );
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+});
+
+
+describe("panel remove window flow", () => {
+  test("requires confirmation, saves through save_draft and shows structural reload notice after apply", async () => {
+    const config = baseConfig();
+    config.indoor_entity_ids = { w2: "sensor.indoor_w2", w1: "sensor.indoor_w1" };
+    const h = await createHarness({
+      config,
+      applyDraft: (msg) => {
+        const structural = (msg.draft?.windows ?? []).length !== 2;
+        return { applied: true, revision: 8, reload_required: structural };
+      },
+    });
+    try {
+      await h.panel._openEditor("w2");
+      let html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /Fenster entfernen/);
+      assert.match(html, /data-remove-window/);
+      assert.doesNotMatch(html, /data-remove-window-confirm/);
+      const savesBefore = h.savedDrafts.length;
+
+      // Confirming without the inline confirmation step must not save.
+      await h.panel._confirmRemoveWindow();
+      assert.equal(h.savedDrafts.length, savesBefore);
+      assert.equal(
+        h.panel._editing.draftConfig.windows.some((win) => win.window_id === "w2"),
+        true,
+      );
+
+      h.panel._onClick(clickTarget("data-remove-window", ""));
+      assert.equal(h.panel._editing.removeConfirm, true);
+      html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-remove-window-confirm/);
+      assert.match(html, /data-remove-window-cancel/);
+      assert.equal(h.savedDrafts.length, savesBefore);
+
+      h.panel._onClick(clickTarget("data-remove-window-cancel", ""));
+      assert.equal(h.panel._editing.removeConfirm, false);
+      html = h.panel.shadowRoot.innerHTML;
+      assert.doesNotMatch(html, /data-remove-window-confirm/);
+
+      h.panel._onClick(clickTarget("data-remove-window", ""));
+      await h.panel._confirmRemoveWindow();
+      const edit = h.panel._editing;
+      assert.equal(edit.windowId, "w1");
+      assert.equal(edit.removeConfirm, false);
+      assert.deepEqual(
+        edit.draftConfig.windows.map((win) => win.window_id),
+        ["w1"],
+      );
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(edit.draftConfig.indoor_entity_ids, "w2"),
+        false,
+      );
+      assert.equal(edit.draftConfig.indoor_entity_ids.w1, "sensor.indoor_w1");
+      const saved = h.savedDrafts.at(-1);
+      assert.deepEqual(
+        saved.windows.map((win) => win.window_id),
+        ["w1"],
+      );
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(saved.indoor_entity_ids, "w2"),
+        false,
+      );
+      assert.match(edit.notice, /strukturell/i);
+      assert.match(edit.notice, /reload_required/);
+
+      await h.panel._applyDraft();
+      assert.ok(h.panel._editing, "structural apply keeps the reload hint visible");
+      html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /Strukturelle Änderung übernommen/);
+      assert.match(html, /data-reload-integration/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("warns for the last window and surfaces backend save errors", async () => {
+    const config = baseConfig();
+    config.windows = [config.windows[0]];
+    config.indoor_entity_ids = { w1: "sensor.indoor_w1" };
+    const h = await createHarness({
+      config,
+      saveDraft: () => ({
+        saved: false,
+        error: "invalid_config",
+        message: "indoor_entity_ids: unknown window_id 'w1' (no such window in windows)",
+      }),
+    });
+    try {
+      await h.panel._openEditor("w1");
+      h.panel._onClick(clickTarget("data-remove-window", ""));
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-remove-window-confirm/);
+      assert.match(html, /letzte Fenster|Fensterliste ist leer/i);
+      assert.match(html, /Indoor/i);
+      await h.panel._confirmRemoveWindow();
+      const edit = h.panel._editing;
+      assert.match(edit.error, /unknown window_id/);
+      assert.equal(edit.draftConfig.windows.length, 1);
+      assert.match(h.panel.shadowRoot.innerHTML, /unknown window_id/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+});
+
+describe("panel room delete and reorder", () => {
+  test("deletes a room only after inline confirmation and keeps its windows roomless", async () => {
+    const h = await createHarness();
+    try {
+      await h.panel._openSettingsEditor();
+      let html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-delete-room="wohnzimmer"/);
+      assert.match(html, /data-move-room-up="wohnzimmer"/);
+      assert.match(html, /data-move-room-down="kueche"/);
+      const savesBefore = h.savedDrafts.length;
+
+      // Confirming without requesting the inline confirmation is a no-op.
+      await h.panel._confirmDeleteRoom("wohnzimmer");
+      assert.equal(h.savedDrafts.length, savesBefore);
+      assert.equal(
+        h.panel._settingsEdit.draftConfig.rooms.some((room) => room.id === "wohnzimmer"),
+        true,
+      );
+
+      h.panel._onClick(clickTarget("data-delete-room", "wohnzimmer"));
+      html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-confirm-delete-room="wohnzimmer"/);
+      assert.match(html, /data-cancel-delete-room/);
+      assert.match(html, /bleiben mit ihren Daten erhalten/);
+      assert.match(html, /ohne Raum/);
+      assert.equal(h.savedDrafts.length, savesBefore);
+
+      h.panel._onClick(clickTarget("data-cancel-delete-room", ""));
+      assert.equal(h.panel._settingsEdit.roomDeleteConfirmId, null);
+
+      h.panel._onClick(clickTarget("data-delete-room", "wohnzimmer"));
+      await h.panel._confirmDeleteRoom("wohnzimmer");
+      const edit = h.panel._settingsEdit;
+      assert.equal(edit.roomDeleteConfirmId, null);
+      assert.deepEqual(
+        edit.draftConfig.rooms.map((room) => room.id),
+        ["kueche"],
+      );
+      assert.equal(edit.draftConfig.windows.length, 2);
+      const w1 = edit.draftConfig.windows.find((win) => win.window_id === "w1");
+      assert.ok(w1);
+      assert.equal(w1.name, "Wohnzimmer Süd");
+      assert.deepEqual(w1.geometry, baseConfig().windows[0].geometry);
+      assert.equal(Object.prototype.hasOwnProperty.call(w1, "room_id"), false);
+      const saved = h.savedDrafts.at(-1);
+      assert.deepEqual(saved.rooms.map((room) => room.id), ["kueche"]);
+      assert.equal(saved.windows.length, 2);
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(
+          saved.windows.find((win) => win.window_id === "w1"),
+          "room_id",
+        ),
+        false,
+      );
+      assert.match(edit.notice, /gelöscht|ohne Raumzuordnung/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("reorders rooms in rendered output and saved draft order", async () => {
+    const h = await createHarness();
+    try {
+      await h.panel._openSettingsEditor();
+      await h.panel._moveRoom("kueche", -1);
+      const edit = h.panel._settingsEdit;
+      assert.deepEqual(
+        edit.draftConfig.rooms.map((room) => room.id),
+        ["kueche", "wohnzimmer"],
+      );
+      assert.deepEqual(
+        h.savedDrafts.at(-1).rooms.map((room) => room.id),
+        ["kueche", "wohnzimmer"],
+      );
+      const html = h.panel.shadowRoot.innerHTML;
+      const kuecheIndex = html.indexOf('data-edit-room="kueche"');
+      const wohnzimmerIndex = html.indexOf('data-edit-room="wohnzimmer"');
+      assert.ok(kuecheIndex >= 0 && wohnzimmerIndex >= 0);
+      assert.ok(kuecheIndex < wohnzimmerIndex);
+
+      const savesBefore = h.savedDrafts.length;
+      await h.panel._moveRoom("kueche", -1);
+      assert.equal(h.savedDrafts.length, savesBefore);
+      assert.deepEqual(
+        edit.draftConfig.rooms.map((room) => room.id),
+        ["kueche", "wohnzimmer"],
+      );
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+});
+
+describe("panel first-import room derivation", () => {
+  function freshConfig() {
+    const config = baseConfig();
+    config.windows = [];
+    config.rooms = [];
+    config.indoor_entity_ids = {};
+    return config;
+  }
+
+  function importFixture() {
+    const geometry = (width) => ({
+      azimuth_deg: 180,
+      tilt_deg: 90,
+      width_m: width,
+      height_m: 1.4,
+      frame_width_m: 0.125,
+    });
+    return {
+      windows: [
+        { window_id: "eg_wz_sued", name: "EG WZ - Süd1", geometry: geometry(1.8) },
+        { window_id: "eg_wz_nord", name: "EG WZ - Nord", geometry: geometry(1.4) },
+        { window_id: "kueche_ost", name: "Küche - Ost", geometry: geometry(1.0) },
+        { window_id: "terrasse", name: "Terrasse", geometry: geometry(2.0) },
+      ],
+      indoor_entity_ids: {},
+    };
+  }
+
+  test("derives rooms by default and saves them with the imported draft without applying", async () => {
+    const h = await createHarness({
+      config: freshConfig(),
+      state: { windows: {}, last_result: null },
+    });
+    try {
+      let html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-import-first-text/);
+      assert.match(html, /data-import-derive-rooms/);
+      assert.match(html, /data-import-derive-rooms[^>]*checked/);
+      h.panel._ensureFirstImport().importText = JSON.stringify(importFixture());
+      await h.panel._applyFirstImport();
+
+      const saved = h.savedDrafts.at(-1);
+      assert.ok(saved);
+      assert.deepEqual(
+        saved.rooms.map((room) => [room.id, room.name]),
+        [
+          ["eg_wz", "EG WZ"],
+          ["kuche", "Küche"],
+        ],
+      );
+      const byId = Object.fromEntries(saved.windows.map((win) => [win.window_id, win]));
+      assert.equal(byId.eg_wz_sued.room_id, "eg_wz");
+      assert.equal(byId.eg_wz_nord.room_id, "eg_wz");
+      assert.equal(byId.kueche_ost.room_id, "kuche");
+      assert.equal(Object.prototype.hasOwnProperty.call(byId.terrasse, "room_id"), false);
+      assert.equal(
+        h.calls.some((call) => call.type === "solar_window_system/apply_draft"),
+        false,
+      );
+      html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /kein automatisches Übernehmen/i);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("checkbox off keeps windows roomless and existing rooms unchanged", async () => {
+    const config = freshConfig();
+    config.rooms = [
+      { id: "bestand", name: "Bestandsraum", indoor_entity_id: null, overrides: {} },
+    ];
+    const h = await createHarness({
+      config,
+      state: { windows: {}, last_result: null },
+    });
+    try {
+      h.panel._ensureFirstImport().importText = JSON.stringify(importFixture());
+      h.panel._onChange({
+        target: {
+          closest: (selector) =>
+            selector === "[data-import-derive-rooms]" ? { checked: false } : null,
+        },
+      });
+      assert.equal(h.panel._firstImport.deriveRooms, false);
+      await h.panel._applyFirstImport();
+      const saved = h.savedDrafts.at(-1);
+      assert.deepEqual(saved.rooms, [
+        { id: "bestand", name: "Bestandsraum", indoor_entity_id: null, overrides: {} },
+      ]);
+      for (const win of saved.windows) {
+        assert.equal(Object.prototype.hasOwnProperty.call(win, "room_id"), false);
+      }
     } finally {
       cleanup(h.panel);
     }

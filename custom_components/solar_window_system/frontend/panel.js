@@ -84,6 +84,10 @@ function loadDeps() {
         buildRoomOptions: roomsView.buildRoomOptions,
         validateNewWindow: roomsView.validateNewWindow,
         applyNewWindowToDraft: roomsView.applyNewWindowToDraft,
+        removeWindowFromDraft: roomsView.removeWindowFromDraft,
+        deleteRoom: roomsView.deleteRoom,
+        moveRoom: roomsView.moveRoom,
+        deriveRoomsFromWindows: roomsView.deriveRoomsFromWindows,
         buildLayeredFieldRows: roomsView.buildLayeredFieldRows,
         buildIndoorLevels: roomsView.buildIndoorLevels,
         resolveWindowOriginState: roomsView.resolveWindowOriginState,
@@ -359,6 +363,38 @@ class SolarWindowSystemPanel extends HTMLElement {
       void this._openNewWindowForm();
       return;
     }
+    if (target.hasAttribute("data-remove-window")) {
+      this._requestRemoveWindow();
+      return;
+    }
+    if (target.hasAttribute("data-remove-window-confirm")) {
+      void this._confirmRemoveWindow();
+      return;
+    }
+    if (target.hasAttribute("data-remove-window-cancel")) {
+      this._cancelRemoveWindow();
+      return;
+    }
+    if (target.hasAttribute("data-move-room-up")) {
+      void this._moveRoom(target.getAttribute("data-move-room-up"), -1);
+      return;
+    }
+    if (target.hasAttribute("data-move-room-down")) {
+      void this._moveRoom(target.getAttribute("data-move-room-down"), 1);
+      return;
+    }
+    if (target.hasAttribute("data-delete-room")) {
+      this._requestDeleteRoom(target.getAttribute("data-delete-room"));
+      return;
+    }
+    if (target.hasAttribute("data-confirm-delete-room")) {
+      void this._confirmDeleteRoom(target.getAttribute("data-confirm-delete-room"));
+      return;
+    }
+    if (target.hasAttribute("data-cancel-delete-room")) {
+      this._cancelDeleteRoom();
+      return;
+    }
     if (target.hasAttribute("data-new-window-submit")) {
       void this._submitNewWindow();
       return;
@@ -536,6 +572,12 @@ class SolarWindowSystemPanel extends HTMLElement {
   }
 
   _onChange(event) {
+    const deriveCheckbox = event.target?.closest?.("[data-import-derive-rooms]");
+    if (deriveCheckbox) {
+      const fi = this._ensureFirstImport();
+      fi.deriveRooms = deriveCheckbox.checked !== false;
+      return;
+    }
     const windowRoom = event.target?.closest?.("select[data-window-room]");
     if (windowRoom && this._editing) {
       this._setWindowRoom(windowRoom.value);
@@ -789,6 +831,7 @@ class SolarWindowSystemPanel extends HTMLElement {
           ? this._configRevision
           : (this._state?.revision ?? 0),
       selectedRoomId: null,
+      roomDeleteConfirmId: null,
       newWindow: null,
       preview: null,
       error: null,
@@ -1064,6 +1107,99 @@ class SolarWindowSystemPanel extends HTMLElement {
     this._scheduleRefresh();
   }
 
+  _requestRemoveWindow() {
+    const edit = this._editing;
+    if (!edit || !this._draftWindow()) {
+      return;
+    }
+    edit.removeConfirm = true;
+    edit.error = null;
+    this._render();
+  }
+
+  _cancelRemoveWindow() {
+    const edit = this._editing;
+    if (!edit) {
+      return;
+    }
+    edit.removeConfirm = false;
+    this._render();
+  }
+
+  async _confirmRemoveWindow() {
+    const edit = this._editing;
+    if (!edit) {
+      return;
+    }
+    if (!edit.removeConfirm) {
+      edit.error = "Bitte das Entfernen des Fensters zuerst bestätigen.";
+      this._render();
+      return;
+    }
+    if (!this._api || !this._entryId) {
+      return;
+    }
+    if (this._debounceTimer !== null) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
+    this._editSeq += 1;
+    const result = this._deps.removeWindowFromDraft(edit.draftConfig, edit.windowId);
+    if (!result.ok) {
+      edit.error = result.error;
+      edit.removeConfirm = false;
+      this._render();
+      return;
+    }
+    const payload = clonePlain(result.draft) ?? {};
+    delete payload.revision;
+    try {
+      const saved = await this._api.saveDraft(this._entryId, payload);
+      if (this._editing !== edit) {
+        return;
+      }
+      if (saved?.error || saved?.saved === false) {
+        edit.error =
+          saved?.message ??
+          saved?.error ??
+          "Entfernen des Fensters fehlgeschlagen.";
+        edit.removeConfirm = false;
+        this._render();
+        return;
+      }
+      edit.draftConfig = result.draft;
+      edit.removeConfirm = false;
+      edit.error = null;
+      edit.layerMeta = null;
+      edit.preview = null;
+      edit.dayChart = null;
+      this._rememberDraft(payload, saved);
+      if (!this._applyLayerMeta(edit, saved)) {
+        edit.layerMeta = null;
+      }
+      const remaining = Array.isArray(result.draft.windows) ? result.draft.windows : [];
+      if (remaining.length > 0 && !remaining.some((win) => win?.window_id === edit.windowId)) {
+        edit.windowId = remaining[0].window_id;
+      }
+      const warnings = Array.isArray(result.warnings) ? result.warnings.join(" ") : "";
+      edit.notice =
+        `Fenster entfernt. Das Entfernen ist eine strukturelle Änderung: Erst „Übernehmen“ ` +
+        `macht den Entwurf aktiv; danach meldet das Backend reload_required und die Integration ` +
+        `muss neu geladen werden (Entry-Reload).` +
+        (warnings ? ` ${warnings}` : "");
+      this._render();
+      if (remaining.length > 0) {
+        await this._refreshPreview();
+      }
+    } catch (err) {
+      if (this._editing === edit) {
+        edit.error = err?.message ?? String(err);
+        edit.removeConfirm = false;
+        this._render();
+      }
+    }
+  }
+
   _scheduleSettingsRefresh() {
     if (this._settingsDebounceTimer !== null) {
       clearTimeout(this._settingsDebounceTimer);
@@ -1291,6 +1427,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       notice: null,
       importError: null,
       importText: "",
+      removeConfirm: false,
       reloadRequired: false,
       conflictRevision: null,
     };
@@ -1356,6 +1493,86 @@ class SolarWindowSystemPanel extends HTMLElement {
     };
     edit.draftConfig.rooms.push(room);
     edit.selectedRoomId = id;
+    edit.error = null;
+    this._markSettingsDraftEdited(edit);
+    this._render();
+    await this._refreshSettingsPreview();
+  }
+
+  _requestDeleteRoom(roomId) {
+    const edit = this._settingsEdit;
+    if (!edit || typeof roomId !== "string" || roomId === "") {
+      return;
+    }
+    const rooms = Array.isArray(edit.draftConfig?.rooms) ? edit.draftConfig.rooms : [];
+    if (!rooms.some((room) => room?.id === roomId)) {
+      edit.error = `Raum „${roomId}“ ist im Entwurf nicht vorhanden.`;
+      this._render();
+      return;
+    }
+    edit.roomDeleteConfirmId = roomId;
+    edit.error = null;
+    this._render();
+  }
+
+  _cancelDeleteRoom() {
+    const edit = this._settingsEdit;
+    if (!edit) {
+      return;
+    }
+    edit.roomDeleteConfirmId = null;
+    this._render();
+  }
+
+  async _confirmDeleteRoom(roomId) {
+    const edit = this._settingsEdit;
+    if (!edit) {
+      return;
+    }
+    if (edit.roomDeleteConfirmId !== roomId) {
+      edit.error = "Bitte das Löschen des Raums zuerst bestätigen.";
+      this._render();
+      return;
+    }
+    const result = this._deps.deleteRoom(edit.draftConfig, roomId);
+    if (!result.ok) {
+      edit.error = result.error;
+      edit.roomDeleteConfirmId = null;
+      this._render();
+      return;
+    }
+    edit.draftConfig = result.draft;
+    edit.roomDeleteConfirmId = null;
+    edit.error = null;
+    if (edit.selectedRoomId === roomId) {
+      edit.selectedRoomId = null;
+    }
+    if (edit.newWindow && edit.newWindow.roomId === roomId) {
+      edit.newWindow.roomId = "";
+    }
+    edit.notice =
+      `Raum „${roomId}“ gelöscht. Die Fenster dieses Raums bleiben mit ihren Daten erhalten ` +
+      `und sind jetzt ohne Raumzuordnung.`;
+    this._markSettingsDraftEdited(edit);
+    this._render();
+    await this._refreshSettingsPreview();
+  }
+
+  async _moveRoom(roomId, delta) {
+    const edit = this._settingsEdit;
+    if (!edit) {
+      return;
+    }
+    const result = this._deps.moveRoom(edit.draftConfig, roomId, delta);
+    if (!result.ok) {
+      edit.error = result.error;
+      this._render();
+      return;
+    }
+    if (!result.moved) {
+      return;
+    }
+    edit.draftConfig = result.draft;
     edit.error = null;
     this._markSettingsDraftEdited(edit);
     this._render();
@@ -1885,6 +2102,7 @@ class SolarWindowSystemPanel extends HTMLElement {
         error: null,
         notice: null,
         draftConfig: null,
+        deriveRooms: true,
         baseRevision: 0,
         reloadRequired: false,
         conflictRevision: null,
@@ -1920,6 +2138,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       error: null,
       notice: null,
       draftConfig: null,
+      deriveRooms: true,
       reloadRequired: false,
       conflictRevision: null,
     };
@@ -1951,6 +2170,10 @@ class SolarWindowSystemPanel extends HTMLElement {
         `<div class="banner banner-problem">Strukturelle Änderung übernommen: Die Integration muss neu geladen werden, damit sie aktiv wird.</div>` +
         `<button type="button" class="action-btn" data-reload-integration>Integration neu laden</button>`;
     }
+    html +=
+      `<label class="edit-field import-derive-option">` +
+      `<span><input type="checkbox" data-import-derive-rooms${fi.deriveRooms !== false ? " checked" : ""}/> ` +
+      `Räume aus Fensternamen ableiten (Präfix vor „ - “; Fenster ohne Trenner bleiben ohne Raum)</span></label>`;
     html +=
       `<textarea class="import-text" data-import-first-text rows="6" placeholder='{"windows": [...], "indoor_entity_ids": {...}}'>${esc(fi.importText ?? "")}</textarea>`;
     html += `<div><button type="button" class="action-btn" data-first-import-apply>Import in Entwurf übernehmen</button>`;
@@ -1993,7 +2216,21 @@ class SolarWindowSystemPanel extends HTMLElement {
       }
       return;
     }
-    fi.draftConfig = result.config;
+    let mergedConfig = result.config;
+    let deriveWarnings = [];
+    if (fi.deriveRooms !== false) {
+      const derived = deps.deriveRoomsFromWindows(
+        mergedConfig.windows ?? [],
+        mergedConfig.rooms ?? [],
+      );
+      mergedConfig = {
+        ...mergedConfig,
+        rooms: derived.rooms,
+        windows: derived.windows,
+      };
+      deriveWarnings = Array.isArray(derived.warnings) ? derived.warnings : [];
+    }
+    fi.draftConfig = mergedConfig;
     fi.importError = null;
     fi.error = null;
     fi.notice = null;
@@ -2018,7 +2255,8 @@ class SolarWindowSystemPanel extends HTMLElement {
       this._rememberDraft(payload);
       fi.notice =
         "Import in den Entwurf übernommen – prüfen und dann „Übernehmen“ klicken. " +
-        "Es erfolgt kein automatisches Übernehmen.";
+        "Es erfolgt kein automatisches Übernehmen." +
+        (deriveWarnings.length > 0 ? ` Hinweise: ${deriveWarnings.join(" ")}` : "");
       this._render();
     } catch (err) {
       if (this._firstImport) {
@@ -2481,14 +2719,32 @@ class SolarWindowSystemPanel extends HTMLElement {
       html += `<div class="empty">Keine Räume konfiguriert.</div>`;
     } else {
       html += `<div class="room-list">`;
-      for (const room of roomRows.rooms) {
+      for (let index = 0; index < roomRows.rooms.length; index += 1) {
+        const room = roomRows.rooms[index];
+        const confirming = edit?.roomDeleteConfirmId === room.id;
         html +=
           `<div class="room-row">` +
           `<span class="room-name">${esc(room.name)} <span class="window-id">${esc(room.id)}</span></span>` +
           `<span class="room-indoor">${esc(room.indoorEntityId ?? "–")}</span>` +
           `<span class="room-counts">${esc(room.windowCount)} Fenster · ${esc(room.overrideCount)} Overrides</span>` +
-          `<button type="button" class="action-btn" data-edit-room="${esc(room.id)}">Bearbeiten</button>` +
-          `</div>`;
+          `<button type="button" class="action-btn" data-edit-room="${esc(room.id)}">Bearbeiten</button>`;
+        if (edit) {
+          html +=
+            `<div class="room-row-actions">` +
+            `<button type="button" class="action-btn" data-move-room-up="${esc(room.id)}"${index === 0 ? " disabled" : ""}>Hoch</button>` +
+            `<button type="button" class="action-btn" data-move-room-down="${esc(room.id)}"${index === roomRows.rooms.length - 1 ? " disabled" : ""}>Runter</button>`;
+          if (confirming) {
+            html +=
+              `<span class="inline-confirm">Raum „${esc(room.name)}“ löschen? Die ${esc(room.windowCount)} Fenster dieses Raums bleiben mit ihren Daten erhalten und werden aus der Raumzuordnung entfernt (ohne Raum).</span>` +
+              `<button type="button" class="action-btn" data-confirm-delete-room="${esc(room.id)}">Löschen bestätigen</button>` +
+              `<button type="button" class="action-btn" data-cancel-delete-room>Abbrechen</button>`;
+          } else {
+            html +=
+              `<button type="button" class="action-btn" data-delete-room="${esc(room.id)}">Löschen</button>`;
+          }
+          html += `</div>`;
+        }
+        html += `</div>`;
       }
       html += `</div>`;
     }
@@ -2551,7 +2807,14 @@ class SolarWindowSystemPanel extends HTMLElement {
         `<button type="button" class="action-btn" data-reload-integration>Integration neu laden</button>`;
     }
     if (!draftWindow) {
-      html += `<div class="empty">Dieses Fenster ist im Entwurf nicht vorhanden.</div>`;
+      const noWindows =
+        Array.isArray(edit.draftConfig?.windows) &&
+        edit.draftConfig.windows.length === 0;
+      html += `<div class="empty">${
+        noWindows
+          ? "Keine Fenster im Entwurf vorhanden."
+          : "Dieses Fenster ist im Entwurf nicht vorhanden."
+      }</div>`;
     } else {
       const layeredNames = new Set(deps.LAYERED_FIELDS.map((entry) => entry.field));
       const editRooms = Array.isArray(edit.draftConfig?.rooms)
@@ -2687,6 +2950,30 @@ class SolarWindowSystemPanel extends HTMLElement {
         `<label class="edit-field layered-override">Fenster-Override (Innentemperatur)` +
         `<input type="text" class="oc-input" data-window-indoor placeholder="erben" ` +
         `value="${esc(windowIndoorValue)}"/></label>`;
+
+      const draftWindows = Array.isArray(edit.draftConfig?.windows)
+        ? edit.draftConfig.windows
+        : [];
+      html += `<div class="window-remove-actions">`;
+      if (edit.removeConfirm) {
+        html +=
+          `<span class="inline-confirm">Fenster „${esc(displayName)}“ wirklich aus dem Entwurf entfernen?</span>`;
+        if (draftWindows.length <= 1) {
+          html +=
+            `<div class="banner banner-problem" data-remove-last-window-warning>` +
+            `Achtung: Dies ist das letzte Fenster im Entwurf. Danach ist die Fensterliste leer; ` +
+            `die Indoor-Bindung und die fensterspezifischen Werte dieses Fensters entfallen ` +
+            `(globale Standardwerte bleiben erhalten). Beim Übernehmen prüft das Backend den Entwurf.` +
+            `</div>`;
+        }
+        html +=
+          `<button type="button" class="action-btn" data-remove-window-confirm>Entfernen bestätigen</button>` +
+          `<button type="button" class="action-btn" data-remove-window-cancel>Abbrechen</button>`;
+      } else {
+        html +=
+          `<button type="button" class="action-btn" data-remove-window>Fenster entfernen</button>`;
+      }
+      html += `</div>`;
 
       const previewWindow =
         edit.preview?.result?.windows?.[edit.windowId] ?? this._traceWindow(edit.windowId);

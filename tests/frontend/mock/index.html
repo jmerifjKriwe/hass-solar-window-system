@@ -28,6 +28,7 @@
   <button type="button" data-scene="first">Erst-Import (0 Fenster)</button>
   <button type="button" data-scene="rooms">Räume / Herkunft</button>
   <button type="button" data-scene="room-forms">Räume + Fenster anlegen</button>
+  <button type="button" data-scene="rooms-manage">Räume löschen/umsortieren</button>
   <button type="button" data-scene="window-origins">Fenster w1 / Herkunft</button>
 </div>
 <button type="button" id="error-toggle">Backend-Fehler (get_state) simulieren</button>
@@ -35,7 +36,7 @@
 <div id="panel-host"></div>
 
 <script type="module">
-import "../../../custom_components/solar_window_system/frontend/panel.js?v=mock-7";
+import "../../../custom_components/solar_window_system/frontend/panel.js?v=mock-8";
 
 const LOAD_W1 = { beam_wm2: 640.0, diffuse_wm2: 90.0, total_wm2: 730.0, total_w: 876.0, visible: true, shading_factor: 0.0, effective_area_m2: 1.2 };
 
@@ -109,6 +110,7 @@ FIXTURES.draft = FIXTURES.normal;
 FIXTURES.first = structuredClone(FIXTURES.empty);
 FIXTURES.rooms = FIXTURES.normal;
 FIXTURES["room-forms"] = FIXTURES.normal;
+FIXTURES["rooms-manage"] = FIXTURES.normal;
 FIXTURES["window-origins"] = FIXTURES.normal;
 
 const LAYERED_FIELDS = [
@@ -650,14 +652,21 @@ document.getElementById("scene-bar").addEventListener("click", (event) => {
   panel.remove();
   host.appendChild(panel);
   panel.hass = fakeHass;
-  if (currentScene === "rooms" || currentScene === "window-origins") {
-    // "rooms" opens the room editor for "Wohnzimmer"; "window-origins" opens
+  if (
+    currentScene === "rooms" ||
+    currentScene === "rooms-manage" ||
+    currentScene === "window-origins"
+  ) {
+    // "rooms" opens the room editor for "Wohnzimmer"; "rooms-manage" opens
+    // the settings editor to delete/reorder rooms; "window-origins" opens
     // window w1 whose layered fields mix Fenster/Raum/Global origins. Retry
     // until the first render has produced the button.
     const selector =
       currentScene === "rooms"
         ? '[data-edit-room="wohnzimmer"]'
-        : '[data-edit-window="w1"]';
+        : currentScene === "rooms-manage"
+          ? "[data-settings-edit]"
+          : '[data-edit-window="w1"]';
     let attempts = 0;
     const openEditor = () => {
       attempts += 1;
