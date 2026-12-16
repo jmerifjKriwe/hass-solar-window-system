@@ -263,6 +263,34 @@ export const PANEL_CSS = `
   outline-offset: 1px;
 }
 
+.edit-field select {
+  font: inherit;
+  color: inherit;
+  background: var(--card-background-color, #ffffff);
+  border: 1px solid var(--divider-color, #e0e0e0);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.edit-field input.field-invalid,
+.edit-field select.field-invalid {
+  border-color: var(--error-color, #db4437);
+}
+
+.field-error {
+  color: var(--error-color, #db4437);
+  font-size: 0.85em;
+  overflow-wrap: anywhere;
+}
+
+.new-window-form {
+  margin-top: 12px;
+  padding: 10px;
+  border: 1px solid var(--divider-color, #e0e0e0);
+  border-radius: 6px;
+  background: var(--card-background-color, #ffffff);
+}
+
 .import-text {
   width: 100%;
   box-sizing: border-box;

@@ -387,3 +387,247 @@ export function buildIndoorLevels(config, windowId) {
   }
   return { global, room, window, effective, origin };
 }
+
+
+/** Same slug shape the backend enforces for window_id (_WINDOW_ID_RE). */
+export const WINDOW_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+/** Backend defaults for a newly created window (see config.py _parse_geometry). */
+export const NEW_WINDOW_DEFAULT_TILT_DEG = 90;
+export const NEW_WINDOW_DEFAULT_FRAME_WIDTH_M = 0.125;
+
+/**
+ * Build the <select> options for assigning a window to a room.
+ * The first option is always "Kein Raum" (value ""). Room options are
+ * sorted by display name and carry the room name as label. A current
+ * room_id that is not present in the room list is kept as an explicit
+ * "(unbekannt)" option so an invalid draft value never silently turns
+ * into "Kein Raum".
+ * Returns [{value, label, selected, unknown?}].
+ */
+export function buildRoomOptions(rooms, currentRoomId) {
+  const current =
+    typeof currentRoomId === "string" && currentRoomId !== "" ? currentRoomId : null;
+  const roomList = Array.isArray(rooms) ? rooms : [];
+  const byId = new Map();
+  for (const room of roomList) {
+    if (!isPlainObject(room) || !isNonEmptyString(room.id) || byId.has(room.id)) {
+      continue;
+    }
+    const name =
+      typeof room.name === "string" && room.name.trim() !== "" ? room.name : room.id;
+    byId.set(room.id, {
+      value: room.id,
+      label: name,
+      selected: current === room.id,
+    });
+  }
+  const roomOptions = [...byId.values()].sort((a, b) => {
+    const byName = a.label.localeCompare(b.label, "de");
+    return byName !== 0 ? byName : a.value.localeCompare(b.value);
+  });
+  const options = [
+    { value: "", label: "Kein Raum", selected: current === null },
+    ...roomOptions,
+  ];
+  if (current !== null && !byId.has(current)) {
+    options.push({
+      value: current,
+      label: `${current} (unbekannt)`,
+      selected: true,
+      unknown: true,
+    });
+  }
+  return options;
+}
+
+function numberFieldState(value) {
+  if (value === null || value === undefined) {
+    return { missing: true, value: null };
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed === "") {
+      return { missing: true, value: null };
+    }
+    const numeric = Number(trimmed);
+    return { missing: false, value: Number.isFinite(numeric) ? numeric : NaN };
+  }
+  if (typeof value === "number") {
+    return { missing: false, value: Number.isFinite(value) ? value : NaN };
+  }
+  return { missing: false, value: NaN };
+}
+
+function formatNumber(value) {
+  return String(Number(value.toPrecision(12)));
+}
+
+function existingIdSet(existingWindowIds) {
+  if (existingWindowIds instanceof Set) {
+    return new Set(
+      [...existingWindowIds].filter((entry) => typeof entry === "string"),
+    );
+  }
+  const entries = Array.isArray(existingWindowIds) ? existingWindowIds : [];
+  const ids = new Set();
+  for (const entry of entries) {
+    if (typeof entry === "string") {
+      ids.add(entry);
+    } else if (isPlainObject(entry) && typeof entry.window_id === "string") {
+      ids.add(entry.window_id);
+    }
+  }
+  return ids;
+}
+
+/**
+ * Fast client-side validation for the "Fenster anlegen" form. Backend
+ * save_draft/parse_entry_data remains authoritative; this only catches
+ * the common shape mistakes early with per-field German messages.
+ *
+ * fields: {windowId, name, roomId, width, height, azimuth, tilt,
+ *          ...optional layered snake_case fields}
+ * existingWindowIds: iterable of current draft window ids (or window
+ *                    objects carrying window_id)
+ * options: {frameWidth?: number} (defaults to backend 0.125 m)
+ * Returns {ok, errors} with camelCase keys (layered keys stay snake_case).
+ */
+export function validateNewWindow(fields, existingWindowIds, options = {}) {
+  const source = isPlainObject(fields) ? fields : {};
+  const errors = {};
+  const windowId =
+    typeof source.windowId === "string"
+      ? source.windowId.trim()
+      : String(source.windowId ?? "").trim();
+  if (windowId === "") {
+    errors.windowId = "Fenster-ID ist erforderlich.";
+  } else if (!WINDOW_ID_PATTERN.test(windowId)) {
+    errors.windowId =
+      "Fenster-ID muss ein Slug sein ([A-Za-z0-9_-], Beginn alphanumerisch).";
+  } else if (existingIdSet(existingWindowIds).has(windowId)) {
+    errors.windowId = `Fenster-ID „${windowId}“ ist bereits vergeben.`;
+  }
+
+  let frameWidth = NEW_WINDOW_DEFAULT_FRAME_WIDTH_M;
+  const optionFrame = isPlainObject(options) ? numberFieldState(options.frameWidth) : { missing: true };
+  if (!optionFrame.missing && Number.isFinite(optionFrame.value) && optionFrame.value >= 0) {
+    frameWidth = optionFrame.value;
+  } else {
+    const fieldFrame = numberFieldState(source.frameWidth);
+    if (!fieldFrame.missing && Number.isFinite(fieldFrame.value) && fieldFrame.value >= 0) {
+      frameWidth = fieldFrame.value;
+    }
+  }
+
+  for (const [key, label] of [
+    ["width", "Breite (m)"],
+    ["height", "Höhe (m)"],
+  ]) {
+    const parsed = numberFieldState(source[key]);
+    if (parsed.missing) {
+      errors[key] = `${label} ist erforderlich.`;
+    } else if (!Number.isFinite(parsed.value)) {
+      errors[key] = `${label} muss eine Zahl sein.`;
+    } else if (parsed.value <= 0) {
+      errors[key] = `${label} muss größer als 0 sein.`;
+    } else if (parsed.value <= 2 * frameWidth) {
+      errors[key] =
+        `${label} muss größer als die doppelte Rahmenbreite (` +
+        `${formatNumber(2 * frameWidth)} m) sein.`;
+    }
+  }
+
+  const azimuth = numberFieldState(source.azimuth);
+  if (azimuth.missing) {
+    errors.azimuth = "Azimut (°) ist erforderlich.";
+  } else if (!Number.isFinite(azimuth.value)) {
+    errors.azimuth = "Azimut (°) muss eine Zahl sein.";
+  } else if (azimuth.value < 0 || azimuth.value > 360) {
+    errors.azimuth = "Azimut (°) muss zwischen 0 und 360 liegen.";
+  }
+
+  const tilt = numberFieldState(source.tilt);
+  if (!tilt.missing) {
+    if (!Number.isFinite(tilt.value)) {
+      errors.tilt = "Neigung (°) muss eine Zahl sein.";
+    } else if (tilt.value < 0 || tilt.value > 90) {
+      errors.tilt = "Neigung (°) muss zwischen 0 und 90 liegen.";
+    }
+  }
+
+  for (const { field, label } of LAYERED_FIELDS) {
+    const parsed = numberFieldState(source[field]);
+    if (parsed.missing) {
+      continue;
+    }
+    if (!Number.isFinite(parsed.value)) {
+      errors[field] = `„${label}“ muss eine Zahl sein.`;
+    } else if (field.startsWith("schwelle_") && parsed.value < 0) {
+      errors[field] = `„${label}“ muss größer oder gleich 0 sein.`;
+    }
+  }
+
+  return { ok: Object.keys(errors).length === 0, errors };
+}
+
+function clonePlainData(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+/**
+ * Append a new window to a draft config without mutating draft or fields.
+ * Optional empty name falls back to window_id, empty room leaves room_id
+ * absent, empty layered fields stay absent (inherit room/default), and
+ * tilt defaults to 90. Returns a fresh draft object.
+ */
+export function applyNewWindowToDraft(draft, fields) {
+  const next = isPlainObject(draft) ? clonePlainData(draft) : {};
+  if (!Array.isArray(next.windows)) {
+    next.windows = [];
+  }
+  const source = isPlainObject(fields) ? fields : {};
+  const windowId =
+    typeof source.windowId === "string"
+      ? source.windowId.trim()
+      : String(source.windowId ?? "").trim();
+  const rawName =
+    typeof source.name === "string"
+      ? source.name.trim()
+      : String(source.name ?? "").trim();
+  const name = rawName === "" ? windowId : rawName;
+  const numericValue = (key, fallback) => {
+    const parsed = numberFieldState(source[key]);
+    if (parsed.missing || !Number.isFinite(parsed.value)) {
+      return fallback;
+    }
+    return parsed.value;
+  };
+  const geometry = {
+    window_id: windowId,
+    azimuth_deg: numericValue("azimuth", 0),
+    tilt_deg: numericValue("tilt", NEW_WINDOW_DEFAULT_TILT_DEG),
+    width_m: numericValue("width", 0),
+    height_m: numericValue("height", 0),
+  };
+  const frameWidth = numberFieldState(source.frameWidth);
+  if (!frameWidth.missing && Number.isFinite(frameWidth.value)) {
+    geometry.frame_width_m = frameWidth.value;
+  }
+  const win = { window_id: windowId, name, geometry };
+  const roomId =
+    typeof source.roomId === "string"
+      ? source.roomId.trim()
+      : String(source.roomId ?? "").trim();
+  if (roomId !== "") {
+    win.room_id = roomId;
+  }
+  for (const { field } of LAYERED_FIELDS) {
+    const parsed = numberFieldState(source[field]);
+    if (!parsed.missing && Number.isFinite(parsed.value)) {
+      win[field] = parsed.value;
+    }
+  }
+  next.windows.push(win);
+  return next;
+}

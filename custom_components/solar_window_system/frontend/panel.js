@@ -81,6 +81,9 @@ function loadDeps() {
         LAYERED_FIELDS: roomsView.LAYERED_FIELDS,
         ORIGIN_LABELS: roomsView.ORIGIN_LABELS,
         buildRoomRows: roomsView.buildRoomRows,
+        buildRoomOptions: roomsView.buildRoomOptions,
+        validateNewWindow: roomsView.validateNewWindow,
+        applyNewWindowToDraft: roomsView.applyNewWindowToDraft,
         buildLayeredFieldRows: roomsView.buildLayeredFieldRows,
         buildIndoorLevels: roomsView.buildIndoorLevels,
         resolveWindowOriginState: roomsView.resolveWindowOriginState,
@@ -352,6 +355,18 @@ class SolarWindowSystemPanel extends HTMLElement {
       void this._addRoom();
       return;
     }
+    if (target.hasAttribute("data-add-window")) {
+      void this._openNewWindowForm();
+      return;
+    }
+    if (target.hasAttribute("data-new-window-submit")) {
+      void this._submitNewWindow();
+      return;
+    }
+    if (target.hasAttribute("data-new-window-cancel")) {
+      this._cancelNewWindowForm();
+      return;
+    }
     if (target.hasAttribute("data-settings-apply")) {
       void this._applySettingsDraft();
       return;
@@ -466,6 +481,14 @@ class SolarWindowSystemPanel extends HTMLElement {
       void this._onGlobalIndoorInput(globalIndoor.value);
       return;
     }
+    const newWindowField = event.target?.closest?.("[data-new-window-field]");
+    if (newWindowField && this._settingsEdit?.newWindow) {
+      this._onNewWindowField(
+        newWindowField.getAttribute("data-new-window-field"),
+        newWindowField.value,
+      );
+      return;
+    }
     const roomField = event.target?.closest?.("input[data-room-field]");
     if (roomField && this._settingsEdit) {
       this._onRoomFieldInput(roomField.getAttribute("data-room-field"), roomField.value);
@@ -513,6 +536,19 @@ class SolarWindowSystemPanel extends HTMLElement {
   }
 
   _onChange(event) {
+    const windowRoom = event.target?.closest?.("select[data-window-room]");
+    if (windowRoom && this._editing) {
+      this._setWindowRoom(windowRoom.value);
+      return;
+    }
+    const newWindowField = event.target?.closest?.("[data-new-window-field]");
+    if (newWindowField && this._settingsEdit?.newWindow) {
+      this._onNewWindowField(
+        newWindowField.getAttribute("data-new-window-field"),
+        newWindowField.value,
+      );
+      return;
+    }
     const simField = event.target?.closest?.("[data-sim-field]");
     if (!simField || !this._simulation) {
       return;
@@ -753,6 +789,7 @@ class SolarWindowSystemPanel extends HTMLElement {
           ? this._configRevision
           : (this._state?.revision ?? 0),
       selectedRoomId: null,
+      newWindow: null,
       preview: null,
       error: null,
       notice: null,
@@ -993,6 +1030,30 @@ class SolarWindowSystemPanel extends HTMLElement {
       delete draftConfig.indoor_entity_ids[edit.windowId];
     } else {
       draftConfig.indoor_entity_ids[edit.windowId] = trimmed;
+    }
+    this._markWindowDraftEdited(edit);
+    const hadError = !!edit.error;
+    edit.error = null;
+    if (hadError) {
+      this._render();
+    }
+    this._scheduleRefresh();
+  }
+
+  _setWindowRoom(value) {
+    const edit = this._editing;
+    if (!edit) {
+      return;
+    }
+    const draftWindow = this._draftWindow();
+    if (!draftWindow) {
+      return;
+    }
+    const roomId = typeof value === "string" ? value.trim() : "";
+    if (roomId === "") {
+      delete draftWindow.room_id;
+    } else {
+      draftWindow.room_id = roomId;
     }
     this._markWindowDraftEdited(edit);
     const hadError = !!edit.error;
@@ -1301,6 +1362,139 @@ class SolarWindowSystemPanel extends HTMLElement {
     await this._refreshSettingsPreview();
   }
 
+  _createNewWindowForm() {
+    const form = {
+      windowId: "",
+      name: "",
+      roomId: "",
+      width: "",
+      height: "",
+      azimuth: "",
+      tilt: "90",
+      errors: {},
+      error: null,
+    };
+    for (const descriptor of this._deps?.LAYERED_FIELDS ?? []) {
+      form[descriptor.field] = "";
+    }
+    return form;
+  }
+
+  async _openNewWindowForm() {
+    if (!this._api || !this._entryId) {
+      return;
+    }
+    const edit = await this._ensureSettingsEdit();
+    if (!edit) {
+      return;
+    }
+    edit.newWindow = this._createNewWindowForm();
+    edit.error = null;
+    edit.notice = null;
+    this._render();
+  }
+
+  _cancelNewWindowForm() {
+    if (!this._settingsEdit?.newWindow) {
+      return;
+    }
+    this._settingsEdit.newWindow = null;
+    this._settingsEdit.error = null;
+    this._render();
+  }
+
+  _onNewWindowField(field, value) {
+    const edit = this._settingsEdit;
+    if (!edit?.newWindow || typeof field !== "string" || field === "") {
+      return;
+    }
+    edit.newWindow[field] =
+      value === null || value === undefined ? "" : String(value);
+    if (
+      edit.newWindow.errors &&
+      typeof edit.newWindow.errors === "object" &&
+      Object.prototype.hasOwnProperty.call(edit.newWindow.errors, field)
+    ) {
+      delete edit.newWindow.errors[field];
+    }
+    edit.newWindow.error = null;
+  }
+
+  async _submitNewWindow() {
+    const edit = this._settingsEdit;
+    const form = edit?.newWindow;
+    if (!edit || !form || !this._api || !this._entryId) {
+      return;
+    }
+    const fields = {};
+    for (const key of [
+      "windowId",
+      "name",
+      "roomId",
+      "width",
+      "height",
+      "azimuth",
+      "tilt",
+      ...this._deps.LAYERED_FIELDS.map((descriptor) => descriptor.field),
+    ]) {
+      fields[key] = form[key] ?? "";
+    }
+    const existingWindowIds = Array.isArray(edit.draftConfig?.windows)
+      ? edit.draftConfig.windows.map((win) => win?.window_id).filter(Boolean)
+      : [];
+    const validation = this._deps.validateNewWindow(fields, existingWindowIds);
+    if (!validation.ok) {
+      form.errors = validation.errors;
+      form.error = null;
+      this._render();
+      return;
+    }
+    const candidate = this._deps.applyNewWindowToDraft(edit.draftConfig, fields);
+    const addedWindow = candidate.windows[candidate.windows.length - 1];
+    const payload = clonePlain(candidate) ?? {};
+    delete payload.revision;
+    if (this._settingsDebounceTimer !== null) {
+      clearTimeout(this._settingsDebounceTimer);
+      this._settingsDebounceTimer = null;
+    }
+    const seq = ++this._settingsSeq;
+    try {
+      const saved = await this._api.saveDraft(this._entryId, payload);
+      if (this._settingsEdit !== edit || seq !== this._settingsSeq) {
+        return;
+      }
+      if (saved?.error || saved?.saved === false) {
+        const message =
+          saved?.message ?? saved?.error ?? "Speichern des Entwurfs fehlgeschlagen.";
+        this._revertUnresolvedDefaults(edit, message);
+        form.error = message;
+        form.errors = {};
+        edit.error = null;
+        this._render();
+        return;
+      }
+      edit.draftConfig = candidate;
+      edit.pendingDefaultReverts = {};
+      this._rememberDraft(payload, saved);
+      if (!this._applyLayerMeta(edit, saved)) {
+        edit.layerMeta = null;
+      }
+      edit.newWindow = null;
+      edit.error = null;
+      edit.notice =
+        `Fenster „${addedWindow?.window_id ?? fields.windowId}“ zum Entwurf hinzugefügt. ` +
+        `Das Hinzufügen ist eine strukturelle Änderung: Erst „Übernehmen“ macht den Entwurf aktiv; ` +
+        `danach meldet das Backend reload_required und die Integration muss neu geladen werden (Entry-Reload).`;
+      this._render();
+      await this._refreshSettingsPreview();
+    } catch (err) {
+      if (this._settingsEdit === edit && edit.newWindow) {
+        form.error = err?.message ?? String(err);
+        this._render();
+      }
+    }
+  }
+
   async _applySettingsDraft() {
     const edit = this._settingsEdit;
     if (!edit || !this._api || !this._entryId) {
@@ -1346,7 +1540,7 @@ class SolarWindowSystemPanel extends HTMLElement {
         edit.baseRevision = result.revision;
       }
       edit.notice = edit.reloadRequired
-        ? "Entwurf übernommen. Für die strukturelle Änderung muss die Integration neu geladen werden."
+        ? "Entwurf übernommen. Für die strukturelle Änderung (reload_required) muss die Integration neu geladen werden."
         : "Entwurf übernommen.";
       await this._loadConfig(this._entryId);
       if (!edit.reloadRequired) {
@@ -2137,6 +2331,90 @@ class SolarWindowSystemPanel extends HTMLElement {
     return html;
   }
 
+  _newWindowFormHtml(edit, config, esc) {
+    const deps = this._deps;
+    const form = edit?.newWindow;
+    if (!form) {
+      return "";
+    }
+    const rooms = Array.isArray(config?.rooms) ? config.rooms : [];
+    const roomOptions = deps.buildRoomOptions(rooms, form.roomId ?? "");
+    const fieldError = (key) => {
+      const message = form.errors?.[key];
+      return message
+        ? `<div class="field-error" data-new-window-error="${esc(key)}">${esc(message)}</div>`
+        : "";
+    };
+    const input = (key, label, { type = "text", placeholder = "", value = form[key] ?? "", min = null, max = null } = {}) => {
+      const bounds =
+        (min === null ? "" : ` min="${esc(min)}"`) +
+        (max === null ? "" : ` max="${esc(max)}"`);
+      return (
+        `<label class="edit-field">${esc(label)}` +
+        `<input type="${esc(type)}" class="oc-input${form.errors?.[key] ? " field-invalid" : ""}" ` +
+        `data-new-window-field="${esc(key)}" step="any"${bounds} ` +
+        `placeholder="${esc(placeholder)}" value="${esc(value)}"/>` +
+        `${fieldError(key)}</label>`
+      );
+    };
+    let html = `<div class="new-window-form" data-new-window-form>`;
+    html += `<h4>Fenster anlegen</h4>`;
+    html +=
+      `<div class="edit-hint">Hinzufügen ist eine strukturelle Änderung: Der Entwurf wird erst mit ` +
+      `„Übernehmen“ aktiv; danach meldet das Backend reload_required und die Integration muss neu geladen ` +
+      `werden (Entry-Reload). Geschichtete Regel- und Temperaturfelder leer lassen heißt „erben“ (Raum/Global).</div>`;
+    if (form.error) {
+      html += `<div class="banner banner-error" data-new-window-backend-error>${esc(form.error)}</div>`;
+    }
+    html += `<div class="edit-grid">`;
+    html += input("windowId", "Fenster-ID (Pflicht)", {
+      placeholder: "z. B. wohnzimmer_sued",
+    });
+    html += input("name", "Name (optional)", {
+      placeholder: "Fällt auf Fenster-ID zurück",
+    });
+    html +=
+      `<label class="edit-field">Raum` +
+      `<select class="oc-input" data-new-window-field="roomId">` +
+      roomOptions
+        .map(
+          (option) =>
+            `<option value="${esc(option.value)}"${option.selected ? " selected" : ""}>${esc(option.label)}</option>`,
+        )
+        .join("") +
+      `</select>` +
+      `${fieldError("roomId")}</label>`;
+    html += input("width", "Breite (m)", { type: "number", min: 0 });
+    html += input("height", "Höhe (m)", { type: "number", min: 0 });
+    html += input("azimuth", "Azimut (°)", { type: "number", min: 0, max: 360 });
+    html += input("tilt", "Neigung (°, Standard 90)", {
+      type: "number",
+      min: 0,
+      max: 90,
+      value: form.tilt ?? "90",
+    });
+    html += `</div>`;
+    html += `<h4>Regelwerte (optional, leer = erben)</h4>`;
+    html += `<div class="layered-grid">`;
+    for (const descriptor of deps.LAYERED_FIELDS) {
+      html +=
+        `<div class="layered-row">` +
+        `<label class="edit-field layered-override">${esc(descriptor.label)}` +
+        `<input type="number" step="any" class="oc-input${form.errors?.[descriptor.field] ? " field-invalid" : ""}" ` +
+        `data-new-window-field="${esc(descriptor.field)}" placeholder="erben" ` +
+        `value="${esc(form[descriptor.field] ?? "")}"/>` +
+        `${fieldError(descriptor.field)}</label></div>`;
+    }
+    html += `</div>`;
+    html +=
+      `<div class="edit-actions">` +
+      `<button type="button" class="action-btn primary" data-new-window-submit>Fenster hinzufügen</button>` +
+      `<button type="button" class="action-btn" data-new-window-cancel>Abbrechen</button>` +
+      `</div>`;
+    html += `</div>`;
+    return html;
+  }
+
   _settingsHtml(esc) {
     const deps = this._deps;
     const edit = this._settingsEdit;
@@ -2170,7 +2448,7 @@ class SolarWindowSystemPanel extends HTMLElement {
     }
     if (edit?.reloadRequired) {
       html +=
-        `<div class="banner banner-problem">Strukturelle Änderung übernommen: Die Integration muss neu geladen werden, damit sie aktiv wird.</div>` +
+        `<div class="banner banner-problem">Strukturelle Änderung übernommen (reload_required): Die Integration muss neu geladen werden, damit sie aktiv wird.</div>` +
         `<button type="button" class="action-btn" data-reload-integration>Integration neu laden</button>`;
     }
     html += `<h3>Globale Standardwerte</h3>`;
@@ -2220,6 +2498,7 @@ class SolarWindowSystemPanel extends HTMLElement {
     }
     html += `<div class="edit-actions">`;
     html += `<button type="button" class="action-btn" data-add-room>Raum hinzufügen</button>`;
+    html += `<button type="button" class="action-btn" data-add-window>Fenster anlegen</button>`;
     if (!edit) {
       html += `<button type="button" class="action-btn" data-settings-edit>Einstellungen bearbeiten</button>`;
     }
@@ -2227,6 +2506,9 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (edit) {
       if (selectedRoom) {
         html += this._roomEditorHtml(selectedRoom, defaults, esc);
+      }
+      if (edit.newWindow) {
+        html += this._newWindowFormHtml(edit, config, esc);
       }
       html +=
         `<div class="edit-actions">` +
@@ -2272,7 +2554,21 @@ class SolarWindowSystemPanel extends HTMLElement {
       html += `<div class="empty">Dieses Fenster ist im Entwurf nicht vorhanden.</div>`;
     } else {
       const layeredNames = new Set(deps.LAYERED_FIELDS.map((entry) => entry.field));
+      const editRooms = Array.isArray(edit.draftConfig?.rooms)
+        ? edit.draftConfig.rooms
+        : [];
+      const roomOptions = deps.buildRoomOptions(editRooms, draftWindow.room_id ?? "");
       html += `<div class="edit-grid">`;
+      html +=
+        `<label class="edit-field">Raum` +
+        `<select class="oc-input" data-window-room>` +
+        roomOptions
+          .map(
+            (option) =>
+              `<option value="${esc(option.value)}"${option.selected ? " selected" : ""}>${esc(option.label)}</option>`,
+          )
+          .join("") +
+        `</select></label>`;
       for (const descriptor of deps.EDITABLE_WINDOW_FIELDS) {
         if (layeredNames.has(descriptor.field)) {
           continue;
@@ -2293,7 +2589,6 @@ class SolarWindowSystemPanel extends HTMLElement {
         !Array.isArray(edit.draftConfig.defaults)
           ? edit.draftConfig.defaults
           : {};
-      const editRooms = Array.isArray(edit.draftConfig?.rooms) ? edit.draftConfig.rooms : [];
       // Backend origins (get_config / save_draft / preview_current) are
       // authoritative; the local derivation is a clearly-labelled fallback
       // only when the backend response carried no origins.
@@ -2707,6 +3002,18 @@ class SolarWindowSystemPanel extends HTMLElement {
       const value = active.getAttribute(name);
       return value === null ? null : `input[${name}="${CSS.escape(value)}"]`;
     };
+    if (active.matches("select[data-window-room]")) {
+      return "select[data-window-room]";
+    }
+    if (active.matches("select[data-new-window-field]")) {
+      const value = active.getAttribute("data-new-window-field");
+      return value === null
+        ? null
+        : `select[data-new-window-field="${CSS.escape(value)}"]`;
+    }
+    if (active.matches("input[data-new-window-field]")) {
+      return attr("data-new-window-field");
+    }
     if (active.matches("input[data-default-field]")) {
       return attr("data-default-field");
     }
