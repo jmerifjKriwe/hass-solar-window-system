@@ -53,6 +53,8 @@ Die Konfiguration ist dreistufig geschichtet: globale `defaults` → optionale `
 
 Auch die Innentemperatur wird auf allen drei Ebenen aufgelöst: `indoor_entity_ids[window]` (Fenster-Override) → `rooms[].indoor_entity_id` → `defaults.indoor_entity_id`. Fehlt die Bindung auf allen Ebenen, hat das Fenster keine Innentemperatur (Modi bleiben `UNKNOWN` wie bisher). Im Panel gibt es dafür die Sektion **Einstellungen** (globale Defaults, Innentemperatur, Räume anlegen/bearbeiten), den Raum-Editor und die Override-Felder im Fenster-Editor; Leeren eines Feldes bedeutet „erben“. Räume sind auf 64, Fenster auf 512 begrenzt; ein fehlender Regelwert auf allen Ebenen wird mit Feld- und Fensterpfad abgelehnt (eine fehlende Innentemperatur-Bindung ist gültig und ergibt keine Innentemperatur).
 
+Die Raumzuordnung eines Fensters (`room_id`) stammt derzeit aus Entry-/Import-Daten; ein Panel-Formular zum Zuweisen von Fenstern zu Räumen gibt es noch nicht.
+
 Alle Änderungen an Defaults, Räumen und Fenstereinstellungen (Schwellen, Temperaturwerte, Overrides) werden als per-User-Draft gespeichert, geprüft und mit `apply_draft` **ohne Reload** live übernommen. Nur strukturelle Änderungen am Fenster-Set (Fenster hinzufügen/entfernen) melden `reload_required`. Das alte flache Entry-Format ohne `defaults`/`rooms` bleibt gültig; Bestandsentitäten und der Schattenbetrieb (`solar_*`) sind unverändert.
 
 ## Legacy import per CLI

@@ -126,10 +126,23 @@ export function deriveOriginsForWindow(windowConfig, rooms) {
 export function buildRoomRows(config) {
   let source = {};
   if (isPlainObject(config)) {
-    if (Array.isArray(config.rooms) || Array.isArray(config.windows)) {
+    if (isPlainObject(config.config)) {
+      const nested = config.config;
+      source = {
+        ...nested,
+        rooms: Array.isArray(nested.rooms)
+          ? nested.rooms
+          : Array.isArray(config.rooms)
+            ? config.rooms
+            : nested.rooms,
+        windows: Array.isArray(nested.windows)
+          ? nested.windows
+          : Array.isArray(config.windows)
+            ? config.windows
+            : nested.windows,
+      };
+    } else if (Array.isArray(config.rooms) || Array.isArray(config.windows)) {
       source = config;
-    } else if (isPlainObject(config.config)) {
-      source = config.config;
     }
   }
   const roomsRaw = Array.isArray(source.rooms) ? source.rooms : [];

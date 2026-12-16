@@ -507,6 +507,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       return;
     }
     deps.setWindowFieldValue(draftWindow, field, value);
+    this._markWindowDraftEdited(this._editing);
     this._editing.error = null;
     this._scheduleRefresh();
   }
@@ -634,6 +635,10 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (!edit?.pendingDefaultReverts || typeof edit.pendingDefaultReverts !== "object") {
       return;
     }
+    const pending = Object.entries(edit.pendingDefaultReverts);
+    if (pending.length === 0) {
+      return;
+    }
     const text = String(message ?? "");
     const defaults =
       edit.draftConfig?.defaults &&
@@ -644,12 +649,49 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (!defaults) {
       return;
     }
-    for (const [field, previous] of Object.entries(edit.pendingDefaultReverts)) {
-      if (text.includes(field)) {
-        defaults[field] = previous;
-        delete edit.pendingDefaultReverts[field];
-      }
+    // The backend parser fails fast on the first unresolvable layered
+    // field, so one message may name only one of several deleted defaults.
+    // Once an unresolved-default error touches any pending deletion, restore
+    // every pending default in the same pass so the draft is valid again.
+    const mentionsPending = pending.some(([field]) => text.includes(field));
+    const unresolvedDefault = /missing and no room\/default provides it/i.test(text);
+    if (!mentionsPending && !unresolvedDefault) {
+      return;
     }
+    for (const [field, previous] of pending) {
+      defaults[field] = previous;
+      delete edit.pendingDefaultReverts[field];
+    }
+  }
+
+  _markWindowDraftEdited(edit) {
+    if (edit) {
+      edit.layerMeta = null;
+    }
+    this._editSeq += 1;
+  }
+
+  _markSettingsDraftEdited(edit) {
+    if (edit) {
+      edit.layerMeta = null;
+    }
+    this._settingsSeq += 1;
+  }
+
+  _sameWindowPayload(edit, payload) {
+    if (!edit || this._editing !== edit) {
+      return false;
+    }
+    return JSON.stringify(this._draftPayload()) === JSON.stringify(payload);
+  }
+
+  _sameSettingsPayload(edit, payload) {
+    if (!edit || this._settingsEdit !== edit) {
+      return false;
+    }
+    const current = clonePlain(edit.draftConfig) ?? {};
+    delete current.revision;
+    return JSON.stringify(current) === JSON.stringify(payload);
   }
 
   _selectedRoom(edit) {
@@ -741,6 +783,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       defaults.indoor_entity_id = trimmed;
     }
     edit.draftConfig.defaults = defaults;
+    this._markSettingsDraftEdited(edit);
     const hadError = !!edit.error;
     edit.error = null;
     if (!hadEdit || hadError) {
@@ -779,6 +822,7 @@ class SolarWindowSystemPanel extends HTMLElement {
         delete defaults[field];
       }
       edit.draftConfig.defaults = defaults;
+      this._markSettingsDraftEdited(edit);
       const hadError = !!edit.error;
       edit.error = null;
       if (!hadEdit || hadError) {
@@ -796,6 +840,7 @@ class SolarWindowSystemPanel extends HTMLElement {
     delete edit.pendingDefaultReverts[field];
     defaults[field] = numeric;
     edit.draftConfig.defaults = defaults;
+    this._markSettingsDraftEdited(edit);
     const hadError = !!edit.error;
     edit.error = null;
     if (!hadEdit || hadError) {
@@ -827,6 +872,7 @@ class SolarWindowSystemPanel extends HTMLElement {
     } else {
       return;
     }
+    this._markSettingsDraftEdited(edit);
     const hadError = !!edit.error;
     edit.error = null;
     if (hadError) {
@@ -854,6 +900,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       if (room.overrides && typeof room.overrides === "object") {
         delete room.overrides[field];
       }
+      this._markSettingsDraftEdited(edit);
       const hadError = !!edit.error;
       edit.error = null;
       if (hadError) {
@@ -872,6 +919,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       room.overrides = {};
     }
     room.overrides[field] = numeric;
+    this._markSettingsDraftEdited(edit);
     const hadError = !!edit.error;
     edit.error = null;
     if (hadError) {
@@ -899,6 +947,7 @@ class SolarWindowSystemPanel extends HTMLElement {
     const raw = input.value.trim();
     if (raw === "") {
       delete draftWindow[field];
+      this._markWindowDraftEdited(edit);
       const hadError = !!edit.error;
       edit.error = null;
       if (hadError) {
@@ -914,6 +963,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       return;
     }
     draftWindow[field] = numeric;
+    this._markWindowDraftEdited(edit);
     const hadError = !!edit.error;
     edit.error = null;
     if (hadError) {
@@ -944,6 +994,7 @@ class SolarWindowSystemPanel extends HTMLElement {
     } else {
       draftConfig.indoor_entity_ids[edit.windowId] = trimmed;
     }
+    this._markWindowDraftEdited(edit);
     const hadError = !!edit.error;
     edit.error = null;
     if (hadError) {
@@ -972,7 +1023,11 @@ class SolarWindowSystemPanel extends HTMLElement {
     delete payload.revision;
     try {
       const saved = await this._api.saveDraft(this._entryId, payload);
-      if (seq !== this._settingsSeq || !this._settingsEdit) {
+      if (
+        seq !== this._settingsSeq ||
+        !this._settingsEdit ||
+        !this._sameSettingsPayload(edit, payload)
+      ) {
         return;
       }
       if (saved?.error) {
@@ -988,7 +1043,11 @@ class SolarWindowSystemPanel extends HTMLElement {
         edit.layerMeta = null;
       }
       const preview = await this._api.previewCurrent(this._entryId, payload);
-      if (seq !== this._settingsSeq || !this._settingsEdit) {
+      if (
+        seq !== this._settingsSeq ||
+        !this._settingsEdit ||
+        !this._sameSettingsPayload(edit, payload)
+      ) {
         return;
       }
       if (preview?.error) {
@@ -1006,7 +1065,11 @@ class SolarWindowSystemPanel extends HTMLElement {
       edit.error = null;
       this._render();
     } catch (err) {
-      if (seq === this._settingsSeq && this._settingsEdit) {
+      if (
+        seq === this._settingsSeq &&
+        this._settingsEdit &&
+        this._sameSettingsPayload(edit, payload)
+      ) {
         this._settingsEdit.error = err?.message ?? String(err);
         this._render();
       }
@@ -1052,6 +1115,10 @@ class SolarWindowSystemPanel extends HTMLElement {
       if (this._editing !== edit) {
         return true;
       }
+      if (!this._sameWindowPayload(edit, payload)) {
+        edit.layerMeta = null;
+        return false;
+      }
       if (saved?.error) {
         edit.error = saved.message ?? saved.error;
         this._render();
@@ -1061,7 +1128,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       this._applyLayerMeta(edit, saved);
       return true;
     } catch (err) {
-      if (this._editing === edit) {
+      if (this._editing === edit && this._sameWindowPayload(edit, payload)) {
         edit.error = err?.message ?? String(err);
         this._render();
       }
@@ -1089,6 +1156,10 @@ class SolarWindowSystemPanel extends HTMLElement {
       if (this._settingsEdit !== edit) {
         return true;
       }
+      if (!this._sameSettingsPayload(edit, payload)) {
+        edit.layerMeta = null;
+        return false;
+      }
       if (saved?.error) {
         const message = saved.message ?? saved.error;
         this._revertUnresolvedDefaults(edit, message);
@@ -1101,7 +1172,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       this._applyLayerMeta(edit, saved);
       return true;
     } catch (err) {
-      if (this._settingsEdit === edit) {
+      if (this._settingsEdit === edit && this._sameSettingsPayload(edit, payload)) {
         edit.error = err?.message ?? String(err);
         this._render();
       }
@@ -1225,6 +1296,7 @@ class SolarWindowSystemPanel extends HTMLElement {
     edit.draftConfig.rooms.push(room);
     edit.selectedRoomId = id;
     edit.error = null;
+    this._markSettingsDraftEdited(edit);
     this._render();
     await this._refreshSettingsPreview();
   }
@@ -1260,10 +1332,13 @@ class SolarWindowSystemPanel extends HTMLElement {
         return;
       }
       if (result?.error || result?.applied !== true) {
-        edit.error = result?.message ?? result?.error ?? "Übernehmen fehlgeschlagen.";
+        const message = result?.message ?? result?.error ?? "Übernehmen fehlgeschlagen.";
+        this._revertUnresolvedDefaults(edit, message);
+        edit.error = message;
         this._render();
         return;
       }
+      edit.pendingDefaultReverts = {};
       edit.reloadRequired = result.reload_required === true;
       edit.conflictRevision = null;
       edit.error = null;
@@ -1280,7 +1355,9 @@ class SolarWindowSystemPanel extends HTMLElement {
       this._render();
     } catch (err) {
       if (this._settingsEdit) {
-        this._settingsEdit.error = err?.message ?? String(err);
+        const message = err?.message ?? String(err);
+        this._revertUnresolvedDefaults(this._settingsEdit, message);
+        this._settingsEdit.error = message;
         this._render();
       }
     }
@@ -1290,19 +1367,22 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (!this._api || !this._entryId) {
       return;
     }
-    try {
-      await this._api.discardDraft(this._entryId);
-    } catch {
-      // Closing the editor restores the active view either way.
-    }
-    this._settingsEdit = null;
-    this._highlightField = null;
-    this._focusField = null;
+    // Close the editor and cancel its pending save BEFORE awaiting the
+    // discard response, so a debounced save or in-flight preview can
+    // never recreate a draft after discard_draft ran on the backend.
     if (this._settingsDebounceTimer !== null) {
       clearTimeout(this._settingsDebounceTimer);
       this._settingsDebounceTimer = null;
     }
     this._settingsSeq += 1;
+    this._settingsEdit = null;
+    this._highlightField = null;
+    this._focusField = null;
+    try {
+      await this._api.discardDraft(this._entryId);
+    } catch {
+      // Closing the editor restores the active view either way.
+    }
     await this._loadConfig(this._entryId);
     if (this._state) {
       this._render();
@@ -1357,7 +1437,11 @@ class SolarWindowSystemPanel extends HTMLElement {
     const payload = this._draftPayload();
     try {
       const saved = await this._api.saveDraft(this._entryId, payload);
-      if (seq !== this._editSeq || !this._editing) {
+      if (
+        seq !== this._editSeq ||
+        !this._editing ||
+        !this._sameWindowPayload(edit, payload)
+      ) {
         return;
       }
       if (saved?.error) {
@@ -1370,7 +1454,11 @@ class SolarWindowSystemPanel extends HTMLElement {
         edit.layerMeta = null;
       }
       const preview = await this._api.previewCurrent(this._entryId, payload);
-      if (seq !== this._editSeq || !this._editing) {
+      if (
+        seq !== this._editSeq ||
+        !this._editing ||
+        !this._sameWindowPayload(edit, payload)
+      ) {
         return;
       }
       if (preview?.error) {
@@ -1389,7 +1477,11 @@ class SolarWindowSystemPanel extends HTMLElement {
         source: "recorder",
         config_source: "draft",
       });
-      if (seq !== this._editSeq || !this._editing) {
+      if (
+        seq !== this._editSeq ||
+        !this._editing ||
+        !this._sameWindowPayload(edit, payload)
+      ) {
         return;
       }
       if (chart?.error) {
@@ -1400,7 +1492,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       }
       this._render();
     } catch (err) {
-      if (seq === this._editSeq && this._editing) {
+      if (seq === this._editSeq && this._editing && this._sameWindowPayload(edit, payload)) {
         this._editing.error = err?.message ?? String(err);
         this._render();
       }
@@ -1466,11 +1558,9 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (!this._api || !this._entryId) {
       return;
     }
-    try {
-      await this._api.discardDraft(this._entryId);
-    } catch {
-      // Closing the editor restores the active view either way.
-    }
+    // Close the editor and cancel its pending save BEFORE awaiting the
+    // discard response, so a debounced save or in-flight preview can
+    // never recreate a draft after discard_draft ran on the backend.
     if (this._debounceTimer !== null) {
       clearTimeout(this._debounceTimer);
       this._debounceTimer = null;
@@ -1479,6 +1569,11 @@ class SolarWindowSystemPanel extends HTMLElement {
     this._editing = null;
     this._highlightField = null;
     this._focusField = null;
+    try {
+      await this._api.discardDraft(this._entryId);
+    } catch {
+      // Closing the editor restores the active view either way.
+    }
     await this._loadConfig(this._entryId);
     if (this._state) {
       this._render();
@@ -1579,6 +1674,7 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (!drafts.some((w) => w.window_id === edit.windowId) && drafts.length > 0) {
       edit.windowId = drafts[0].window_id;
     }
+    edit.layerMeta = null;
     edit.notice =
       "Import in den Entwurf übernommen – prüfen und dann „Übernehmen“ klicken. " +
       "Es erfolgt kein automatisches Übernehmen.";

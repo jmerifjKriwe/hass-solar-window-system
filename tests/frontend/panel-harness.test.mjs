@@ -273,6 +273,14 @@ async function createHarness(options = {}) {
         return Promise.resolve({ applied: true, revision, reload_required: false });
       }
       case "solar_window_system/discard_draft":
+        if (typeof options.discardDraft === "function") {
+          const result = options.discardDraft(msg, {
+            clearDraft: () => {
+              draft = null;
+            },
+          });
+          return Promise.resolve(result).then((value) => value ?? { discarded: true });
+        }
         draft = null;
         return Promise.resolve({ discarded: true });
       case "solar_window_system/reload_integration":
@@ -314,6 +322,23 @@ function fakeInput(attrName, attrValue, value) {
     value,
     getAttribute: (name) => (name === attrName ? attrValue : null),
   };
+}
+
+function layeredRowHtml(html, field) {
+  const marker = `data-window-override="${field}"`;
+  const markerIndex = html.indexOf(marker);
+  assert.ok(markerIndex >= 0, `missing override input for ${field}`);
+  const rowStart = html.lastIndexOf('<div class="layered-row">', markerIndex);
+  const rowEnd = html.indexOf('<div class="layered-row">', markerIndex);
+  return html.slice(rowStart, rowEnd === -1 ? undefined : rowEnd);
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
 }
 
 describe("panel backend metadata and fallback", () => {
@@ -529,6 +554,330 @@ describe("panel safe editor switches and timers", () => {
       assert.equal(settingsHarness.savedDrafts.length, savesBeforeApply);
     } finally {
       cleanup(settingsHarness.panel);
+    }
+  });
+});
+
+describe("panel discard clears pending debounce before awaiting backend", () => {
+  test("window editor discard cancels its pending save during the await", async () => {
+    let releaseDiscard = null;
+    const heldDiscard = new Promise((resolve) => {
+      releaseDiscard = resolve;
+    });
+    let discardCalls = 0;
+    const h = await createHarness({
+      discardDraft: (msg, ctx) => {
+        discardCalls += 1;
+        ctx.clearDraft();
+        return heldDiscard;
+      },
+    });
+    try {
+      await h.panel._openEditor("w1");
+      h.panel._onWindowOverrideInput(
+        fakeInput("data-window-override", "temp_innen_c", "29"),
+      );
+      assert.notEqual(h.panel._debounceTimer, null);
+      const savesBeforeDiscard = h.savedDrafts.length;
+      const discardPromise = h.panel._discardDraft();
+      assert.equal(h.panel._editing, null);
+      assert.equal(h.panel._debounceTimer, null);
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      assert.equal(h.savedDrafts.length, savesBeforeDiscard);
+      releaseDiscard({ discarded: true });
+      await discardPromise;
+      assert.equal(discardCalls, 1);
+      assert.equal(h.panel._editing, null);
+      assert.equal(h.savedDrafts.length, savesBeforeDiscard);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("settings editor discard cancels its pending save during the await", async () => {
+    let releaseDiscard = null;
+    const heldDiscard = new Promise((resolve) => {
+      releaseDiscard = resolve;
+    });
+    let discardCalls = 0;
+    const h = await createHarness({
+      discardDraft: (msg, ctx) => {
+        discardCalls += 1;
+        ctx.clearDraft();
+        return heldDiscard;
+      },
+    });
+    try {
+      await h.panel._openRoomEditor("wohnzimmer");
+      h.panel._onRoomOverrideInput(
+        fakeInput("data-room-override", "temp_innen_b", "24"),
+      );
+      assert.notEqual(h.panel._settingsDebounceTimer, null);
+      const savesBeforeDiscard = h.savedDrafts.length;
+      const discardPromise = h.panel._discardSettingsDraft();
+      assert.equal(h.panel._settingsEdit, null);
+      assert.equal(h.panel._settingsDebounceTimer, null);
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      assert.equal(h.savedDrafts.length, savesBeforeDiscard);
+      releaseDiscard({ discarded: true });
+      await discardPromise;
+      assert.equal(discardCalls, 1);
+      assert.equal(h.panel._settingsEdit, null);
+      assert.equal(h.savedDrafts.length, savesBeforeDiscard);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+});
+
+describe("panel apply reverts unresolved default deletions", () => {
+  function applyWithUnresolvedDefaults(fields) {
+    return (msg) => {
+      const draft = msg.draft ?? {};
+      const defaults = draft.defaults ?? {};
+      const missing = fields.find(
+        (field) => !Object.prototype.hasOwnProperty.call(defaults, field),
+      );
+      if (missing) {
+        return {
+          applied: false,
+          error: "invalid_config",
+          message: `windows[0].${missing}: missing and no room/default provides it (window_id 'w1')`,
+          current_revision: 7,
+        };
+      }
+      return { applied: true, revision: 8, reload_required: false };
+    };
+  }
+
+  test("single cleared default is restored when Apply rejects the draft", async () => {
+    const h = await createHarness({
+      applyDraft: applyWithUnresolvedDefaults(["temp_aussen_a"]),
+    });
+    try {
+      await h.panel._openSettingsEditor();
+      await h.panel._onDefaultInputValue("temp_aussen_a", "");
+      assert.notEqual(h.panel._settingsDebounceTimer, null);
+      await h.panel._applySettingsDraft();
+      const edit = h.panel._settingsEdit;
+      assert.ok(edit);
+      assert.match(edit.error, /temp_aussen_a/);
+      assert.equal(edit.draftConfig.defaults.temp_aussen_a, 30);
+      assert.deepEqual(edit.pendingDefaultReverts, {});
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-default-field="temp_aussen_a"[^>]*value="30"/);
+      await h.panel._applySettingsDraft();
+      assert.equal(h.panel._settingsEdit, null);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("multiple cleared defaults are all restored from one backend error", async () => {
+    const h = await createHarness({
+      applyDraft: applyWithUnresolvedDefaults(["temp_aussen_a", "temp_aussen_b"]),
+    });
+    try {
+      await h.panel._openSettingsEditor();
+      await h.panel._onDefaultInputValue("temp_aussen_a", "");
+      await h.panel._onDefaultInputValue("temp_aussen_b", "");
+      await h.panel._applySettingsDraft();
+      const edit = h.panel._settingsEdit;
+      assert.ok(edit);
+      assert.match(edit.error, /temp_aussen_a/);
+      assert.equal(edit.draftConfig.defaults.temp_aussen_a, 30);
+      assert.equal(edit.draftConfig.defaults.temp_aussen_b, 35);
+      assert.deepEqual(edit.pendingDefaultReverts, {});
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-default-field="temp_aussen_a"[^>]*value="30"/);
+      assert.match(html, /data-default-field="temp_aussen_b"[^>]*value="35"/);
+      await h.panel._applySettingsDraft();
+      assert.equal(h.panel._settingsEdit, null);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+});
+
+describe("panel local draft edits invalidate stale layer metadata", () => {
+  test("typed window override and focus re-render keep the value and fresh origin", async () => {
+    let holdSave = false;
+    let heldPayload = null;
+    let heldResolve = null;
+    const h = await createHarness({
+      saveDraft: (payload, ctx) => {
+        if (holdSave) {
+          holdSave = false;
+          heldPayload = structuredClone(payload);
+          return new Promise((resolve) => {
+            heldResolve = () => resolve(ctx.acceptDraft(payload));
+          });
+        }
+        return ctx.acceptDraft(payload);
+      },
+    });
+    try {
+      await h.panel._openEditor("w2");
+      holdSave = true;
+      h.panel._onWindowOverrideInput(
+        fakeInput("data-window-override", "temp_innen_c", "29"),
+      );
+      h.panel._onFocusIn({
+        target: {
+          closest: (selector) =>
+            selector === "input[data-window-override]"
+              ? fakeInput("data-window-override", "temp_aussen_a", "")
+              : null,
+        },
+      });
+      let row = layeredRowHtml(h.panel.shadowRoot.innerHTML, "temp_innen_c");
+      assert.match(row, /value="29"/);
+      assert.match(row, /Effektiv: 29/);
+      assert.match(row, /origin-window/);
+      assert.doesNotMatch(row, /origin-default|Effektiv: 26/);
+
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      assert.ok(heldPayload, "debounced save was issued");
+      assert.equal(
+        heldPayload.windows.find((win) => win.window_id === "w2").temp_innen_c,
+        29,
+      );
+      h.panel._onWindowOverrideInput(
+        fakeInput("data-window-override", "temp_innen_c", ""),
+      );
+      heldResolve();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      h.panel._onFocusIn({
+        target: {
+          closest: (selector) =>
+            selector === "input[data-window-override]"
+              ? fakeInput("data-window-override", "temp_aussen_b", "")
+              : null,
+        },
+      });
+      row = layeredRowHtml(h.panel.shadowRoot.innerHTML, "temp_innen_c");
+      assert.match(row, /Effektiv: 26/);
+      assert.match(row, /origin-default/);
+      assert.doesNotMatch(row, /origin-window/);
+      assert.doesNotMatch(row, /Effektiv: –/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("local indoor override clears stale backend indoor metadata", async () => {
+    const h = await createHarness();
+    try {
+      await h.panel._openEditor("w1");
+      h.panel._onWindowIndoorInput("sensor.window_w1");
+      h.panel._onFocusIn({
+        target: {
+          closest: (selector) =>
+            selector === "input[data-window-override]"
+              ? fakeInput("data-window-override", "temp_aussen_a", "")
+              : null,
+        },
+      });
+      const html = h.panel.shadowRoot.innerHTML;
+      const effectiveStart = html.indexOf('class="level-row level-effective"');
+      assert.ok(effectiveStart >= 0);
+      const effectiveRow = html.slice(effectiveStart, effectiveStart + 400);
+      assert.match(effectiveRow, /sensor\.window_w1/);
+      assert.match(effectiveRow, /origin-window/);
+      assert.doesNotMatch(effectiveRow, /origin-room/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+});
+
+describe("panel room and global indoor editing", () => {
+  test("_addRoom appends a selectable room draft and saves it", async () => {
+    const h = await createHarness();
+    try {
+      await h.panel._openSettingsEditor();
+      await h.panel._addRoom();
+      const edit = h.panel._settingsEdit;
+      assert.ok(edit);
+      assert.equal(edit.selectedRoomId, "raum-1");
+      const room = edit.draftConfig.rooms.find((entry) => entry.id === "raum-1");
+      assert.deepEqual(room, {
+        id: "raum-1",
+        name: "Neuer Raum",
+        indoor_entity_id: null,
+        overrides: {},
+      });
+      assert.match(h.panel.shadowRoot.innerHTML, /Raum bearbeiten: Neuer Raum/);
+      const saved = h.savedDrafts.at(-1);
+      assert.ok(saved.rooms.some((entry) => entry.id === "raum-1"));
+      await h.panel._addRoom();
+      assert.equal(h.panel._settingsEdit.selectedRoomId, "raum-2");
+      assert.ok(
+        h.panel._settingsEdit.draftConfig.rooms.some((entry) => entry.id === "raum-2"),
+      );
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("_onRoomFieldInput edits name and indoor binding and rejects an empty name", async () => {
+    const h = await createHarness();
+    try {
+      await h.panel._openRoomEditor("wohnzimmer");
+      const edit = h.panel._settingsEdit;
+      h.panel._onRoomFieldInput("name", "Wohnen");
+      h.panel._onRoomFieldInput("indoor", "sensor.wohnzimmer_neu");
+      let room = edit.draftConfig.rooms.find((entry) => entry.id === "wohnzimmer");
+      assert.equal(room.name, "Wohnen");
+      assert.equal(room.indoor_entity_id, "sensor.wohnzimmer_neu");
+      h.panel._onRoomFieldInput("indoor", "  ");
+      assert.equal(room.indoor_entity_id, null);
+      h.panel._onRoomFieldInput("name", "Wohnzimmer");
+      const flushed = await h.panel._flushSettingsEditor();
+      assert.equal(flushed, true);
+      const saved = h.savedDrafts.at(-1);
+      const savedRoom = saved.rooms.find((entry) => entry.id === "wohnzimmer");
+      assert.equal(savedRoom.name, "Wohnzimmer");
+      assert.equal(savedRoom.indoor_entity_id, null);
+      h.panel._onRoomFieldInput("name", "   ");
+      room = edit.draftConfig.rooms.find((entry) => entry.id === "wohnzimmer");
+      assert.equal(room.name, "Wohnzimmer");
+      assert.match(edit.error, /Name/);
+      assert.match(h.panel.shadowRoot.innerHTML, /Ungültiger Wert für „Name“/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("_onGlobalIndoorInput edits and clears the global indoor default", async () => {
+    const h = await createHarness();
+    try {
+      await h.panel._openSettingsEditor();
+      const edit = h.panel._settingsEdit;
+      await h.panel._onGlobalIndoorInput("sensor.indoor_neu");
+      assert.equal(edit.draftConfig.defaults.indoor_entity_id, "sensor.indoor_neu");
+      let flushed = await h.panel._flushSettingsEditor();
+      assert.equal(flushed, true);
+      assert.equal(h.savedDrafts.at(-1).defaults.indoor_entity_id, "sensor.indoor_neu");
+      await h.panel._onGlobalIndoorInput("   ");
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(
+          edit.draftConfig.defaults,
+          "indoor_entity_id",
+        ),
+        false,
+      );
+      flushed = await h.panel._flushSettingsEditor();
+      assert.equal(flushed, true);
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(
+          h.savedDrafts.at(-1).defaults,
+          "indoor_entity_id",
+        ),
+        false,
+      );
+    } finally {
+      cleanup(h.panel);
     }
   });
 });

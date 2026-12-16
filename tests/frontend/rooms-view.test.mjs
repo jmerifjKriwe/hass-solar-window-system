@@ -65,6 +65,45 @@ describe("buildRoomRows", () => {
     assert.equal(result.unassignedWindowCount, 2);
   });
 
+  test("reads windows from the nested config and room metadata of a full get_config response", () => {
+    const rooms = [
+      {
+        id: "wohnzimmer",
+        name: "Wohnzimmer",
+        indoor_entity_id: "sensor.temperaturwohnzimmer_temperature",
+        overrides: { schwelle_poa_an: 320, temp_innen_b: 25 },
+      },
+      { id: "kueche", name: "Küche", indoor_entity_id: null, overrides: { temp_innen_a: 23 } },
+    ];
+    const response = {
+      entry_id: "entry",
+      revision: 3,
+      config: {
+        rooms: structuredClone(rooms),
+        windows: [
+          { window_id: "w1", room_id: "wohnzimmer" },
+          { window_id: "w2", room_id: "kueche" },
+          { window_id: "w3" },
+        ],
+      },
+      defaults: DEFAULTS,
+      rooms,
+      origins: {},
+      effective_indoor: {},
+      indoor_origins: {},
+      draft: null,
+    };
+    const result = buildRoomRows(response);
+    assert.deepEqual(
+      result.rooms.map((room) => [room.id, room.windowCount, room.overrideCount]),
+      [
+        ["kueche", 1, 1],
+        ["wohnzimmer", 1, 2],
+      ],
+    );
+    assert.equal(result.unassignedWindowCount, 1);
+  });
+
   test("robust against missing/empty rooms and unknown refs", () => {
     assert.deepEqual(buildRoomRows(null), { rooms: [], unassignedWindowCount: 0 });
     assert.deepEqual(buildRoomRows({}), { rooms: [], unassignedWindowCount: 0 });
