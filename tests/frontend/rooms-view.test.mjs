@@ -820,6 +820,25 @@ describe("deriveRoomsFromWindows", () => {
     assert.deepEqual(result.warnings, []);
   });
 
+  test("separatorless windows keep their existing room assignment", () => {
+    const windows = [
+      { window_id: "w1", name: "Terrasse", room_id: "wohnzimmer" },
+      { window_id: "w2", name: "EG WZ - Süd" },
+    ];
+    const result = deriveRoomsFromWindows(windows, []);
+    assert.equal(result.windows[0].room_id, "wohnzimmer");
+    assert.equal(result.windows[1].room_id, "eg_wz");
+  });
+
+  test("unusable prefix warns and leaves the window unchanged", () => {
+    const windows = [{ window_id: "w1", name: "!!! - Ost", room_id: "alt" }];
+    const result = deriveRoomsFromWindows(windows, []);
+    assert.deepEqual(result.rooms, []);
+    assert.equal(result.windows[0].room_id, "alt");
+    assert.equal(result.warnings.length, 1);
+    assert.match(result.warnings[0], /Raum-ID/);
+  });
+
   test("reuses existing rooms matched by id without duplicating or mutating them", () => {
     const existing = [
       {

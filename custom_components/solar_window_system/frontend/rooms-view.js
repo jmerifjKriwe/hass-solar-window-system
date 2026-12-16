@@ -280,6 +280,9 @@ export function buildBindingRows(entityIds, defaults, statesLookup, nowMs = Date
       label: catalog?.label ?? key,
       entityId,
       attribute,
+      hasAttribute: supportsAttribute,
+      attributePlaceholder: catalog?.attribute ?? "",
+      optional: catalog?.optional === true,
       sourceHint: catalog?.sourceHint ?? "",
       status: "unknown",
       stateText: "",
@@ -1069,8 +1072,10 @@ export function slugifyRoomName(value) {
  * Existing rooms matched by id are reused (including their name and
  * bindings) and are never duplicated. Duplicate prefixes share one room;
  * distinct prefixes that slug to the same new id reuse that room and
- * emit a warning. Windows without " - " (or with an empty/unusable
- * prefix) stay roomless. New rooms are appended after existing rooms in
+ * emit a warning. Windows without " - " (or with an empty prefix) keep
+ * their existing room_id untouched; an unusable prefix (slug empty)
+ * leaves the window unchanged with a warning. New rooms are appended
+ * after existing rooms in
  * first-seen order and carry indoor_entity_id: null, overrides: {}.
  * Returns { rooms, windows, warnings }.
  */
@@ -1079,7 +1084,7 @@ export function deriveRoomsFromWindows(windows, existingRooms) {
   const existingList = Array.isArray(existingRooms)
     ? clonePlainData(existingRooms)
     : [];
-  const rooms = existingList.map((room) => (isPlainObject(room) ? room : room));
+  const rooms = existingList.map((room) => room);
   const byId = new Map();
   for (const room of rooms) {
     if (isPlainObject(room) && isNonEmptyString(room.id) && !byId.has(room.id)) {
@@ -1089,7 +1094,7 @@ export function deriveRoomsFromWindows(windows, existingRooms) {
   const createdPrefixById = new Map();
   const warnings = [];
   const derivedWindows = windowsList.map((rawWindow) => {
-    const win = isPlainObject(rawWindow) ? rawWindow : rawWindow;
+    const win = rawWindow;
     if (!isPlainObject(win)) {
       return win;
     }

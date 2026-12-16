@@ -112,6 +112,18 @@ function loadDeps() {
   return depsPromise;
 }
 
+function escapeHtmlFallback(value) {
+  if (value === null || value === undefined) {
+    return "";
+  }
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
 function clonePlain(value) {
   return value === null || value === undefined
     ? value
@@ -300,6 +312,14 @@ class SolarWindowSystemPanel extends HTMLElement {
         const result = await this._api.getConfig(entryId);
         if (result && !result.error) {
           this._configData = result;
+          if (
+            (result.draft === null || result.draft === undefined) &&
+            this._simulation?.configSource === "draft"
+          ) {
+            // No draft anymore: a stale "Entwurf" select would run against
+            // nothing (the backend rejects it), so fall back to active.
+            this._simulation.configSource = "active";
+          }
           this._configRevision =
             typeof result.revision === "number" ? result.revision : null;
           const names = {};
@@ -1314,6 +1334,9 @@ class SolarWindowSystemPanel extends HTMLElement {
       this._render();
       return;
     }
+    if (edit.removeInFlight) {
+      return;
+    }
     if (!this._api || !this._entryId) {
       return;
     }
@@ -1331,6 +1354,7 @@ class SolarWindowSystemPanel extends HTMLElement {
     }
     const payload = clonePlain(result.draft) ?? {};
     delete payload.revision;
+    edit.removeInFlight = true;
     try {
       const saved = await this._api.saveDraft(this._entryId, payload);
       if (this._editing !== edit) {
@@ -1375,6 +1399,8 @@ class SolarWindowSystemPanel extends HTMLElement {
         edit.removeConfirm = false;
         this._render();
       }
+    } finally {
+      edit.removeInFlight = false;
     }
   }
 
@@ -1427,6 +1453,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       }
       if (preview?.error) {
         const message = preview.message ?? preview.error;
+        edit.preview = null;
         this._revertUnresolvedDefaults(edit, message);
         edit.error = message;
         this._render();
@@ -2052,6 +2079,7 @@ class SolarWindowSystemPanel extends HTMLElement {
         return;
       }
       if (preview?.error) {
+        edit.preview = null;
         edit.error = preview.message ?? preview.error;
         this._render();
         return;
@@ -2075,6 +2103,7 @@ class SolarWindowSystemPanel extends HTMLElement {
         return;
       }
       if (chart?.error) {
+        edit.dayChart = null;
         edit.error = chart.message ?? chart.error;
       } else {
         edit.dayChart = chart;
@@ -2352,7 +2381,7 @@ class SolarWindowSystemPanel extends HTMLElement {
     html +=
       `<label class="edit-field import-derive-option">` +
       `<span><input type="checkbox" data-import-derive-rooms${fi.deriveRooms !== false ? " checked" : ""}/> ` +
-      `Räume aus Fensternamen ableiten (Präfix vor „ - “; Fenster ohne Trenner bleiben ohne Raum)</span></label>`;
+      `Räume aus Fensternamen ableiten (Präfix vor „ - “; Fenster ohne Trenner behalten ihre Raum-Zuordnung)</span></label>`;
     html +=
       `<textarea class="import-text" data-import-first-text rows="6" placeholder='{"windows": [...], "indoor_entity_ids": {...}}'>${esc(fi.importText ?? "")}</textarea>`;
     html += `<div><button type="button" class="action-btn" data-first-import-apply>Import in Entwurf übernehmen</button>`;
@@ -2646,12 +2675,14 @@ class SolarWindowSystemPanel extends HTMLElement {
         source: "recorder",
       });
       if (chart?.error) {
+        delete this._dayCharts[windowId];
         this._dayChartErrors[windowId] = chart.message ?? chart.error;
       } else {
         this._dayCharts[windowId] = chart;
         delete this._dayChartErrors[windowId];
       }
     } catch (err) {
+      delete this._dayCharts[windowId];
       this._dayChartErrors[windowId] = err?.message ?? String(err);
     }
     if (this._state) {
@@ -2662,7 +2693,8 @@ class SolarWindowSystemPanel extends HTMLElement {
   // --- rendering ----------------------------------------------------
 
   _renderPlain(message, bannerClass) {
-    const esc = this._deps?.escapeHtml ?? ((v) => String(v ?? ""));
+    // Deps may have failed to load: never interpolate raw text then.
+    const esc = this._deps?.escapeHtml ?? escapeHtmlFallback;
     this.shadowRoot.innerHTML =
       `<style>${this._deps?.PANEL_CSS ?? ""}</style>` +
       `<div class="banner ${bannerClass}">${esc(message)}</div>`;
@@ -2948,7 +2980,6 @@ class SolarWindowSystemPanel extends HTMLElement {
       `(betroffene Modi bleiben ggf. UNKNOWN).</div>`;
     html += `<div class="binding-list">`;
     for (const row of bindingRows) {
-      const catalog = deps.SIGNAL_BINDINGS.find((entry) => entry.key === row.key);
       const chipText =
         row.status === "ok"
           ? `ok · ${row.stateText}${row.ageText ? ` · ${row.ageText}` : ""}`
@@ -2977,15 +3008,16 @@ class SolarWindowSystemPanel extends HTMLElement {
         `<label class="edit-field">Entity-ID` +
         `<input type="text" class="oc-input" data-binding-entity="${esc(row.key)}" ` +
         `placeholder="domain.entity" value="${esc(entityValue)}"/></label>`;
-      if (catalog?.attribute) {
+      if (row.hasAttribute) {
         html +=
           `<label class="edit-field">Attribut (optional)` +
           `<input type="text" class="oc-input" data-binding-attribute="${esc(row.key)}" ` +
-          `placeholder="${esc(catalog.attribute)}" value="${esc(attributeValue)}"/></label>`;
+          `placeholder="${esc(row.attributePlaceholder)}" value="${esc(attributeValue)}"/></label>`;
       }
       if (row.entityId === "" && entityValue === "") {
-        html +=
-          `<div class="binding-hint">Keine Bindung: Signal fehlt, betroffene Modi bleiben UNKNOWN.</div>`;
+        html += row.optional
+          ? `<div class="binding-hint">Optional: ohne Bindung wird das Signal nicht verwendet.</div>`
+          : `<div class="binding-hint">Keine Bindung: Signal fehlt, betroffene Modi bleiben UNKNOWN.</div>`;
       }
       html += `</div>`;
     }
@@ -3352,10 +3384,20 @@ class SolarWindowSystemPanel extends HTMLElement {
       html += `<h3>Konfigurationsgrafik (Entwurf)</h3>`;
       html += this._facadeHtml(edit.windowId, draftWindow, previewWindow?.load ?? null);
 
-      const shadingTrace = previewWindow?.rules?.shading;
-      if (shadingTrace) {
-        html += `<h3>Regelbild (Entwurf)</h3>`;
-        html += `<div class="diagram-wrap">${deps.renderRuleDiagram(deps.buildRuleDiagram(shadingTrace, draftWindow))}</div>`;
+      const previewRules =
+        previewWindow?.rules && typeof previewWindow.rules === "object"
+          ? previewWindow.rules
+          : {};
+      const previewKinds = Object.keys(previewRules).sort();
+      if (previewKinds.length > 0) {
+        html += `<h3>Regelbilder (Entwurf)</h3>`;
+        for (const kind of previewKinds) {
+          html +=
+            `<div class="preview-rule" data-preview-rule="${esc(kind)}">` +
+            `<div class="edit-hint">${esc(kind)}</div>` +
+            `<div class="diagram-wrap">${deps.renderRuleDiagram(deps.buildRuleDiagram(previewRules[kind], draftWindow))}</div>` +
+            `</div>`;
+        }
       }
 
       html += `<h3>Tagesverlauf (Entwurf)</h3>`;
@@ -3490,6 +3532,7 @@ class SolarWindowSystemPanel extends HTMLElement {
         return;
       }
       html += errorBanner;
+      html += this._simulationHtml(esc);
       this.shadowRoot.innerHTML = html;
       return;
     }
@@ -3525,6 +3568,7 @@ class SolarWindowSystemPanel extends HTMLElement {
         html += this._firstImportHtml(esc);
       }
       html += this._settingsHtml(esc);
+      html += this._simulationHtml(esc);
       if (this._editing) {
         html += this._editHtml(esc);
       }
@@ -3728,28 +3772,36 @@ class SolarWindowSystemPanel extends HTMLElement {
         return;
       }
       if (preFocus?.kind === "sim-manual") {
-        const textarea = this.shadowRoot.querySelector("textarea[data-sim-manual]");
-        if (textarea) {
-          textarea.focus();
-          try {
-            textarea.setSelectionRange(preFocus.selectionStart, preFocus.selectionEnd);
-          } catch {
-            // Selection restore is best-effort.
+        try {
+          const textarea = this.shadowRoot.querySelector("textarea[data-sim-manual]");
+          if (textarea) {
+            textarea.focus();
+            try {
+              textarea.setSelectionRange(preFocus.selectionStart, preFocus.selectionEnd);
+            } catch {
+              // Selection restore is best-effort.
+            }
           }
+        } finally {
+          this._focusField = null;
         }
         return;
       }
       if (preFocus?.kind === "sim-field") {
-        const el = this.shadowRoot.querySelector(
-          `[data-sim-field="${CSS.escape(preFocus.field)}"]`,
-        );
-        if (el) {
-          el.focus();
-          try {
-            el.setSelectionRange?.(el.value.length, el.value.length);
-          } catch {
-            // Selection restore is best-effort (guarded per ruling).
+        try {
+          const el = this.shadowRoot.querySelector(
+            `[data-sim-field="${CSS.escape(preFocus.field)}"]`,
+          );
+          if (el) {
+            el.focus();
+            try {
+              el.setSelectionRange?.(el.value.length, el.value.length);
+            } catch {
+              // Selection restore is best-effort (guarded per ruling).
+            }
           }
+        } finally {
+          this._focusField = null;
         }
         return;
       }

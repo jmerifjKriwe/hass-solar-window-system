@@ -238,6 +238,12 @@ async function createHarness(options = {}) {
       }
       case "solar_window_system/preview_current": {
         const payload = msg.draft ?? draft ?? config;
+        if (typeof options.previewCurrent === "function") {
+          const custom = options.previewCurrent(payload, msg);
+          if (custom !== undefined) {
+            return Promise.resolve(custom);
+          }
+        }
         const meta =
           typeof options.draftMeta === "function"
             ? options.draftMeta(payload)
@@ -256,6 +262,12 @@ async function createHarness(options = {}) {
         });
       }
       case "solar_window_system/get_day_chart":
+        if (typeof options.getDayChart === "function") {
+          const custom = options.getDayChart(msg);
+          if (custom !== undefined) {
+            return Promise.resolve(custom);
+          }
+        }
         return Promise.resolve({
           entry_id: "mock_entry",
           window_id: msg.window_id,
@@ -421,6 +433,19 @@ describe("panel backend metadata and fallback", () => {
     }
   });
 
+  test("plain rendering escapes even when deps failed to load", async () => {
+    const h = await createHarness();
+    try {
+      h.panel._deps = undefined;
+      h.panel._renderPlain('<img src=x onerror="alert(1)">', "banner-error");
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.ok(!html.includes("<img"));
+      assert.ok(html.includes("&lt;img"));
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
   test("tracks explicit draft/active editor state", async () => {
     const active = await createHarness();
     try {
@@ -435,6 +460,53 @@ describe("panel backend metadata and fallback", () => {
       assert.equal(draft.panel._editing.baseKind, "draft");
     } finally {
       cleanup(draft.panel);
+    }
+  });
+});
+
+describe("panel simulation section", () => {
+  test("renders in the empty-window branch and normalizes a stale draft select", async () => {
+    const config = baseConfig();
+    config.windows = [];
+    const h = await createHarness({ config });
+    try {
+      h.panel._simulation.configSource = "draft";
+      await h.panel._loadConfig("mock_entry");
+      h.panel._render();
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-sim-field="source"/);
+      assert.equal(h.panel._simulation.configSource, "active");
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("focus restore in sim branches clears _focusField", async () => {
+    const h = await createHarness();
+    try {
+      h.panel._focusField = "stale";
+      h.panel._restoreFocus({ kind: "sim-field", field: "source" });
+      assert.equal(h.panel._focusField, null);
+
+      h.panel._simulation.source = "manual";
+      h.panel._render();
+      h.panel._focusField = "stale";
+      h.panel._restoreFocus({ kind: "sim-manual", selectionStart: 1, selectionEnd: 2 });
+      assert.equal(h.panel._focusField, null);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("renders in the backend error branch", async () => {
+    const h = await createHarness({ state: { error: "boom", windows: undefined } });
+    try {
+      h.panel._render();
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /Fehler vom Backend/);
+      assert.match(html, /data-sim-field="source"/);
+    } finally {
+      cleanup(h.panel);
     }
   });
 });
@@ -584,6 +656,88 @@ describe("panel safe editor switches and timers", () => {
       assert.equal(settingsHarness.savedDrafts.length, savesBeforeApply);
     } finally {
       cleanup(settingsHarness.panel);
+    }
+  });
+});
+
+describe("panel preview rule diagrams", () => {
+  test("renders every backend rule trace, not only shading", async () => {
+    const h = await createHarness({
+      previewCurrent: () => ({
+        entry_id: "mock_entry",
+        taken_at: "2026-06-01T10:00:00+02:00",
+        result: {
+          taken_at: "2026-06-01T10:00:00+02:00",
+          windows: {
+            w1: {
+              load: null,
+              rules: {
+                shading: {
+                  decision: "on",
+                  raw_decision: "on",
+                  mode: 4,
+                  reason: "solar_direct",
+                  conditions: [],
+                },
+                close_window: {
+                  decision: "off",
+                  raw_decision: "off",
+                  mode: 0,
+                  reason: "none",
+                  conditions: [],
+                },
+              },
+              modes: [],
+            },
+          },
+        },
+      }),
+    });
+    try {
+      await h.panel._openEditor("w1");
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-preview-rule="shading"/);
+      assert.match(html, /data-preview-rule="close_window"/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+});
+
+describe("panel stale preview and chart clearing", () => {
+  test("clears stale preview and day chart after refresh errors", async () => {
+    let previewError = null;
+    let chartError = null;
+    const h = await createHarness({
+      previewCurrent: () => previewError ?? undefined,
+      getDayChart: () => chartError ?? undefined,
+    });
+    try {
+      await h.panel._openEditor("w1");
+      assert.ok(h.panel._editing.preview);
+      assert.ok(h.panel._editing.dayChart);
+
+      previewError = { error: "preview_failed", message: "Vorschau kaputt" };
+      await h.panel._refreshPreview();
+      assert.equal(h.panel._editing.preview, null);
+      assert.match(h.panel._editing.error, /Vorschau kaputt/);
+
+      previewError = null;
+      await h.panel._refreshPreview();
+      assert.ok(h.panel._editing.preview);
+      assert.ok(h.panel._editing.dayChart);
+
+      chartError = { error: "chart_failed", message: "Chart kaputt" };
+      await h.panel._refreshPreview();
+      assert.equal(h.panel._editing.dayChart, null);
+      assert.match(h.panel._editing.error, /Chart kaputt/);
+
+      delete h.panel._dayCharts.w1;
+      await h.panel._toggleDayChart("w1");
+      assert.equal(h.panel._dayCharts.w1, undefined);
+      assert.match(h.panel._dayChartErrors.w1, /Chart kaputt/);
+    } finally {
+      cleanup(h.panel);
     }
   });
 });
@@ -1213,6 +1367,40 @@ describe("panel remove window flow", () => {
     }
   });
 
+  test("ignores a second confirm while the remove save is in flight", async () => {
+    let heldResolve = null;
+    let holdNextSave = false;
+    const h = await createHarness({
+      saveDraft: (payload, ctx) => {
+        if (!holdNextSave) {
+          return ctx.acceptDraft(payload);
+        }
+        holdNextSave = false;
+        return new Promise((resolve) => {
+          heldResolve = () => resolve(ctx.acceptDraft(payload));
+        });
+      },
+    });
+    try {
+      await h.panel._openEditor("w2");
+      h.panel._onClick(clickTarget("data-remove-window", ""));
+      const savesBefore = h.savedDrafts.length;
+      holdNextSave = true;
+      const first = h.panel._confirmRemoveWindow();
+      for (let i = 0; i < 50 && heldResolve === null; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      assert.ok(heldResolve, "first remove save reached the transport");
+      await h.panel._confirmRemoveWindow();
+      assert.equal(h.savedDrafts.length, savesBefore + 1, "double click saves only once");
+      heldResolve();
+      await first;
+      assert.equal(h.panel._editing.removeInFlight, false);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
   test("warns for the last window and surfaces backend save errors", async () => {
     const config = baseConfig();
     config.windows = [config.windows[0]];
@@ -1493,7 +1681,9 @@ describe("panel signal entity bindings", () => {
       assert.match(html, /ok · 420 W\/m²/);
       assert.match(html, /ok · 18\.5 °C/);
       assert.match(html, /ok · 20\.4 °C/);
-      assert.match(html, /fehlt/);
+      assert.match(html, /data-binding-status="wind_kmh">fehlt/);
+      assert.match(html, /data-binding-status="dhi">fehlt/);
+      assert.match(html, /Optional: ohne Bindung wird das Signal nicht verwendet/);
       assert.match(html, /data-binding-attribute="forecast_2h"[^>]*value="in_2h"/);
       assert.doesNotMatch(html, /data-binding-attribute="ghi"/);
     } finally {
@@ -1554,7 +1744,8 @@ describe("panel signal entity bindings", () => {
       assert.equal(saved.entity_ids.ghi, "sensor.ghi");
       const html = h.panel.shadowRoot.innerHTML;
       assert.match(html, /data-binding-entity="temp_outdoor"[^>]*value=""/);
-      assert.match(html, /UNKNOWN/);
+      assert.match(html, /data-binding-status="temp_outdoor">unbekannt/);
+      assert.match(html, /Keine Bindung: Signal fehlt, betroffene Modi bleiben UNKNOWN\./);
     } finally {
       cleanup(h.panel);
     }

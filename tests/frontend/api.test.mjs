@@ -113,6 +113,61 @@ describe("polling", () => {
     }
   });
 
+  test("a response from a stopped poll is ignored", async () => {
+    const timers = installFakeInterval();
+    let resolveFirst;
+    const states = [];
+    const api = createApi(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    try {
+      api.startPolling("entry-1", (s) => states.push(s), { intervalMs: 10 });
+      await flushMicrotasks();
+      api.stopPolling();
+      resolveFirst({ revision: 1 });
+      await flushMicrotasks();
+      assert.deepEqual(states, []);
+    } finally {
+      api.stopPolling();
+      timers.restore();
+    }
+  });
+
+  test("an old in-flight response does not clear the restarted poll", async () => {
+    const timers = installFakeInterval();
+    const resolvers = [];
+    const states = [];
+    const api = createApi(
+      () =>
+        new Promise((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+    try {
+      api.startPolling("entry-1", (s) => states.push(s), { intervalMs: 10 });
+      await flushMicrotasks();
+      api.stopPolling();
+      api.startPolling("entry-1", (s) => states.push(s), { intervalMs: 10 });
+      await flushMicrotasks();
+      // Old fetch resolves first: ignored, and the new poll's in-flight
+      // flag must stay set (no second tick while its fetch is pending).
+      resolvers[0]({ revision: 1 });
+      await flushMicrotasks();
+      assert.deepEqual(states, []);
+      timers.tick();
+      assert.equal(resolvers.length, 2);
+      resolvers[1]({ revision: 2 });
+      await flushMicrotasks();
+      assert.deepEqual(states, [{ revision: 2 }]);
+    } finally {
+      api.stopPolling();
+      timers.restore();
+    }
+  });
+
   test("transport errors go to onError and polling continues", async () => {
     const timers = installFakeInterval();
     let calls = 0;

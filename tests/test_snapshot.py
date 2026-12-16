@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1136,3 +1137,33 @@ async def test_missing_or_unavailable_indoor_entity_resolves_missing(
     assert reading.quality is Quality.MISSING
     assert reading.value is None
     assert reading.source is Source.MEASURED
+
+
+ROOMS_VIEW_JS = (
+    Path(__file__).resolve().parent.parent
+    / "custom_components"
+    / "solar_window_system"
+    / "frontend"
+    / "rooms-view.js"
+)
+
+
+def test_frontend_signal_catalog_matches_backend_specs() -> None:
+    """The panel's SIGNAL_BINDINGS catalog must not drift from DEFAULT_SPECS."""
+    js = ROOMS_VIEW_JS.read_text(encoding="utf-8")
+    block = js.split("export const SIGNAL_BINDINGS = [", 1)[1].split("\n];", 1)[0]
+    entries: dict[str, dict[str, object]] = {}
+    for part in re.split(r'\n  \{\n    key: "', block)[1:]:
+        key = part.split('"', 1)[0]
+        body = part.split("  },", 1)[0]
+        source = re.search(r'sourceHint: "([^"]+)"', body)
+        assert source is not None, f"missing sourceHint for {key}"
+        entries[key] = {
+            "sourceHint": source.group(1),
+            "optional": "optional: true" in body,
+        }
+    expected = set(DEFAULT_SPECS) - {INDOOR_TEMP_TEMPLATE_KEY}
+    assert set(entries) == expected
+    for key, entry in entries.items():
+        assert entry["sourceHint"] == DEFAULT_SPECS[key].source.value.upper(), key
+        assert entry["optional"] == (key == KEY_DHI), key

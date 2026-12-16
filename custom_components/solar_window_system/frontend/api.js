@@ -106,6 +106,10 @@ export function createApi(transport) {
   }
   let pollTimer = null;
   let pollInFlight = false;
+  // Generation token: stopPolling/startPolling bumps it, so a response
+  // from an older (stopped or replaced) poll can never reach the new
+  // callbacks or clear the new poll's in-flight flag.
+  let pollGeneration = 0;
 
   function send(msg) {
     // Defer through a promise so a synchronously throwing transport
@@ -197,6 +201,7 @@ export function createApi(transport) {
    */
   function startPolling(entryId, onState, options = {}) {
     stopPolling();
+    const generation = pollGeneration;
     const intervalMs = options.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     const onError = options.onError;
     const tick = () => {
@@ -206,15 +211,19 @@ export function createApi(transport) {
       pollInFlight = true;
       getState(entryId)
         .then((state) => {
-          onState(state);
+          if (generation === pollGeneration) {
+            onState(state);
+          }
         })
         .catch((err) => {
-          if (typeof onError === "function") {
+          if (generation === pollGeneration && typeof onError === "function") {
             onError(err);
           }
         })
         .finally(() => {
-          pollInFlight = false;
+          if (generation === pollGeneration) {
+            pollInFlight = false;
+          }
         });
     };
     tick();
@@ -223,6 +232,7 @@ export function createApi(transport) {
   }
 
   function stopPolling() {
+    pollGeneration += 1;
     if (pollTimer !== null) {
       clearInterval(pollTimer);
       pollTimer = null;
