@@ -660,6 +660,27 @@ const fakeHass = {
         case "solar_window_system/cancel_simulation":
           backend.cancelledJobs.add(msg.job_id);
           return Promise.resolve({ cancelled: true });
+        case "solar_window_system/calibrate_thermal": {
+          const win = (backend.active.windows ?? []).find((w) => w.window_id === msg.window_id);
+          if (!win) {
+            return Promise.resolve({ error: "unknown_window", window_id: msg.window_id, feeds_rules: false });
+          }
+          const roomKey = win.room_id || msg.window_id;
+          const calibration = {
+            h_w_per_k: 82, c_kwh_per_k: 3.8, rmse_c: 0.42, valid: true, n_samples: 96,
+          };
+          backend.active.thermal = { ...(backend.active.thermal ?? {}), [roomKey]: calibration };
+          return Promise.resolve({
+            entry_id: "mock_entry",
+            window_id: msg.window_id,
+            room_key: roomKey,
+            ...calibration,
+            stored: true,
+            revision: backend.revision,
+            feeds_rules: false,
+            note: "O4: Die Kalibrierung ist kein Regeleingang und wird von keiner Regel gelesen.",
+          });
+        }
         default:
           console.error("[mock] unexpected message shape", msg);
           return Promise.resolve({ error: "unsupported_command" });

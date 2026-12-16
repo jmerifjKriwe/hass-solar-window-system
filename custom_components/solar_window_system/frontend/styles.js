@@ -641,4 +641,43 @@ export const PANEL_CSS = `
   border-radius: 6px;
   padding: 6px 8px;
 }
+
+.thermal-calibration {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--divider-color, #e0e0e0);
+  border-radius: 8px;
+  background: var(--secondary-background-color, #f5f5f5);
+}
+
+.thermal-o4-note {
+  font-weight: 600;
+  color: var(--primary-text-color, #212121);
+}
+
+.thermal-stored {
+  margin: 6px 0;
+  font-size: 0.9em;
+  color: var(--secondary-text-color, #757575);
+}
+
+.thermal-result {
+  margin-top: 8px;
+}
+
+.thermal-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--divider-color, #e0e0e0);
+  border-top-color: var(--primary-color, #03a9f4);
+  border-radius: 50%;
+  animation: thermal-spin 0.8s linear infinite;
+}
+
+@keyframes thermal-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
 `;

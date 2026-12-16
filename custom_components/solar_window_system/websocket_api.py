@@ -41,7 +41,7 @@ from homeassistant.util import dt as dt_util
 from .archive import load_archive_snapshots
 from .config import DEFAULT_NAME, ConfigError, ParsedConfig, entry_data, parse_entry_data
 from .const import DOMAIN
-from .engine.engine import Policy, StepResult, effective_thresholds, evaluate
+from .engine.engine import G_VALUE, Policy, StepResult, effective_thresholds, evaluate
 from .engine.model import (
     KEY_DHI,
     KEY_GHI,
@@ -65,9 +65,18 @@ from .engine.simulation import (
     smallest_debounce_delay,
 )
 from .engine.solar import sun_position
+from .engine.thermal import calibrate_thermal
 from .history import CancelledLoad, load_history_snapshots
 from .runtime import DecisionRuntime
 from .snapshot import DEFAULT_SPECS, INDOOR_TEMP_TEMPLATE_KEY
+from .thermal_calibration import (
+    DEFAULT_DAYS,
+    MAX_DAYS,
+    MIN_DAYS,
+    O4_NOTE,
+    THERMAL_STEP,
+    build_thermal_series,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1457,6 +1466,285 @@ async def handle_get_day_chart(
     connection.send_result(msg["id"], result)
 
 
+def _thermal_result_base(
+    entry_id: str, window_id: str, room_key: str | None, **extra: Any
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "entry_id": entry_id,
+        "window_id": window_id,
+        "room_key": room_key,
+        "feeds_rules": False,
+        "note": O4_NOTE,
+    }
+    payload.update(extra)
+    return payload
+
+
+@require_admin
+@websocket_command(
+    {
+        probatio.Required("type"): _cmd("calibrate_thermal"),
+        probatio.Required("entry_id"): str,
+        probatio.Required("window_id"): str,
+        probatio.Optional("days"): object,
+    }
+)
+@async_response
+async def handle_calibrate_thermal(
+    hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Calibrate the thermal model for one window from recorder history.
+
+    Reads the ACTIVE parsed config (never a draft): effective indoor entity
+    for the window, temp_outdoor binding and ghi binding from entry
+    entity_ids (tuple/attribute bindings are accepted and resolved by the
+    history loader). Loads up to `days` (default 14, range 1..30) of
+    recorder snapshots on a 15-minute grid through load_history_snapshots,
+    then builds the series and runs calibrate_thermal in the executor.
+
+    Series semantics: room/outdoor are measured °C; solar is
+    GHI * (g_value * effective glass area m²) in W as the solar_open_w heat
+    input calibrate_thermal expects (see thermal_calibration.py). Snapshots
+    missing any of the three readings are dropped, never interpolated.
+
+    A valid calibration is persisted in the config entry under
+    thermal[room_id or window_id] via the same async_update_entry path drafts
+    use, bumping the config revision once and updating live parsed metadata
+    synchronously (non-structural: no reload). An invalid calibration (too
+    few usable samples or RMSE above the limit) returns valid=false with the
+    engine defaults and does NOT overwrite an existing stored calibration.
+
+    O4: the stored calibration is never read by any rule, policy or
+    evaluate() call; every response carries feeds_rules=false and O4_NOTE.
+    Domain failures are result payloads (error keys), never exceptions:
+    unknown_window, invalid_days, no_indoor, no_outdoor, no_ghi,
+    recorder_unavailable, not_enough_data (plus persist_failed on write error).
+    """
+    entry_id = msg["entry_id"]
+    window_id = str(msg.get("window_id", ""))
+    store = _store(hass, entry_id)
+    if store is None:
+        connection.send_result(
+            msg["id"],
+            {
+                **{"error": "entry_not_found", "entry_id": entry_id},
+                "window_id": window_id,
+                "feeds_rules": False,
+                "note": O4_NOTE,
+            },
+        )
+        return
+
+    days_raw = msg.get("days", DEFAULT_DAYS)
+    if (
+        isinstance(days_raw, bool)
+        or not isinstance(days_raw, int)
+        or not MIN_DAYS <= days_raw <= MAX_DAYS
+    ):
+        connection.send_result(
+            msg["id"],
+            {
+                "error": "invalid_days",
+                "message": f"days must be an integer in {MIN_DAYS}..{MAX_DAYS}",
+                "window_id": window_id,
+                "feeds_rules": False,
+                "note": O4_NOTE,
+            },
+        )
+        return
+    days = days_raw
+
+    runtime: DecisionRuntime = store["runtime"]
+    parsed = _current_parsed(store)
+    window = next(
+        (w for w in parsed.engine_config.windows if w.window_id == window_id),
+        None,
+    )
+    if window is None:
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(entry_id, window_id, None, error="unknown_window"),
+        )
+        return
+
+    room_key = parsed.window_room_ids.get(window_id) or window_id
+    if not parsed.effective_indoor.get(window_id):
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(entry_id, window_id, room_key, error="no_indoor"),
+        )
+        return
+    entity_ids = parsed.snapshot_config.entity_ids
+    if KEY_TEMP_OUTDOOR not in entity_ids:
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(entry_id, window_id, room_key, error="no_outdoor"),
+        )
+        return
+    if KEY_GHI not in entity_ids:
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(entry_id, window_id, room_key, error="no_ghi"),
+        )
+        return
+
+    end = dt_util.utcnow().replace(second=0, microsecond=0)
+    start = end - timedelta(days=days)
+    try:
+        load = await load_history_snapshots(
+            hass,
+            parsed.snapshot_config,
+            start,
+            end,
+            step=THERMAL_STEP,
+        )
+    except CancelledLoad:
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id,
+                window_id,
+                room_key,
+                error="recorder_unavailable",
+                message="history load was cancelled",
+            ),
+        )
+        return
+    except Exception as err:  # noqa: BLE001 - recorder failures are result payloads
+        _LOGGER.warning(
+            "Solar Window thermal calibration history load failed for %s/%s: %s",
+            entry_id,
+            window_id,
+            err,
+        )
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id,
+                window_id,
+                room_key,
+                error="recorder_unavailable",
+                message=str(err),
+            ),
+        )
+        return
+
+    solar_gain = G_VALUE * window.geometry.effective_area_m2
+
+    def _calibrate_job() -> tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...], Any]:
+        room, outdoor, solar = build_thermal_series(
+            load.snapshots,
+            window_id,
+            solar_gain_factor_w_per_wm2=solar_gain,
+        )
+        if not room:
+            return room, outdoor, solar, None
+        calibration = calibrate_thermal(
+            room,
+            outdoor,
+            solar,
+            step_seconds=int(THERMAL_STEP.total_seconds()),
+        )
+        return room, outdoor, solar, calibration
+
+    try:
+        room, _outdoor, _solar, calibration = await hass.async_add_executor_job(_calibrate_job)
+    except Exception as err:  # noqa: BLE001 - computation failures are result payloads
+        _LOGGER.exception("Solar Window thermal calibration failed for %s/%s", entry_id, window_id)
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id,
+                window_id,
+                room_key,
+                error="not_enough_data",
+                message=str(err),
+            ),
+        )
+        return
+
+    if not room or calibration is None:
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id,
+                window_id,
+                room_key,
+                error="not_enough_data",
+                message="no complete indoor/outdoor/GHI samples in the period",
+            ),
+        )
+        return
+
+    cal_payload = calibration.to_dict()
+    if not calibration.valid:
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id,
+                window_id,
+                room_key,
+                **cal_payload,
+                stored=False,
+                revision=runtime.config_revision,
+            ),
+        )
+        return
+
+    entry_obj = hass.config_entries.async_get_entry(entry_id)
+    if entry_obj is None:
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(entry_id, window_id, room_key, error="entry_not_found"),
+        )
+        return
+
+    new_thermal = dict(parsed.thermal)
+    new_thermal[room_key] = calibration
+    new_revision = runtime.config_revision + 1
+    new_parsed = _dc_replace(parsed, thermal=new_thermal, revision=new_revision)
+    new_data = entry_data(new_parsed.name, new_parsed)
+    try:
+        hass.config_entries.async_update_entry(entry_obj, data=new_data)
+    except Exception as err:  # noqa: BLE001 - live state untouched, report failure
+        _LOGGER.warning(
+            "Solar Window thermal calibration could not persist entry %s: %s",
+            entry_id,
+            err,
+        )
+        connection.send_result(
+            msg["id"],
+            _thermal_result_base(
+                entry_id,
+                window_id,
+                room_key,
+                **cal_payload,
+                stored=False,
+                error="persist_failed",
+                message=str(err),
+                revision=runtime.config_revision,
+            ),
+        )
+        return
+
+    # Synchronous metadata revision bump: no await between persistence and
+    # this block, so the update listener sees equal revisions and ignores our
+    # own write (non-structural, no reload).
+    runtime.config_revision = new_revision
+    store["parsed"] = new_parsed
+    connection.send_result(
+        msg["id"],
+        _thermal_result_base(
+            entry_id,
+            window_id,
+            room_key,
+            **cal_payload,
+            stored=True,
+            revision=new_revision,
+        ),
+    )
+
+
 _HANDLERS = (
     handle_get_state,
     handle_get_config,
@@ -1468,6 +1756,7 @@ _HANDLERS = (
     handle_cancel_simulation,
     handle_reload_integration,
     handle_get_day_chart,
+    handle_calibrate_thermal,
 )
 
 

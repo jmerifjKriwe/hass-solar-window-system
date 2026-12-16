@@ -467,6 +467,10 @@ class SolarWindowSystemPanel extends HTMLElement {
       void this._cancelSimulation();
       return;
     }
+    if (target.hasAttribute("data-calibrate-thermal")) {
+      void this._calibrateThermal();
+      return;
+    }
     const button = target.closest?.("button[data-window-index]");
     if (!button) {
       return;
@@ -1604,6 +1608,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       removeConfirm: false,
       reloadRequired: false,
       conflictRevision: null,
+      thermal: { running: false, result: null, error: null },
     };
     this._highlightField = null;
     this._focusField = null;
@@ -2583,6 +2588,46 @@ class SolarWindowSystemPanel extends HTMLElement {
       // The running job settles cancelled/done via its own response.
     }
   }
+  async _calibrateThermal() {
+    const edit = this._editing;
+    if (!edit || !this._api || !this._entryId) {
+      return;
+    }
+    if (edit.thermal?.running) {
+      return;
+    }
+    edit.thermal = { running: true, result: null, error: null };
+    edit.error = null;
+    this._render();
+    let result;
+    try {
+      result = await this._api.calibrateThermal(this._entryId, edit.windowId, 14);
+    } catch (err) {
+      result = {
+        error: "transport_error",
+        message: err?.message ?? String(err),
+        feeds_rules: false,
+      };
+    }
+    const thermal = edit.thermal && typeof edit.thermal === "object" ? edit.thermal : {};
+    edit.thermal = thermal;
+    thermal.running = false;
+    if (result && result.error) {
+      thermal.result = null;
+      thermal.error = result.message ? `${result.error}: ${result.message}` : result.error;
+    } else {
+      thermal.error = null;
+      thermal.result = result ?? null;
+      if (result?.valid && result?.stored !== false) {
+        // Refresh get_config so the persisted calibration becomes visible.
+        await this._loadConfig(this._entryId);
+      }
+    }
+    if (this._editing === edit) {
+      this._render();
+    }
+  }
+
   async _toggleDayChart(windowId) {
     if (this._dayCharts[windowId]) {
       delete this._dayCharts[windowId];
@@ -3005,6 +3050,76 @@ class SolarWindowSystemPanel extends HTMLElement {
     return html;
   }
 
+  _thermalHtml(edit, draftWindow, esc) {
+    const thermal =
+      edit?.thermal && typeof edit.thermal === "object"
+        ? edit.thermal
+        : { running: false, result: null, error: null };
+    const roomKey =
+      typeof draftWindow?.room_id === "string" && draftWindow.room_id
+        ? draftWindow.room_id
+        : edit.windowId;
+    const storedRaw = this._configData?.config?.thermal?.[roomKey];
+    const stored =
+      storedRaw && typeof storedRaw === "object" && !Array.isArray(storedRaw)
+        ? storedRaw
+        : null;
+    const numberText = (value) =>
+      value === null || value === undefined ? "–" : String(value);
+    const rmseText = (value) =>
+      value === null || value === undefined ? "–" : `${value} °C`;
+    let html = `<div class="thermal-calibration" data-thermal-calibration>`;
+    html += `<h3>Thermik kalibrieren</h3>`;
+    html +=
+      `<div class="edit-hint">Kalibriert H und C des 1R1C-Wärmemodells aus bis zu 14 Tagen ` +
+      `Recorder-Daten (Innentemperatur, Außentemperatur, GHI als Solar-Proxy) im Executor und ` +
+      `speichert die Kalibrierung unter Raum-Schlüssel „${esc(roomKey)}“ in der Config Entry. ` +
+      `Ungültige Ergebnisse überschreiben keine bestehende Kalibrierung.</div>`;
+    html +=
+      `<div class="edit-hint thermal-o4-note" data-thermal-o4-note>O4: Die Kalibrierung ist ` +
+      `kein Regeleingang und wird von keiner Regel und keiner Policy (LIVE/REPLAY) gelesen.</div>`;
+    if (stored) {
+      html +=
+        `<div class="thermal-stored" data-thermal-stored>Gespeicherte Kalibrierung (${esc(roomKey)}): ` +
+        `H ${esc(numberText(stored.h_w_per_k))} W/K · C ${esc(numberText(stored.c_kwh_per_k))} kWh/K · ` +
+        `RMSE ${esc(rmseText(stored.rmse_c))} · n=${esc(numberText(stored.n_samples))} · ` +
+        `${stored.valid ? "gültig" : "ungültig"}</div>`;
+    } else {
+      html +=
+        `<div class="thermal-stored thermal-empty" data-thermal-stored>Keine gespeicherte ` +
+        `Kalibrierung (${esc(roomKey)}).</div>`;
+    }
+    if (thermal.error) {
+      html += `<div class="banner banner-error" data-thermal-error>${esc(thermal.error)}</div>`;
+    }
+    if (thermal.result && typeof thermal.result === "object") {
+      const res = thermal.result;
+      if (res.valid) {
+        html +=
+          `<div class="banner thermal-result" data-thermal-result>Kalibrierung ` +
+          `${res.stored === false ? "nicht gespeichert" : "gespeichert"}: ` +
+          `H ${esc(numberText(res.h_w_per_k))} W/K · C ${esc(numberText(res.c_kwh_per_k))} kWh/K · ` +
+          `RMSE ${esc(rmseText(res.rmse_c))} · n=${esc(numberText(res.n_samples))}</div>`;
+      } else {
+        html +=
+          `<div class="banner banner-problem" data-thermal-result>Kalibrierung ungültig ` +
+          `(nicht gespeichert; bestehende Kalibrierung bleibt erhalten): ` +
+          `H ${esc(numberText(res.h_w_per_k))} W/K · C ${esc(numberText(res.c_kwh_per_k))} kWh/K · ` +
+          `RMSE ${esc(rmseText(res.rmse_c))} · n=${esc(numberText(res.n_samples))}</div>`;
+      }
+    }
+    html += `<div class="edit-actions">`;
+    if (thermal.running) {
+      html += `<span class="thermal-spinner" data-thermal-spinner aria-hidden="true"></span>`;
+    }
+    html +=
+      `<button type="button" class="action-btn" data-calibrate-thermal` +
+      `${thermal.running ? " disabled" : ""}>` +
+      `${thermal.running ? "Kalibriert…" : "Thermik kalibrieren"}</button>`;
+    html += `</div></div>`;
+    return html;
+  }
+
   _editHtml(esc, topBanner = "") {
     const deps = this._deps;
     const edit = this._editing;
@@ -3179,6 +3294,8 @@ class SolarWindowSystemPanel extends HTMLElement {
         `<label class="edit-field layered-override">Fenster-Override (Innentemperatur)` +
         `<input type="text" class="oc-input" data-window-indoor placeholder="erben" ` +
         `value="${esc(windowIndoorValue)}"/></label>`;
+
+      html += this._thermalHtml(edit, draftWindow, esc);
 
       const draftWindows = Array.isArray(edit.draftConfig?.windows)
         ? edit.draftConfig.windows

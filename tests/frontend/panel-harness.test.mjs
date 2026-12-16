@@ -285,6 +285,25 @@ async function createHarness(options = {}) {
         return Promise.resolve({ discarded: true });
       case "solar_window_system/reload_integration":
         return Promise.resolve({ reloaded: true });
+      case "solar_window_system/calibrate_thermal": {
+        if (typeof options.calibrateThermal === "function") {
+          return Promise.resolve(options.calibrateThermal(msg, { config }));
+        }
+        return Promise.resolve({
+          entry_id: "mock_entry",
+          window_id: msg.window_id,
+          room_key: msg.window_id,
+          h_w_per_k: 82,
+          c_kwh_per_k: 3.8,
+          rmse_c: 0.42,
+          valid: true,
+          n_samples: 96,
+          stored: true,
+          revision: revision + 1,
+          feeds_rules: false,
+          note: "O4: Die Kalibrierung ist kein Regeleingang und wird von keiner Regel gelesen.",
+        });
+      }
       default:
         return Promise.resolve({ error: "unsupported" });
     }
@@ -1733,6 +1752,180 @@ describe("panel signal entity bindings", () => {
       const html = h.panel.shadowRoot.innerHTML;
       assert.match(html, /data-binding-attribute="forecast_2h"[^>]*value="bad_attr"/);
       assert.match(html, /attribute rejected/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+});
+
+
+
+describe("panel thermal calibration", () => {
+  async function waitFor(predicate, label = "condition") {
+    for (let i = 0; i < 120 && !predicate(); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.ok(predicate(), "timed out waiting for " + label);
+  }
+
+  test("window editor shows the thermal calibration button and O4 note", async () => {
+    const h = await createHarness();
+    try {
+      await h.panel._openEditor("w1");
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-calibrate-thermal/);
+      assert.match(html, /Thermik kalibrieren/);
+      assert.match(html, /data-thermal-o4-note/);
+      assert.match(html, /kein Regeleingang/);
+      assert.match(html, /O4/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("button disables while running, sends the command, renders result and refreshes stored config", async () => {
+    const d = deferred();
+    let h;
+    h = await createHarness({
+      calibrateThermal: (msg) => {
+        return d.promise;
+      },
+    });
+    try {
+      await h.panel._openEditor("w1");
+      h.panel._onClick(clickTarget("data-calibrate-thermal", ""));
+
+      let html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-calibrate-thermal[^>]*disabled/);
+      assert.match(html, /Kalibriert/);
+      assert.match(html, /thermal-spinner/);
+      assert.equal(h.panel._editing.thermal.running, true);
+
+      await waitFor(
+        () => h.calls.some((call) => call.type === "solar_window_system/calibrate_thermal"),
+        "calibrate command",
+      );
+      const call = h.calls.find((c) => c.type === "solar_window_system/calibrate_thermal");
+      assert.equal(call.entry_id, "mock_entry");
+      assert.equal(call.window_id, "w1");
+      assert.equal(call.days, 14);
+
+      // Simulate the backend persisting the calibration into the active config
+      // before the panel refreshes get_config.
+      h.config.thermal = {
+        ...(h.config.thermal ?? {}),
+        wohnzimmer: {
+          h_w_per_k: 82,
+          c_kwh_per_k: 3.8,
+          rmse_c: 0.42,
+          valid: true,
+          n_samples: 96,
+        },
+      };
+      d.resolve({
+        entry_id: "mock_entry",
+        window_id: "w1",
+        room_key: "w1",
+        h_w_per_k: 82,
+        c_kwh_per_k: 3.8,
+        rmse_c: 0.42,
+        valid: true,
+        n_samples: 96,
+        stored: true,
+        revision: 8,
+        feeds_rules: false,
+        note: "O4: Die Kalibrierung ist kein Regeleingang und wird von keiner Regel gelesen.",
+      });
+
+      await waitFor(
+        () => /data-thermal-result/.test(h.panel.shadowRoot.innerHTML),
+        "thermal result",
+      );
+      html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-thermal-result/);
+      assert.match(html, /H 82 W\/K/);
+      assert.match(html, /C 3.8 kWh\/K/);
+      assert.match(html, /RMSE 0.42 °C/);
+      assert.match(html, /n=96/);
+      assert.match(html, /kein Regeleingang/);
+      assert.match(html, /data-thermal-stored/);
+      assert.match(html, /Gespeicherte Kalibrierung \(wohnzimmer\)/);
+      assert.match(html, /H 82 W\/K/);
+      assert.match(html, /n=96/);
+      assert.equal(h.panel._editing.thermal.running, false);
+      assert.ok(
+        h.calls.filter((c) => c.type === "solar_window_system/get_config").length >= 2,
+        "successful calibration refreshes get_config",
+      );
+      const buttonTag = html.match(/<button[^>]*data-calibrate-thermal[^>]*>/)?.[0] ?? "";
+      assert.doesNotMatch(buttonTag, /disabled/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("renders backend error result and keeps the O4 note", async () => {
+    const h = await createHarness({
+      calibrateThermal: () =>
+        Promise.resolve({
+          error: "no_indoor",
+          message: "Keine Innentemperatur gebunden.",
+          feeds_rules: false,
+        }),
+    });
+    try {
+      await h.panel._openEditor("w1");
+      await h.panel._calibrateThermal();
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-thermal-error/);
+      assert.match(html, /no_indoor/);
+      assert.match(html, /Keine Innentemperatur gebunden/);
+      assert.match(html, /kein Regeleingang/);
+      assert.equal(h.panel._editing.thermal.running, false);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("renders invalid calibration as not stored while keeping existing calibration", async () => {
+    const config = baseConfig();
+    config.thermal = {
+      wohnzimmer: {
+        h_w_per_k: 70,
+        c_kwh_per_k: 4,
+        rmse_c: 0.5,
+        valid: true,
+        n_samples: 40,
+      },
+    };
+    const h = await createHarness({
+      config,
+      calibrateThermal: () =>
+        Promise.resolve({
+          entry_id: "mock_entry",
+          window_id: "w1",
+          room_key: "w1",
+          h_w_per_k: 70,
+          c_kwh_per_k: 4,
+          rmse_c: null,
+          valid: false,
+          n_samples: 9,
+          stored: false,
+          revision: 7,
+          feeds_rules: false,
+          note: "O4: Die Kalibrierung ist kein Regeleingang und wird von keiner Regel gelesen.",
+        }),
+    });
+    try {
+      await h.panel._openEditor("w1");
+      await h.panel._calibrateThermal();
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-thermal-result/);
+      assert.match(html, /nicht gespeichert/);
+      assert.match(html, /n=9/);
+      assert.match(html, /Gespeicherte Kalibrierung \(wohnzimmer\)/);
+      assert.match(html, /H 70 W\/K/);
+      assert.match(html, /kein Regeleingang/);
     } finally {
       cleanup(h.panel);
     }
