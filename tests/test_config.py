@@ -469,6 +469,20 @@ def test_layered_precedence_window_room_default_and_origins() -> None:
     assert parsed.rooms[0].overrides["schwelle_poa_an"] == 320.0
 
 
+def test_window_override_wins_over_room_override_for_same_field() -> None:
+    data = make_layered_entry_data()
+    data["windows"][0]["schwelle_poa_an"] = 340.0
+    parsed = parse_entry_data(data)
+    # The window field beats the room override for the same layered field;
+    # untouched fields still resolve from the room.
+    assert parsed.engine_config.windows[0].schwelle_poa_an == 340.0
+    assert parsed.origins["w1"]["schwelle_poa_an"] == "window"
+    assert parsed.origins["w1"]["temp_innen_a"] == "room"
+    reparsed = parse_entry_data(entry_data(parsed.name, parsed))
+    assert reparsed.engine_config.windows[0].schwelle_poa_an == 340.0
+    assert reparsed.origins == parsed.origins
+
+
 def test_layered_round_trip_preserves_raw_form_and_origins() -> None:
     parsed = parse_entry_data(make_layered_entry_data())
     out = entry_data(parsed.name, parsed)
@@ -537,6 +551,18 @@ def test_indoor_missing_everywhere_leaves_no_entry() -> None:
     assert parsed.snapshot_config.indoor_entity_ids == {}
 
 
+def test_defaults_indoor_null_is_treated_as_absent() -> None:
+    data = make_entry_data()
+    data["defaults"] = {"indoor_entity_id": None}
+    data["indoor_entity_ids"] = {}
+    parsed = parse_entry_data(data)
+    assert parsed.defaults == {}
+    assert parsed.effective_indoor == {"w1": None}
+    assert parsed.indoor_origins == {"w1": None}
+    # Same null semantics as a room, which already accepted null.
+    assert "defaults" not in entry_data(parsed.name, parsed)
+
+
 def test_missing_layered_field_everywhere_names_field_and_window() -> None:
     data = make_entry_data()
     del data["windows"][0]["temp_innen_b"]
@@ -563,6 +589,8 @@ def test_room_ids_unique_valid_and_capped() -> None:
         {"id": "r1", "name": "Room 1 again"},
     ]
     with pytest.raises(ConfigError, match="duplicate room id"):
+        parse_entry_data(data)
+    with pytest.raises(ConfigError, match=r"rooms\[1\]\.id"):
         parse_entry_data(data)
 
     for bad_id in ("", " ", "-bad", "has space", "a/b"):
@@ -662,6 +690,25 @@ def test_window_minimal_uses_defaults_name_fallback_and_window_only_fields() -> 
     assert parsed.origins["w1"] == dict.fromkeys(LAYERED_FIELDS, "default")
     assert parsed.effective_indoor == {"w1": None}
     assert parsed.snapshot_config.indoor_entity_ids == {}
+
+
+def test_parsed_layer_maps_are_bounded_at_window_and_room_caps() -> None:
+    from custom_components.solar_window_system.config import MAX_ROOMS, MAX_WINDOWS
+
+    data = make_entry_data()
+    data["rooms"] = [{"id": f"r{i}", "name": f"Room {i}"} for i in range(MAX_ROOMS)]
+    data["windows"] = [
+        make_window_dict(f"w{i}", room_id=f"r{i % MAX_ROOMS}") for i in range(MAX_WINDOWS)
+    ]
+    data["indoor_entity_ids"] = {}
+    parsed = parse_entry_data(data)
+    # get_config returns exactly these maps: one origins row per window with
+    # one entry per layered field, bounded by the parser caps.
+    assert len(parsed.origins) == MAX_WINDOWS
+    assert all(len(origins) == len(LAYERED_FIELDS) for origins in parsed.origins.values())
+    assert len(parsed.effective_indoor) == MAX_WINDOWS
+    assert len(parsed.indoor_origins) == MAX_WINDOWS
+    assert len(parsed.rooms) == MAX_ROOMS
 
 
 def test_engine_defaults_follow_system_config_field_defaults() -> None:

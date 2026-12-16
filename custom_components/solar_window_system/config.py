@@ -495,7 +495,10 @@ def _parse_defaults(raw: Any) -> dict[str, Any]:
     parsed: dict[str, Any] = {}
     for key, value in defaults.items():
         if key == "indoor_entity_id":
-            parsed[key] = _entity_id(value, "defaults.indoor_entity_id")
+            # null means "no global indoor entity", the same as omitting it
+            # (rooms already accept null for the same field).
+            if value is not None:
+                parsed[key] = _entity_id(value, "defaults.indoor_entity_id")
         else:
             parsed[key] = _layered_value(key, value, f"defaults.{key}")
     return parsed
@@ -518,7 +521,7 @@ def _parse_rooms(raw: Any) -> tuple[RoomConfig, ...]:
             _fail(f"{field}.id", "is required")
         room_id = _room_id(room["id"], f"{field}.id")
         if room_id in seen:
-            _fail("rooms", f"duplicate room id {room_id!r}")
+            _fail(f"{field}.id", f"duplicate room id {room_id!r}")
         seen.add(room_id)
         name = room.get("name")
         if not isinstance(name, str) or not name.strip():
