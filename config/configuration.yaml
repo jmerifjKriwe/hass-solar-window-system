@@ -24,68 +24,103 @@ homeassistant:
 # Enable the sun integration (required for solar calculations)
 sun:
 
-# Template sensors for testing Solar Window System
-# These provide mock values that simulate real sensors
+# Mock sensors for testing Solar Window System.
+# Names are chosen so the slugified entity_ids match const.DEFAULT_ENTITY_IDS
+# exactly; the integration binds to these IDs out of the box in dev.
 template:
   - sensor:
-      # Outdoor temperature sensor (simulated)
-      - name: "Outdoor Temperature"
-        unique_id: outdoor_temp_mock
+      # ghi
+      - name: "Weather Station Solar Radiation"
+        unique_id: weather_station_solar_radiation_mock
+        state: >
+          {% set hour = now().hour %}
+          {% if 6 <= hour < 20 %}{{ range(0, 800) | random }}{% else %}0{% endif %}
+        unit_of_measurement: "W/m²"
+        device_class: irradiance
+        state_class: measurement
+
+      # Optional dhi (not bound by default; Erbs is used when unbound)
+      - name: "Weather Station Solar Radiation Diffuse"
+        unique_id: weather_station_solar_radiation_diffuse_mock
+        state: >
+          {% set hour = now().hour %}
+          {% if 6 <= hour < 20 %}{{ range(0, 300) | random }}{% else %}0{% endif %}
+        unit_of_measurement: "W/m²"
+        device_class: irradiance
+        state_class: measurement
+
+      # temp_outdoor
+      - name: "Weather Station Outdoor Temperature"
+        unique_id: weather_station_outdoor_temperature_mock
         state: "{{ 22 + range(-5, 15) | random }}"
         unit_of_measurement: "°C"
         device_class: temperature
         state_class: measurement
 
-      # Indoor temperature sensor (simulated)
+      # wind_kmh
+      - name: "Weather Station Wind Speed"
+        unique_id: weather_station_wind_speed_mock
+        state: "{{ range(0, 40) | random }}"
+        unit_of_measurement: "km/h"
+        device_class: wind_speed
+        state_class: measurement
+
+      # gust_kmh
+      - name: "Weather Station Wind Gust Speed"
+        unique_id: weather_station_wind_gust_speed_mock
+        state: "{{ 10 + range(0, 50) | random }}"
+        unit_of_measurement: "km/h"
+        device_class: wind_speed
+        state_class: measurement
+
+      # daily_high
+      - name: "Pirateweather Daytime High Temperature 0d"
+        unique_id: pirateweather_daytime_high_temperature_0d_mock
+        state: "{{ 24 + range(-3, 10) | random }}"
+        unit_of_measurement: "°C"
+        device_class: temperature
+
+      # daily_high_peak_at (epoch seconds of today 15:00 local)
+      - name: "Pirateweather Daytime High Temperature Time 0d"
+        unique_id: pirateweather_daytime_high_temperature_time_0d_mock
+        state: "{{ today_at('15:00').timestamp() | int }}"
+
+      # forecast_1h (state) and forecast_2h (in_2h attribute)
+      - name: "Temperature Forecast Next Hour"
+        unique_id: temperature_forecast_next_hour_mock
+        state: "{{ 22 + range(-3, 6) | random }}"
+        unit_of_measurement: "°C"
+        device_class: temperature
+        attributes:
+          in_2h: "{{ 22 + range(-3, 6) | random }}"
+
+      # Indoor temperature mock for indoor_entity_ids in the import draft
       - name: "Indoor Temperature"
         unique_id: indoor_temp_mock
-        state: "{{ 20 + range(-2, 5) | random }}"
+        state: "{{ 20 + range(-2, 8) | random }}"
         unit_of_measurement: "°C"
         device_class: temperature
         state_class: measurement
 
-      # Solar irradiance sensor (simulated in W/m²)
-      - name: "Solar Irradiance"
-        unique_id: irradiance_mock
-        state: >
-          {% set hour = now().hour %}
-          {% if 6 <= hour < 20 %}
-            {{ range(0, 800) | random }}
-          {% else %}
-            0
-          {% endif %}
-        unit_of_measurement: "W/m²"
-        device_class: irradiance
-        state_class: measurement
-
-      # Diffuse solar irradiance (simulated)
-      - name: "Solar Irradiance Diffuse"
-        unique_id: irradiance_diffuse_mock
-        state: >
-          {% set hour = now().hour %}
-          {% if 6 <= hour < 20 %}
-            {{ range(0, 300) | random }}
-          {% else %}
-            0
-          {% endif %}
-        unit_of_measurement: "W/m²"
-        device_class: irradiance
-        state_class: measurement
-
-  # Binary sensor for weather warning
-  - binary_sensor:
-      - name: "Weather Warning"
-        unique_id: weather_warning_mock
-        state: "{{ range(0, 10) | random == 0 }}"  # 10% chance of warning
-        device_class: safety
-
-  # Weather condition as a sensor (simplified for testing)
-  - sensor:
+      # Weather condition as a sensor (simplified for testing)
       - name: "Weather Condition"
         unique_id: weather_condition_mock
         state: >
           {% set conditions = ['sunny', 'partlycloudy', 'cloudy', 'rainy'] %}
           {{ conditions | random }}
+
+  # weather_warning
+  - binary_sensor:
+      - name: "Wetter Schlechtes Wetter"
+        unique_id: wetter_schlechtes_wetter_mock
+        state: "{{ range(0, 10) | random == 0 }}"  # 10% chance of warning
+        device_class: safety
+
+# maintenance
+input_boolean:
+  solar_maintenance_mode:
+    name: Solar Maintenance Mode
+    initial: false
 
 # Recorders and history for debugging
 recorder:
