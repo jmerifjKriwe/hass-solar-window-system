@@ -22,6 +22,7 @@ from custom_components.solar_window_system.engine.engine import Policy, evaluate
 from custom_components.solar_window_system.engine.model import (
     KEY_DAILY_HIGH,
     KEY_DAILY_HIGH_PEAK_AT,
+    KEY_DHI,
     KEY_FORECAST_1H,
     KEY_FORECAST_2H,
     KEY_GHI,
@@ -43,6 +44,7 @@ from custom_components.solar_window_system.engine.rules import (
 )
 from custom_components.solar_window_system.snapshot import (
     DEFAULT_SPECS,
+    INDOOR_TEMP_TEMPLATE_KEY,
     SnapshotBuilder,
     SnapshotConfig,
     clear_sky_ghi,
@@ -121,8 +123,10 @@ def fresh_states(**overrides: FakeState) -> dict:
         ENTITY_GUST: fake_state("15", unit="km/h"),
         ENTITY_DAILY_HIGH: fake_state("26", unit="°C"),
         ENTITY_PEAK_AT: fake_state("2026-06-21T13:00:00+00:00"),
+        # State deliberately differs from in_1h: the v1 binding maps
+        # forecast_1h to the state, so the fixture must distinguish them.
         ENTITY_FORECAST: fake_state(
-            "22", unit="°C", attrs={"in_1h": 22.0, "in_2h": 23.5, "in_3h": 24.0}
+            "21.0", unit="°C", attrs={"in_1h": 22.0, "in_2h": 23.5, "in_3h": 24.0}
         ),
         ENTITY_WARNING: fake_state("off"),
         ENTITY_MAINTENANCE: fake_state("on"),
@@ -240,7 +244,7 @@ def test_all_signals_resolve_ok_with_sources_and_values() -> None:
     forecast_1h = readings[KEY_FORECAST_1H]
     assert forecast_1h.quality is Quality.OK
     assert forecast_1h.source is Source.FORECAST
-    assert forecast_1h.value == pytest.approx(22.0)
+    assert forecast_1h.value == pytest.approx(21.0)
 
     forecast_2h = readings[KEY_FORECAST_2H]
     assert forecast_2h.quality is Quality.OK
@@ -599,7 +603,7 @@ def test_forecast_2h_attribute_binding_missing_attribute_and_state_fallback() ->
     entity_ids[KEY_FORECAST_2H] = (ENTITY_FORECAST, None)
     readings = make_builder(fresh_states(), entity_ids=entity_ids).build(NOW).readings
     assert readings[KEY_FORECAST_2H].quality is Quality.OK
-    assert readings[KEY_FORECAST_2H].value == pytest.approx(22.0)
+    assert readings[KEY_FORECAST_2H].value == pytest.approx(21.0)
 
 
 @pytest.mark.parametrize(
@@ -785,6 +789,114 @@ def test_clone_for_config_shares_started_at_and_copies_seen() -> None:
     assert readings[indoor_temp_key("w1")].quality is Quality.STALE
     # Building on the clone never touched the live builder.
     assert builder.seen == seen_before
+
+
+def test_dhi_spec_uses_key_dhi_and_clear_sky_factor() -> None:
+    assert KEY_DHI in DEFAULT_SPECS
+    assert DEFAULT_SPECS[KEY_DHI].key == KEY_DHI
+    # dhi alone (no ghi binding) still gets the clear-sky plausibility bound.
+    entity_ids = {KEY_DHI: "sensor.dhi"}
+    # Above 1.3 * clear-sky at NOW (~821 W/m2) but inside the spec's range
+    # bound, so the clear-sky factor is what marks it SUSPICIOUS.
+    states = {"sensor.dhi": fake_state("1200", unit="W/m²")}
+    readings = make_builder(states, entity_ids=entity_ids).build(NOW).readings
+    assert readings[KEY_DHI].quality is Quality.SUSPICIOUS
+    assert readings[KEY_DHI].value == pytest.approx(1200.0)
+
+
+def test_forecast_fixture_state_and_attribute_are_distinguishable() -> None:
+    readings = make_builder(fresh_states()).build(NOW).readings
+    assert readings[KEY_FORECAST_1H].value == pytest.approx(21.0)
+    assert readings[KEY_FORECAST_2H].value == pytest.approx(23.5)
+
+    entity_ids = dict(DEFAULT_ENTITY_IDS)
+    entity_ids[KEY_FORECAST_1H] = (ENTITY_FORECAST, "in_1h")
+    readings = make_builder(fresh_states(), entity_ids=entity_ids).build(NOW).readings
+    assert readings[KEY_FORECAST_1H].value == pytest.approx(22.0)
+
+
+def test_unknown_bound_key_is_a_constructor_error() -> None:
+    with pytest.raises(ValueError, match="no sensor spec"):
+        make_builder(fresh_states(), entity_ids={"mystery": "sensor.x"})
+
+    custom = SensorSpec(
+        key="mystery",
+        unit="",
+        source=Source.MEASURED,
+        max_age=timedelta(minutes=15),
+        min_value=0.0,
+        max_value=10.0,
+    )
+    states = {"sensor.x": fake_state("1.0")}
+    builder = make_builder(states, entity_ids={"mystery": "sensor.x"}, specs={"mystery": custom})
+    assert builder.build(NOW).readings["mystery"].quality is Quality.OK
+
+    # update_bindings validates before assigning: the old config survives
+    # even when the same call drops the custom spec that covered the key.
+    with pytest.raises(ValueError, match="no sensor spec"):
+        builder.update_bindings({"mystery": "sensor.x"}, {}, specs={})
+    assert builder.config.entity_ids == {"mystery": "sensor.x"}
+    assert builder.config.specs == {"mystery": custom}
+
+
+def test_clear_sky_ghi_golden_value_shared_with_irradiance() -> None:
+    from custom_components.solar_window_system.engine.irradiance import (
+        clear_sky_ghi as irradiance_clear_sky_ghi,
+    )
+    from custom_components.solar_window_system.engine.solar import sun_position
+
+    # Pinned golden value: the snapshot plausibility bound must not drift.
+    assert clear_sky_ghi(SITE, NOW) == pytest.approx(821.1181622360376, rel=1e-12)
+    sun = sun_position(SITE, NOW)
+    assert clear_sky_ghi(SITE, NOW) == pytest.approx(
+        irradiance_clear_sky_ghi(sun.elevation_deg, elevation_m=SITE.elevation_m)
+    )
+
+
+def test_binary_key_attribute_binding_reads_attribute() -> None:
+    states = fresh_states(**{ENTITY_WARNING: fake_state("off", attrs={"active": "on"})})
+    entity_ids = dict(DEFAULT_ENTITY_IDS)
+    entity_ids[KEY_WEATHER_WARNING] = (ENTITY_WARNING, "active")
+    readings = make_builder(states, entity_ids=entity_ids).build(NOW).readings
+    assert readings[KEY_WEATHER_WARNING].value == pytest.approx(1.0)
+    assert readings[KEY_WEATHER_WARNING].quality is Quality.OK
+
+    entity_ids[KEY_WEATHER_WARNING] = (ENTITY_WARNING, "missing")
+    readings = make_builder(states, entity_ids=entity_ids).build(NOW).readings
+    assert readings[KEY_WEATHER_WARNING].quality is Quality.MISSING
+
+
+def test_indoor_custom_spec_template_and_exact_override() -> None:
+    reported = NOW - timedelta(minutes=10)
+    states = fresh_states(**{ENTITY_INDOOR_W1: fake_state("22.0", reported=reported, unit="°C")})
+    template = SensorSpec(
+        key=INDOOR_TEMP_TEMPLATE_KEY,
+        unit="°C",
+        source=Source.MEASURED,
+        max_age=timedelta(minutes=5),
+        min_value=-40.0,
+        max_value=70.0,
+    )
+    readings = make_builder(states, specs={INDOOR_TEMP_TEMPLATE_KEY: template}).build(NOW).readings
+    assert readings[indoor_temp_key("w1")].quality is Quality.STALE
+
+    exact = SensorSpec(
+        key=indoor_temp_key("w1"),
+        unit="°C",
+        source=Source.MEASURED,
+        max_age=timedelta(minutes=30),
+        min_value=-40.0,
+        max_value=70.0,
+    )
+    readings = (
+        make_builder(
+            states,
+            specs={INDOOR_TEMP_TEMPLATE_KEY: template, indoor_temp_key("w1"): exact},
+        )
+        .build(NOW)
+        .readings
+    )
+    assert readings[indoor_temp_key("w1")].quality is Quality.OK
 
 
 # ---------------------------------------------------------------------------

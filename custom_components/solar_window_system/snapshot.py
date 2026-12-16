@@ -32,14 +32,16 @@ bound; it makes no refraction or radiative-transfer claims.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
+from .engine.irradiance import clear_sky_ghi as irradiance_clear_sky_ghi
 from .engine.model import (
+    INDOOR_TEMP_KEY_PREFIX,
     KEY_DAILY_HIGH,
     KEY_DAILY_HIGH_PEAK_AT,
+    KEY_DHI,
     KEY_FORECAST_1H,
     KEY_FORECAST_2H,
     KEY_GHI,
@@ -80,8 +82,8 @@ DEFAULT_SPECS: dict[str, SensorSpec] = {
         max_value=1400.0,
         clear_sky_max_factor=1.3,
     ),
-    "dhi": SensorSpec(
-        key="dhi",
+    KEY_DHI: SensorSpec(
+        key=KEY_DHI,
         unit="W/m²",
         source=Source.MEASURED,
         max_age=_MIN_15,
@@ -178,7 +180,7 @@ _BINARY_KEYS = frozenset({KEY_WEATHER_WARNING, KEY_MAINTENANCE})
 # design - periodic integrations such as weather_warning stay gated.
 _PERSISTENT_HELPER_KEYS = frozenset({KEY_MAINTENANCE})
 _WIND_KEYS = frozenset({KEY_WIND_KMH, KEY_GUST_KMH})
-_RADIATION_KEYS = frozenset({KEY_GHI, "dhi"})
+_RADIATION_KEYS = frozenset({KEY_GHI, KEY_DHI})
 _TEMPERATURE_KEYS = frozenset({KEY_TEMP_OUTDOOR, KEY_FORECAST_1H, KEY_FORECAST_2H, KEY_DAILY_HIGH})
 _PEAK_AT_KEY = KEY_DAILY_HIGH_PEAK_AT
 
@@ -210,25 +212,16 @@ def _as_utc(value: datetime) -> datetime:
 
 
 def clear_sky_ghi(site: SiteConfig, now: datetime) -> float | None:
-    """Clear-sky GHI in W/m2 from the specification formula.
+    """Clear-sky GHI in W/m2 for the site at ``now``.
 
-    ``ghi_clear = 1353 * 0.7 ** (am_abs ** 0.678) * sin(el)`` with relative
-    air mass ``am_rel = 1 / (sin(el) + 0.50572 * (6.07995 + el_deg) ** -1.6364)``
-    and absolute air mass ``am_abs = am_rel * pressure / 1013.25``, where
-    ``pressure = 1013.25 * exp(-site.elevation_m / 8434.5)`` (simple
-    standard-atmosphere pressure; no refraction claims). Returns ``None``
-    below 3 degrees elevation, where no clear-sky plausibility verdict is
-    meaningful.
+    Thin site-aware wrapper around the single formula implementation in
+    :func:`custom_components.solar_window_system.engine.irradiance.clear_sky_ghi`
+    (Kasten-Young relative air mass, standard-atmosphere pressure correction
+    for ``site.elevation_m``, no refraction claims). Returns ``None`` below 3
+    degrees elevation, where no clear-sky plausibility verdict is meaningful.
     """
     sun = sun_position(site, _as_utc(now))
-    elevation_deg = sun.elevation_deg
-    if elevation_deg < 3.0:
-        return None
-    sin_el = math.sin(math.radians(elevation_deg))
-    air_mass_relative = 1.0 / (sin_el + 0.50572 * (6.07995 + elevation_deg) ** -1.6364)
-    pressure = 1013.25 * math.exp(-site.elevation_m / 8434.5)
-    air_mass_absolute = air_mass_relative * pressure / 1013.25
-    return 1353.0 * 0.7 ** (air_mass_absolute**0.678) * sin_el
+    return irradiance_clear_sky_ghi(sun.elevation_deg, elevation_m=site.elevation_m)
 
 
 def _is_temperature_key(key: str) -> bool:
@@ -285,12 +278,37 @@ class SnapshotBuilder:
 
     def __init__(self, hass, config: SnapshotConfig) -> None:
         self._hass = hass
+        self._validate_bindings(config.entity_ids, config.specs)
         self._config = config
         if config.started_at is None:
             self._started_at = datetime.now(UTC)
         else:
             self._started_at = _as_utc(config.started_at)
         self._seen: set[str] = set()
+
+    @staticmethod
+    def _validate_bindings(
+        entity_ids: Mapping[str, str | tuple[str, str | None]],
+        specs: Mapping[str, SensorSpec] | None,
+    ) -> None:
+        """Reject bound reading keys that have no spec (constructor error).
+
+        A binding without a spec would otherwise get an invented, silently
+        permissive default; fail loudly instead. ``indoor_temp:*`` keys are
+        always covered by the indoor template spec, custom keys by passing
+        their spec in ``specs``.
+        """
+        known = set(DEFAULT_SPECS) | set(specs or {})
+        unknown = sorted(
+            key
+            for key in entity_ids
+            if key not in known and not key.startswith(INDOOR_TEMP_KEY_PREFIX)
+        )
+        if unknown:
+            raise ValueError(
+                f"no sensor spec for bound reading key(s) {unknown!r}; "
+                "use a known key or provide specs"
+            )
 
     @property
     def started_at(self) -> datetime:
@@ -336,6 +354,8 @@ class SnapshotBuilder:
         ``started_at`` and the seen-set are preserved, so a key resolved
         before the swap stays seen for its new entity.
         """
+        effective_specs = self._config.specs if specs is None else specs
+        self._validate_bindings(entity_ids, effective_specs)
         updates: dict[str, object] = {
             "entity_ids": dict(entity_ids),
             "indoor_entity_ids": dict(indoor_entity_ids),
@@ -349,13 +369,13 @@ class SnapshotBuilder:
     def build(self, now: datetime) -> Snapshot:
         """Resolve all configured readings at ``now`` into a Snapshot."""
         now_utc = _as_utc(now)
-        ghi_clear = None
-        if KEY_GHI in self._config.entity_ids:
-            ghi_clear = clear_sky_ghi(self._config.site, now_utc)
+        radiation_clear = None
+        if any(key in self._config.entity_ids for key in _RADIATION_KEYS):
+            radiation_clear = clear_sky_ghi(self._config.site, now_utc)
 
         readings = {}
         for key, binding in self._config.entity_ids.items():
-            readings[key] = self._resolve_key(key, binding, now_utc, ghi_clear)
+            readings[key] = self._resolve_key(key, binding, now_utc, radiation_clear)
         for window_id, entity_id in self._config.indoor_entity_ids.items():
             key = indoor_temp_key(window_id)
             readings[key] = self._resolve_key(key, entity_id, now_utc, None)
@@ -378,14 +398,9 @@ class SnapshotBuilder:
             )
         if key in DEFAULT_SPECS:
             return DEFAULT_SPECS[key]
-        return SensorSpec(
-            key=key,
-            unit="",
-            source=Source.MEASURED,
-            max_age=_MIN_15,
-            min_value=-1_000_000_000.0,
-            max_value=1_000_000_000.0,
-        )
+        # Unreachable through build(): __init__/update_bindings validate
+        # every bound key against DEFAULT_SPECS plus the custom specs.
+        raise KeyError(f"no sensor spec for reading key {key!r}")
 
     def _resolve_key(
         self,
@@ -395,7 +410,7 @@ class SnapshotBuilder:
         ghi_clear: float | None,
     ):
         spec = self._spec_for(key)
-        clear_sky = ghi_clear if key == KEY_GHI else None
+        clear_sky = ghi_clear if key in _RADIATION_KEYS else None
 
         if isinstance(binding, tuple):
             entity_id, attribute = binding
@@ -436,10 +451,19 @@ class SnapshotBuilder:
     @staticmethod
     def _extract_value(key: str, state, attribute: str | None) -> float | None:
         if key in _BINARY_KEYS:
-            if state.state == "on":
+            if attribute is None:
+                raw = state.state
+            else:
+                attributes = getattr(state, "attributes", None) or {}
+                if attribute not in attributes:
+                    return None
+                raw = attributes[attribute]
+            if raw == "on" or raw is True:
                 return 1.0
-            if state.state == "off":
+            if raw == "off" or raw is False:
                 return 0.0
+            if isinstance(raw, (int, float)):
+                return float(raw)
             return None
 
         if attribute is not None:
