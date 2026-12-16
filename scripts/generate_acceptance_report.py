@@ -462,8 +462,9 @@ def build_report() -> str:
     lines.append(
         "- Reale Indoor-Temperaturen, Weather-Warning und Maintenance fehlen im Archiv "
         "vollständig. Abgeleitete Prognosen/Daily-High sind Rückblick auf dieselbe "
-        "Archivantwort (Warnungen, FORECAST) und keine Messung. Die letzten Stunden jedes "
-        "Tages haben keine künftige Stunde mehr und damit fehlende `forecast_1h/2h`. "
+        "Archivantwort (Warnungen, FORECAST) und keine Messung. Die letzten Stunden des "
+        "geladenen Zeitraums haben keine künftige Stunde mehr und damit fehlende "
+        "`forecast_1h/2h`. "
         "Modi 2/3/5/6/7 bleiben roh UNKNOWN, Ventilate ist roh UNKNOWN (bestätigt wird der "
         "Nacht-OFF-Stand gehalten), und die Beschattung wird von Modus 4 getrieben. "
         "UNKNOWN-Einträge halten die zuletzt bestätigte Entscheidung (Held-Semantik) - "
@@ -493,11 +494,8 @@ def build_report() -> str:
         "Entwurf POA neu (h) | Entwurf POA entfallend (h) | Modus-4-TRUE-Einträge |"
     )
     lines.append(header)
-    lines.append(
-        "| --- | --- | --- |"
-        + " --- |" * len(window_ids)
-        + " --- | --- | --- | --- | --- | --- | --- |"
-    )
+    # Separator cells derived from the header so they can never drift.
+    lines.append("| " + " | ".join(["---"] * (header.count("|") - 1)) + " |")
     for date_str in dates:
         day = per_day[date_str]
         cells = " | ".join(_fmt(day["shading_hours"][w]) for w in window_ids)

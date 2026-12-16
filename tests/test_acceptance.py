@@ -446,7 +446,7 @@ def test_report_renders_shading_intervals_and_raw_columns() -> None:
         assert f"{start_local}–{end_local}" in report
 
 
-def test_report_keeps_ineffective_poa_draft_and_adds_effective_draft() -> None:
+def test_report_pins_poa_draft_effect_and_effective_draft() -> None:
     report = report_support.build_report()
     base_config = report_support.reference_config()
     poa_draft = report_support.draft_config(base_config)
@@ -461,8 +461,18 @@ def test_report_keeps_ineffective_poa_draft_and_adds_effective_draft() -> None:
             if rule_diff.rule is RuleKind.SHADING and rule_diff.intervals
         )
     assert changed_by_poa, "POA draft has a measured effect after forecast derivation"
-    assert "0,85" in report
-    assert "0,00" in report
+    # Pinned measured totals (fixtures are committed): the POA draft now has
+    # an effect after forecast derivation (6 h new, 0 h removed) - it is not
+    # ineffective - and the effective draft changes 2 h. A bare "0,00" match
+    # would be near-vacuous, so the full draft lines are pinned.
+    assert (
+        "- POA-Entwurf x 0,85 (`draft_config`): 6.00 h neu, 0.00 h entfallend "
+        "über alle Fixture-Tage (aus `diff_runs`)." in report
+    )
+    assert (
+        f"- {report_support.EFFECTIVE_DRAFT_LABEL}: 2.00 h neu, 0.00 h entfallend "
+        "über alle Fixture-Tage (aus `diff_runs`)." in report
+    )
     lower = report.lower()
     assert "modus 4" in lower
     assert "kriterien" in lower

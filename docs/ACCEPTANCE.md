@@ -16,7 +16,7 @@ Keine vorab festgelegten Sollentscheidungen: Dieser Bericht zeigt nur, was `eval
 ## Datenlücken
 
 - 'today' ist im Archiv noch nicht vorhanden: nicht archivierte Stunden erzeugen keinen Snapshot (keine Interpolation, keine erfundenen Werte). Die Fixture-Tage selbst sind vollständige UTC-Tage mit 24 Stundenstempeln.
-- Reale Indoor-Temperaturen, Weather-Warning und Maintenance fehlen im Archiv vollständig. Abgeleitete Prognosen/Daily-High sind Rückblick auf dieselbe Archivantwort (Warnungen, FORECAST) und keine Messung. Die letzten Stunden jedes Tages haben keine künftige Stunde mehr und damit fehlende `forecast_1h/2h`. Modi 2/3/5/6/7 bleiben roh UNKNOWN, Ventilate ist roh UNKNOWN (bestätigt wird der Nacht-OFF-Stand gehalten), und die Beschattung wird von Modus 4 getrieben. UNKNOWN-Einträge halten die zuletzt bestätigte Entscheidung (Held-Semantik) - lange Ost-Beschattungszeiten am Abend sind genau dieser Halte-Effekt und beim Owner-Review zu prüfen.
+- Reale Indoor-Temperaturen, Weather-Warning und Maintenance fehlen im Archiv vollständig. Abgeleitete Prognosen/Daily-High sind Rückblick auf dieselbe Archivantwort (Warnungen, FORECAST) und keine Messung. Die letzten Stunden des geladenen Zeitraums haben keine künftige Stunde mehr und damit fehlende `forecast_1h/2h`. Modi 2/3/5/6/7 bleiben roh UNKNOWN, Ventilate ist roh UNKNOWN (bestätigt wird der Nacht-OFF-Stand gehalten), und die Beschattung wird von Modus 4 getrieben. UNKNOWN-Einträge halten die zuletzt bestätigte Entscheidung (Held-Semantik) - lange Ost-Beschattungszeiten am Abend sind genau dieser Halte-Effekt und beim Owner-Review zu prüfen.
 
 ## Entwürfe
 
@@ -26,7 +26,7 @@ Keine vorab festgelegten Sollentscheidungen: Dieser Bericht zeigt nur, was `eval
 ## Ergebnisse je Tag (Baseline)
 
 | Datum | Max-Temp (°C) | Max-GHI (W/m²) | eg_wz_sued1 Held-ON (h) | eg_atelier_west Held-ON (h) | og_buero_ost Held-ON (h) | eg_wz_nord Held-ON (h) | og_kind1_sued Held-ON (h) | og_allrum_west Held-ON (h) | Raw-ON gesamt (h) | UNKNOWN (bestätigt) | Raw-UNKNOWN | Entwurf POA neu (h) | Entwurf POA entfallend (h) | Modus-4-TRUE-Einträge |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2026-04-30 | 16.9 | 848 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 0.00 | 4.2 % | 54.2 % | 0.00 | 0.00 | 0 |
 | 2026-06-26 | 36.5 | 877 | 8.00 | 5.00 | 13.00 | 0.00 | 9.00 | 4.00 | 26.00 | 4.2 % | 44.4 % | 1.00 | 0.00 | 26 |
 | 2026-06-27 | 37.6 | 839 | 8.00 | 5.00 | 13.00 | 0.00 | 9.00 | 4.00 | 24.00 | 4.2 % | 45.8 % | 1.00 | 0.00 | 24 |
