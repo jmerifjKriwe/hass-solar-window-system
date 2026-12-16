@@ -6,7 +6,7 @@ import asyncio
 import json
 import threading
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -360,6 +360,86 @@ def test_archive_fetch_buckets_daily_high_in_site_timezone() -> None:
     assert second[KEY_DAILY_HIGH_PEAK_AT].value == pytest.approx(
         datetime(2026, 6, 21, 22, 0, tzinfo=UTC).timestamp()
     )
+
+
+def _boundary_chunk_payload(start_date: str, end_date: str) -> dict:
+    cursor = date.fromisoformat(start_date)
+    last = date.fromisoformat(end_date)
+    times: list[str] = []
+    temperatures: list[float] = []
+    while cursor <= last:
+        for hour in range(24):
+            iso = f"{cursor.isoformat()}T{hour:02d}:00"
+            times.append(iso)
+            if iso == "2026-01-31T23:00":
+                temperatures.append(35.0)
+            elif iso == "2026-02-01T00:00":
+                temperatures.append(12.0)
+            elif iso == "2026-02-01T12:00":
+                temperatures.append(20.0)
+            else:
+                temperatures.append(10.0)
+        cursor += timedelta(days=1)
+    count = len(times)
+    return {
+        "timezone": "UTC",
+        "hourly": {
+            "time": times,
+            "shortwave_radiation": [0.0] * count,
+            "diffuse_radiation": [0.0] * count,
+            "direct_radiation": [0.0] * count,
+            "temperature_2m": temperatures,
+            "wind_speed_10m": [5.0] * count,
+            "wind_gusts_10m": [10.0] * count,
+        },
+    }
+
+
+def test_archive_fetch_merges_chunks_for_site_local_day_and_boundary_forecasts() -> None:
+    def responder(params, _n):
+        return _boundary_chunk_payload(params["start_date"], params["end_date"]), 200
+
+    session = StubSession(responder)
+    start = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+    end = datetime(2026, 2, 5, 23, 0, tzinfo=UTC)
+    result = asyncio.run(load_archive_snapshots(SITE, start, end, session=session))
+
+    assert len(session.calls) == 2
+    first_params = session.calls[0][1]
+    second_params = session.calls[1][1]
+    assert (first_params["start_date"], first_params["end_date"]) == ("2026-01-01", "2026-01-31")
+    assert (second_params["start_date"], second_params["end_date"]) == ("2026-02-01", "2026-02-05")
+
+    by_at = {timed.at: timed.snapshot.readings for timed in result.snapshots}
+    assert len(by_at) == len(result.snapshots)
+    peak_epoch = datetime(2026, 1, 31, 23, 0, tzinfo=UTC).timestamp()
+
+    # Europe/Berlin local day 2026-02-01 spans 23:00 UTC (31.01.) through
+    # 22:00 UTC (01.02.). Its maximum (35 C at 23:00 UTC) is in chunk 1 while
+    # the other hours are in chunk 2; every local-day snapshot must see 35 C.
+    for at in (
+        datetime(2026, 1, 31, 23, 30, tzinfo=UTC),
+        datetime(2026, 2, 1, 12, 30, tzinfo=UTC),
+        datetime(2026, 2, 1, 22, 30, tzinfo=UTC),
+    ):
+        readings = by_at[at]
+        assert readings[KEY_DAILY_HIGH].value == pytest.approx(35.0)
+        assert readings[KEY_DAILY_HIGH_PEAK_AT].value == pytest.approx(peak_epoch)
+
+    # Forecast look-ahead crosses the chunk boundary (UTC offsets stay absolute).
+    before_boundary_stamp = datetime(2026, 1, 31, 22, 0, tzinfo=UTC)
+    before_boundary = by_at[datetime(2026, 1, 31, 22, 30, tzinfo=UTC)]
+    assert before_boundary[KEY_FORECAST_1H].value == pytest.approx(35.0)
+    assert before_boundary[KEY_FORECAST_1H].observed_at == before_boundary_stamp
+    assert before_boundary[KEY_FORECAST_2H].value == pytest.approx(12.0)
+    assert before_boundary[KEY_FORECAST_2H].observed_at == before_boundary_stamp
+
+    boundary_stamp = datetime(2026, 1, 31, 23, 0, tzinfo=UTC)
+    boundary = by_at[datetime(2026, 1, 31, 23, 30, tzinfo=UTC)]
+    assert boundary[KEY_FORECAST_1H].value == pytest.approx(12.0)
+    assert boundary[KEY_FORECAST_1H].observed_at == boundary_stamp
+    assert boundary[KEY_FORECAST_2H].value == pytest.approx(10.0)
+    assert boundary[KEY_FORECAST_2H].observed_at == boundary_stamp
 
 
 def test_archive_fetch_chunks_by_31_days_and_gap_after_last_day() -> None:

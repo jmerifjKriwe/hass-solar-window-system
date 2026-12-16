@@ -171,6 +171,58 @@ def _hourly_value(hourly: Mapping[str, Any], variable: str, index: int) -> Any:
     return None
 
 
+def _merge_archive_payloads(
+    payloads: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Merge chunk payloads into one parser payload (time-sorted, deduped).
+
+    Each chunk's hourly arrays are aligned by timestamp; duplicate timestamps
+    keep the first row. Timestamps are sorted by their parsed UTC instant
+    (unparseable rows sort after them as text). The first payload's timezone
+    is kept so the merged stamps parse in the archive response timezone.
+    """
+    merged: dict[str, Any] = {}
+    columns: list[str] = []
+    rows: dict[tuple[int, Any], tuple[Any, dict[str, Any]]] = {}
+    for payload in payloads:
+        if not isinstance(payload, Mapping):
+            raise ArchiveLoadError("archive payload must be a mapping")
+        if "timezone" in payload and "timezone" not in merged:
+            merged["timezone"] = payload["timezone"]
+        hourly = payload.get("hourly")
+        if not isinstance(hourly, Mapping):
+            continue
+        times = hourly.get("time")
+        if not isinstance(times, Sequence) or isinstance(times, str):
+            continue
+        stamp_tz = _payload_tz(payload, None)
+        for column in hourly:
+            if column != "time" and column not in columns:
+                columns.append(column)
+        for index, raw_time in enumerate(times):
+            parsed = _parse_stamp_local(raw_time, stamp_tz)
+            if parsed is not None:
+                key: tuple[int, Any] = (0, parsed.astimezone(UTC))
+            else:
+                key = (1, str(raw_time))
+            if key in rows:
+                continue
+            values = {
+                column: _hourly_value(hourly, column, index)
+                for column in hourly
+                if column != "time"
+            }
+            rows[key] = (raw_time, values)
+    ordered = [rows[key] for key in sorted(rows)]
+    merged_hourly: dict[str, list[Any]] = {
+        "time": [raw_time for raw_time, _ in ordered],
+    }
+    for column in columns:
+        merged_hourly[column] = [values.get(column) for _, values in ordered]
+    merged["hourly"] = merged_hourly
+    return merged
+
+
 def parse_archive_response(
     payload: Mapping[str, Any], site_tz: Any = None
 ) -> tuple[TimedSnapshot, ...]:
@@ -341,13 +393,15 @@ async def load_archive_snapshots(
     """Load bounded Open-Meteo archive snapshots for [start, end] (read-only).
 
     ``site`` supplies latitude/longitude. Requests cover the UTC dates
-    around the range in chunks of at most 31 days; returned snapshots
-    are filtered to ``start <= taken_at <= end``. ``session`` is an
-    aiohttp-style client session; when omitted, the HA client session is
-    resolved lazily from ``hass`` (or the current HA instance).
-    ``cancel_event`` is checked between chunks and raises
-    :class:`~.history.CancelledLoad`. HTTP errors raise
-    :class:`ArchiveLoadError`.
+    around the range in chunks of at most 31 days; the chunk hourly arrays
+    are merged (time-sorted, duplicates deduplicated) and parsed exactly
+    once, so site-local daily maxima and forecast look-ahead stay correct
+    across chunk boundaries. Returned snapshots are filtered to
+    ``start <= taken_at <= end``. ``session`` is an aiohttp-style client
+    session; when omitted, the HA client session is resolved lazily from
+    ``hass`` (or the current HA instance). ``cancel_event`` is checked
+    between chunks and raises :class:`~.history.CancelledLoad`. HTTP
+    errors raise :class:`ArchiveLoadError`.
     """
     start_utc = _as_utc(start)
     end_utc = _as_utc(end)
@@ -364,7 +418,7 @@ async def load_archive_snapshots(
     if session is None:
         session = _resolve_session(hass)
 
-    snapshots: list[TimedSnapshot] = []
+    payloads: list[Mapping[str, Any]] = []
     for start_date, end_date in _date_chunks(start_utc, end_utc):
         _check_cancel(cancel_event)
         params = {
@@ -379,11 +433,17 @@ async def load_archive_snapshots(
         }
         payload = await _fetch_json(session, params)
         _check_cancel(cancel_event)
-        for timed in parse_archive_response(payload, site_tz=site.timezone_name):
-            if start_utc <= timed.at <= end_utc:
-                snapshots.append(timed)
+        if not isinstance(payload, Mapping):
+            raise ArchiveLoadError("archive payload must be a mapping")
+        payloads.append(payload)
         _check_cancel(cancel_event)
 
+    merged_payload = _merge_archive_payloads(payloads)
+    snapshots = [
+        timed
+        for timed in parse_archive_response(merged_payload, site_tz=site.timezone_name)
+        if start_utc <= timed.at <= end_utc
+    ]
     snapshots.sort(key=lambda timed: timed.at)
     return LoadResult(
         snapshots=tuple(snapshots),
