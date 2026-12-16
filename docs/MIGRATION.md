@@ -205,12 +205,23 @@ existiert nicht (Backlog, §11). Die Übernahme läuft über den Import:
    aktuellen Config übernommen. Der Per-Windows-Editor („Bearbeiten“)
    editiert nur Schwellen/Geometrie bestehender Fenster.
 
+### 5.2a Räume, globale Defaults und Fenster-Overrides
+
+Die Konfiguration ist geschichtet: globale `defaults` → optionale `rooms` (mit `overrides` je Raum) → Overrides am einzelnen Fenster. Jedes Feld wird in dieser Reihenfolge aufgelöst (Fenster > Raum > Global); fehlt ein Feld auf allen Ebenen, lehnt das Backend die Konfiguration mit Feld- und Fensterpfad ab. `schutzraum` und `start_hour` bleiben fensterspezifisch; Geometrie und `window_id` sind Pflicht. Grenzen: höchstens 64 Räume, 512 Fenster.
+
+Bearbeitung im Panel (Sidebar **„Solar Window System“**, Sektion **„Einstellungen“**):
+
+- **Globale Standardwerte**: Regelwerte als Zahlen und Innentemperatur (Entity-ID) editieren. Ein leeres Feld löscht den Default (wird er dadurch für ein Fenster unauflösbar, meldet das Backend den Fehler und der Wert bleibt erhalten); „Einstellungen bearbeiten“ öffnet den Draft, „Übernehmen“ wendet ihn an, „Verwerfen“ verwirft ihn.
+- **Räume**: Raum anlegen („Raum hinzufügen“) und über „Bearbeiten“ Name, Raum-Innentemperatur sowie Raum-Overrides pflegen. Die Raumliste zeigt Fensterzahl und Anzahl Overrides; Fenster ohne Raumzuordnung werden gezählt. Die Zuordnung eines Fensters zu einem Raum erfolgt über `room_id` in den Fensterdaten und muss auf eine vorhandene Raum-ID zeigen.
+- **Fenster-Overrides**: Im Fenster-Editor („Bearbeiten“ eines Fensters) zeigt jeder Regelwert den effektiven Wert samt Herkunfts-Badge (`Fenster`/`Raum`/`Global`); das Override-Feld setzt einen Fensterwert. Die Innentemperatur zeigt alle drei Ebenen (Global, Raum, Fenster) mit effektivem Wert und Herkunft. Leeren eines Override-/Indoor-Feldes heißt **„erben“** — der Eintrag wird aus dem Draft entfernt, die nächste Ebene greift. Herkunft und effektive Innentemperatur werden vom Backend aus der aktuellen Konfiguration abgeleitet und nie gespeichert.
+
+Die Shadow-Mode-Regeln bleiben unverändert: Empfehlungsentitäten bleiben `solar_*`, der Blueprint zeigt weiter auf die alten `beschattung_*`-IDs, und nichts wird automatisch übernommen oder umgeschaltet. Änderungen an Defaults, Räumen, Innentemperatur oder Fenster-Overrides sind **nicht-strukturell** und werden per `apply_draft` **ohne Reload** live ersetzt; `reload_required` erscheint nur bei strukturellen Änderungen am Fenster-Set (Fenster hinzugefügt/entfernt, inklusive Erst-Import).
+
 ### 5.3 Übernehmen und ggf. Entry-Reload (kein zweiter Neustart)
 
 - **`apply_draft`** (Button „Übernehmen“, Revision-CAS) persistiert den
   Entwurf zuerst und ersetzt dann die Live-Config synchron.
-- **Nicht-strukturelle** Änderung (z. B. nur Schwellen an bestehenden
-  Fenstern): Live-Swap **ohne Reload**, Entitäten aktualisieren sich an Ort.
+- **Nicht-strukturelle** Änderung (z. B. nur Schwellen, Raum-/Default-Werte, Innentemperatur oder Overrides an bestehenden Fenstern): Live-Swap **ohne Reload**, Entitäten aktualisieren sich an Ort.
 - **Strukturelle** Änderung (Fenster hinzugefügt/entfernt — gilt auch für
   den Erst-Import in §5.2): `apply_draft` meldet `reload_required: true`.
   Das Panel zeigt dann den Banner plus Button **„Integration neu laden“**
