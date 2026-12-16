@@ -881,3 +881,228 @@ describe("panel room and global indoor editing", () => {
     }
   });
 });
+
+
+function changeTargetFor(selector, attrName, attrValue, value) {
+  return {
+    target: {
+      closest: (candidate) =>
+        candidate === selector ? fakeInput(attrName, attrValue, value) : null,
+    },
+  };
+}
+
+describe("panel window room assignment", () => {
+  test("window editor room select sets and clears draft window room_id through the save flow", async () => {
+    const h = await createHarness();
+    try {
+      await h.panel._openEditor("w2");
+      let html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-window-room/);
+      assert.match(html, />Kein Raum</);
+      assert.match(html, />Wohnzimmer</);
+      assert.match(html, /option value="kueche"[^>]*selected/);
+
+      h.panel._onChange(
+        changeTargetFor("select[data-window-room]", "data-window-room", "", "wohnzimmer"),
+      );
+      let draftWindow = h.panel._editing.draftConfig.windows.find(
+        (win) => win.window_id === "w2",
+      );
+      assert.equal(draftWindow.room_id, "wohnzimmer");
+      assert.notEqual(h.panel._debounceTimer, null);
+      let flushed = await h.panel._flushWindowEditor();
+      assert.equal(flushed, true);
+      let saved = h.savedDrafts.at(-1);
+      assert.equal(
+        saved.windows.find((win) => win.window_id === "w2").room_id,
+        "wohnzimmer",
+      );
+
+      h.panel._onChange(
+        changeTargetFor("select[data-window-room]", "data-window-room", "", ""),
+      );
+      draftWindow = h.panel._editing.draftConfig.windows.find(
+        (win) => win.window_id === "w2",
+      );
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(draftWindow, "room_id"),
+        false,
+      );
+      flushed = await h.panel._flushWindowEditor();
+      assert.equal(flushed, true);
+      saved = h.savedDrafts.at(-1);
+      const savedW2 = saved.windows.find((win) => win.window_id === "w2");
+      assert.equal(Object.prototype.hasOwnProperty.call(savedW2, "room_id"), false);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+});
+
+describe("panel create window form", () => {
+  async function fillValidNewWindow(panel, overrides = {}) {
+    const values = {
+      windowId: "w3",
+      name: "Terrasse",
+      roomId: "",
+      width: "1.5",
+      height: "1.2",
+      azimuth: "180",
+      ...overrides,
+    };
+    for (const [field, value] of Object.entries(values)) {
+      panel._onNewWindowField(field, value);
+    }
+  }
+
+  test("creates a roomless window, closes the form and shows the structural reload hint", async () => {
+    const h = await createHarness({
+      applyDraft: (msg) => {
+        const structural = (msg.draft?.windows ?? []).length > 2;
+        return { applied: true, revision: 8, reload_required: structural };
+      },
+    });
+    try {
+      await h.panel._openSettingsEditor();
+      await h.panel._openNewWindowForm();
+      let html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-new-window-form/);
+      assert.match(html, />Kein Raum</);
+      assert.match(html, /data-new-window-field="tilt"[^>]*value="90"/);
+
+      await fillValidNewWindow(h.panel);
+      const savesBefore = h.savedDrafts.length;
+      await h.panel._submitNewWindow();
+
+      const edit = h.panel._settingsEdit;
+      assert.ok(edit);
+      assert.equal(edit.newWindow, null);
+      const added = edit.draftConfig.windows.find((win) => win.window_id === "w3");
+      assert.ok(added);
+      assert.equal(added.name, "Terrasse");
+      assert.equal(added.geometry.azimuth_deg, 180);
+      assert.equal(added.geometry.tilt_deg, 90);
+      assert.equal(added.geometry.width_m, 1.5);
+      assert.equal(added.geometry.height_m, 1.2);
+      assert.equal(Object.prototype.hasOwnProperty.call(added, "room_id"), false);
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(added, "schwelle_poa_an"),
+        false,
+      );
+      assert.ok(h.savedDrafts.length > savesBefore);
+      assert.ok(
+        h.savedDrafts.at(-1).windows.some((win) => win.window_id === "w3"),
+      );
+
+      html = h.panel.shadowRoot.innerHTML;
+      assert.doesNotMatch(html, /data-new-window-form/);
+      assert.match(html, /strukturell/i);
+      assert.match(html, /reload_required/);
+      assert.match(html, /Übernehmen/);
+
+      await h.panel._applySettingsDraft();
+      assert.ok(h.panel._settingsEdit, "structural apply keeps the reload hint visible");
+      html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /Strukturelle Änderung übernommen/);
+      assert.match(html, /reload_required/);
+      assert.match(html, /Integration neu geladen/);
+      assert.match(html, /data-reload-integration/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("shows field errors and does not call the backend when fast validation fails", async () => {
+    const h = await createHarness();
+    try {
+      await h.panel._openSettingsEditor();
+      await h.panel._openNewWindowForm();
+      await fillValidNewWindow(h.panel, {
+        windowId: "w1",
+        width: "0.2",
+        azimuth: "400",
+      });
+      const savesBefore = h.savedDrafts.length;
+      await h.panel._submitNewWindow();
+
+      const edit = h.panel._settingsEdit;
+      assert.ok(edit?.newWindow, "form stays open on validation errors");
+      assert.match(edit.newWindow.errors.windowId, /bereits vergeben/);
+      assert.match(edit.newWindow.errors.width, /Rahmenbreite/);
+      assert.match(edit.newWindow.errors.azimuth, /360/);
+      assert.equal(h.savedDrafts.length, savesBefore);
+
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-new-window-form/);
+      assert.match(html, /data-new-window-error="windowId"/);
+      assert.match(html, /data-new-window-field="width"[^>]*value="0.2"/);
+      assert.equal(edit.draftConfig.windows.length, 2);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("keeps the form open with typed values when backend save_draft rejects the payload", async () => {
+    const h = await createHarness({
+      saveDraft: (payload) => {
+        if ((payload.windows ?? []).some((win) => win.window_id === "w3")) {
+          return {
+            saved: false,
+            error: "invalid_config",
+            message: "windows[2].geometry.width_m: must exceed 2 * frame_width_m",
+          };
+        }
+        return { saved: true, revision: 7 };
+      },
+    });
+    try {
+      await h.panel._openSettingsEditor();
+      await h.panel._openNewWindowForm();
+      await fillValidNewWindow(h.panel);
+      await h.panel._submitNewWindow();
+
+      const edit = h.panel._settingsEdit;
+      assert.ok(edit?.newWindow, "form stays open after backend error");
+      assert.match(edit.newWindow.error, /width_m/);
+      assert.equal(edit.draftConfig.windows.length, 2);
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-new-window-form/);
+      assert.match(html, /windows\[2\]\.geometry\.width_m/);
+      assert.match(html, /data-new-window-field="windowId"[^>]*value="w3"/);
+      assert.match(html, /data-new-window-field="name"[^>]*value="Terrasse"/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("escapes room names and form values in all new render paths", async () => {
+    const config = baseConfig();
+    config.rooms[0].name = '<img src=x onerror="alert(1)">';
+    const h = await createHarness({ config });
+    try {
+      await h.panel._openEditor("w1");
+      let html = h.panel.shadowRoot.innerHTML;
+      assert.ok(!html.includes('<img src=x onerror='));
+      assert.ok(
+        html.includes("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"),
+      );
+
+      await h.panel._openNewWindowForm();
+      await fillValidNewWindow(h.panel, {
+        name: '<script>alert("x")</script>',
+        width: "0",
+      });
+      await h.panel._submitNewWindow();
+      html = h.panel.shadowRoot.innerHTML;
+      assert.ok(!html.includes('<script>alert("x")</script>'));
+      assert.ok(html.includes("&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;"));
+      assert.ok(!html.includes('<img src=x onerror='));
+      assert.ok(
+        html.includes("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"),
+      );
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+});

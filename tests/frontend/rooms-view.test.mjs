@@ -3,11 +3,14 @@ import assert from "node:assert/strict";
 
 import {
   LAYERED_FIELDS,
+  applyNewWindowToDraft,
   buildIndoorLevels,
   buildLayeredFieldRows,
+  buildRoomOptions,
   buildRoomRows,
   resolveIndoorLevelState,
   resolveWindowOriginState,
+  validateNewWindow,
 } from "../../custom_components/solar_window_system/frontend/rooms-view.js";
 
 const DEFAULTS = {
@@ -386,5 +389,223 @@ describe("buildIndoorLevels", () => {
       effective: "sensor.indoor_global",
       origin: "default",
     });
+  });
+});
+
+
+describe("buildRoomOptions", () => {
+  const rooms = [
+    { id: "wohnzimmer", name: "Wohnzimmer" },
+    { id: "kueche", name: "Küche" },
+    { id: "bad", name: "Bad" },
+    { id: "wohnzimmer", name: "Duplikat" },
+    { id: "", name: "Ohne ID" },
+    null,
+  ];
+
+  test("includes Kein Raum first and selects it when no room is assigned", () => {
+    const options = buildRoomOptions(rooms, null);
+    assert.deepEqual(options, [
+      { value: "", label: "Kein Raum", selected: true },
+      { value: "bad", label: "Bad", selected: false },
+      { value: "kueche", label: "Küche", selected: false },
+      { value: "wohnzimmer", label: "Wohnzimmer", selected: false },
+    ]);
+    assert.equal(buildRoomOptions(rooms, undefined)[0].selected, true);
+    assert.equal(buildRoomOptions(null, "")[0].selected, true);
+  });
+
+  test("displays room names and selects the current room", () => {
+    const options = buildRoomOptions(rooms, "kueche");
+    assert.equal(options[0].selected, false);
+    const selected = options.filter((option) => option.selected);
+    assert.equal(selected.length, 1);
+    assert.deepEqual(selected[0], {
+      value: "kueche",
+      label: "Küche",
+      selected: true,
+    });
+  });
+
+  test("shows an unknown current room_id explicitly and keeps it selected", () => {
+    const options = buildRoomOptions(rooms, "gibtsnicht");
+    assert.equal(options[0].selected, false);
+    const unknown = options.find((option) => option.value === "gibtsnicht");
+    assert.ok(unknown);
+    assert.equal(unknown.selected, true);
+    assert.equal(unknown.unknown, true);
+    assert.match(unknown.label, /gibtsnicht/);
+    assert.match(unknown.label, /unbekannt/);
+  });
+});
+
+describe("validateNewWindow", () => {
+  const baseFields = {
+    windowId: "w3",
+    name: "",
+    roomId: "",
+    width: "1.5",
+    height: "1.2",
+    azimuth: "180",
+    tilt: "90",
+  };
+
+  test("accepts a valid new window with empty optional fields", () => {
+    assert.deepEqual(validateNewWindow(baseFields, ["w1", "w2"]), {
+      ok: true,
+      errors: {},
+    });
+    const minimal = { ...baseFields };
+    delete minimal.tilt;
+    assert.deepEqual(validateNewWindow(minimal, []), { ok: true, errors: {} });
+  });
+
+  test("requires a slug-like unique window_id", () => {
+    let result = validateNewWindow({ ...baseFields, windowId: "  " }, []);
+    assert.equal(result.ok, false);
+    assert.match(result.errors.windowId, /erforderlich/i);
+
+    for (const bad of ["-w3", "w 3", "w/3", "wä3", "w.3"]) {
+      result = validateNewWindow({ ...baseFields, windowId: bad }, []);
+      assert.equal(result.ok, false, bad);
+      assert.match(result.errors.windowId, /Slug|Fenster-ID/i);
+    }
+
+    result = validateNewWindow({ ...baseFields, windowId: "w2" }, ["w1", "w2"]);
+    assert.equal(result.ok, false);
+    assert.match(result.errors.windowId, /bereits vergeben/);
+  });
+
+  test("requires positive geometry above twice the frame width", () => {
+    let result = validateNewWindow({ ...baseFields, width: "" }, []);
+    assert.equal(result.ok, false);
+    assert.match(result.errors.width, /erforderlich/i);
+
+    result = validateNewWindow({ ...baseFields, width: "0" }, []);
+    assert.match(result.errors.width, /größer als 0/);
+
+    result = validateNewWindow({ ...baseFields, width: "-1.2" }, []);
+    assert.match(result.errors.width, /größer als 0/);
+
+    result = validateNewWindow({ ...baseFields, width: "0.25" }, []);
+    assert.equal(result.ok, false);
+    assert.match(result.errors.width, /Rahmenbreite/);
+
+    result = validateNewWindow({ ...baseFields, height: "0.25" }, []);
+    assert.equal(result.ok, false);
+    assert.match(result.errors.height, /Rahmenbreite/);
+
+    result = validateNewWindow({ ...baseFields, height: "0.2" }, []);
+    assert.match(result.errors.height, /Rahmenbreite/);
+
+    result = validateNewWindow({ ...baseFields, width: "0.6" }, [], { frameWidth: 0.3 });
+    assert.equal(result.ok, false);
+    assert.match(result.errors.width, /Rahmenbreite/);
+  });
+
+  test("validates azimuth 0..360 and tilt 0..90", () => {
+    const azimuthCases = [["0", true], ["360", true], ["-1", false], ["360.1", false], ["", false], ["abc", false]];
+    for (const [azimuth, ok] of azimuthCases) {
+      const result = validateNewWindow({ ...baseFields, azimuth }, []);
+      assert.equal(result.ok, ok, "azimuth " + azimuth);
+      if (!ok) {
+        assert.ok(result.errors.azimuth);
+      }
+    }
+    const tiltCases = [["0", true], ["90", true], ["-0.1", false], ["90.1", false], ["abc", false]];
+    for (const [tilt, ok] of tiltCases) {
+      const result = validateNewWindow({ ...baseFields, tilt }, []);
+      assert.equal(result.ok, ok, "tilt " + tilt);
+      if (!ok) {
+        assert.ok(result.errors.tilt);
+      }
+    }
+  });
+
+  test("optional layered fields must be numeric when provided", () => {
+    assert.equal(
+      validateNewWindow({ ...baseFields, schwelle_poa_an: "" }, []).ok,
+      true,
+    );
+    assert.equal(
+      validateNewWindow({ ...baseFields, schwelle_poa_an: "310", temp_innen_a: "22.5" }, []).ok,
+      true,
+    );
+    const result = validateNewWindow({ ...baseFields, temp_innen_a: "warm" }, []);
+    assert.equal(result.ok, false);
+    assert.match(result.errors.temp_innen_a, /Zahl/);
+  });
+});
+
+describe("applyNewWindowToDraft", () => {
+  const draft = {
+    defaults: { schwelle_poa_an: 300 },
+    rooms: [{ id: "wohnzimmer", name: "Wohnzimmer", overrides: {} }],
+    windows: [{ window_id: "w1", name: "Alt", geometry: { window_id: "w1" } }],
+  };
+  const fields = {
+    windowId: " w3 ",
+    name: "  ",
+    roomId: "",
+    width: "1.5",
+    height: "1.2",
+    azimuth: "180",
+    tilt: "",
+    schwelle_poa_an: "",
+    temp_innen_a: "22.5",
+  };
+
+  test("appends a window without mutating the input draft or fields", () => {
+    const draftBefore = structuredClone(draft);
+    const fieldsBefore = structuredClone(fields);
+    const next = applyNewWindowToDraft(draft, fields);
+
+    assert.notEqual(next, draft);
+    assert.deepEqual(draft, draftBefore);
+    assert.deepEqual(fields, fieldsBefore);
+    assert.equal(next.windows.length, 2);
+    assert.equal(next.windows[0].window_id, "w1");
+    assert.deepEqual(next.windows[1], {
+      window_id: "w3",
+      name: "w3",
+      geometry: {
+        window_id: "w3",
+        azimuth_deg: 180,
+        tilt_deg: 90,
+        width_m: 1.5,
+        height_m: 1.2,
+      },
+      temp_innen_a: 22.5,
+    });
+    assert.equal(Object.prototype.hasOwnProperty.call(next.windows[1], "room_id"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(next.windows[1], "schwelle_poa_an"), false);
+  });
+
+  test("keeps explicit name, room assignment and optional layered values", () => {
+    const next = applyNewWindowToDraft(draft, {
+      ...fields,
+      name: "Terrasse",
+      roomId: "wohnzimmer",
+      tilt: "85",
+      schwelle_poa_an: "310",
+      temp_innen_a: "",
+      temp_aussen_a: "-5",
+    });
+    const added = next.windows[1];
+    assert.equal(added.name, "Terrasse");
+    assert.equal(added.room_id, "wohnzimmer");
+    assert.equal(added.geometry.tilt_deg, 85);
+    assert.equal(added.schwelle_poa_an, 310);
+    assert.equal(added.temp_aussen_a, -5);
+    assert.equal(Object.prototype.hasOwnProperty.call(added, "temp_innen_a"), false);
+  });
+
+  test("handles a draft without a windows array and does not mutate cloned rooms", () => {
+    const empty = { rooms: draft.rooms };
+    const next = applyNewWindowToDraft(empty, fields);
+    assert.equal(next.windows.length, 1);
+    assert.equal(empty.windows, undefined);
+    next.rooms[0].name = "Geändert";
+    assert.equal(draft.rooms[0].name, "Wohnzimmer");
   });
 });

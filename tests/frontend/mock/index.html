@@ -27,6 +27,7 @@
   <button type="button" data-scene="draft">Entwurf-Szene</button>
   <button type="button" data-scene="first">Erst-Import (0 Fenster)</button>
   <button type="button" data-scene="rooms">Räume / Herkunft</button>
+  <button type="button" data-scene="room-forms">Räume + Fenster anlegen</button>
   <button type="button" data-scene="window-origins">Fenster w1 / Herkunft</button>
 </div>
 <button type="button" id="error-toggle">Backend-Fehler (get_state) simulieren</button>
@@ -107,6 +108,7 @@ const FIXTURES = {
 FIXTURES.draft = FIXTURES.normal;
 FIXTURES.first = structuredClone(FIXTURES.empty);
 FIXTURES.rooms = FIXTURES.normal;
+FIXTURES["room-forms"] = FIXTURES.normal;
 FIXTURES["window-origins"] = FIXTURES.normal;
 
 const LAYERED_FIELDS = [
@@ -263,6 +265,7 @@ const backend = {
   draft: null,
   revision: 7,
   errorState: false,
+  reloadRequired: false,
   cancelledJobs: new Set(),
 };
 
@@ -271,7 +274,13 @@ function resetBackend(scene) {
   backend.draft = null;
   backend.revision = 7;
   backend.errorState = false;
+  backend.reloadRequired = false;
   backend.cancelledJobs = new Set();
+  if (scene === "room-forms") {
+    // Rooms present plus a roomless window: assign w3 to a room in the
+    // window editor, then add another roomless window via "Fenster anlegen".
+    backend.active.windows.push(mockWindow("w3", "Terrasse", 200.0, null, {}));
+  }
   if (scene === "draft") {
     const draft = structuredClone(backend.active);
     draft.windows[0].schwelle_poa_an = 150.0;
@@ -527,7 +536,16 @@ const fakeHass = {
             return Promise.resolve({ error: "mock_backend_error", entry_id: "mock_entry" });
           }
           let state;
-          if (currentScene === "first" && (backend.active.windows ?? []).length > 0) {
+          if (currentScene === "room-forms") {
+            // Reflect the active window set (including newly created
+            // windows after apply) and keep the roomless/room assignment
+            // changes visible in the panel rows.
+            const wins = {};
+            for (const w of backend.active.windows ?? []) {
+              wins[w.window_id] = { shading: "off", close_window: "off", ventilate: "off", wind_cooling: "off" };
+            }
+            state = { entry_id: "mock_entry", last_raw_unknown: false, restore_complete: true, windows: wins, last_result: null };
+          } else if (currentScene === "first" && (backend.active.windows ?? []).length > 0) {
             // After apply+reload the imported windows are live.
             const wins = {};
             for (const w of backend.active.windows) {
@@ -535,9 +553,10 @@ const fakeHass = {
             }
             state = { entry_id: "mock_entry", last_raw_unknown: false, restore_complete: true, windows: wins, last_result: null };
           } else {
-            state = structuredClone(FIXTURES[currentScene]);
+            state = structuredClone(FIXTURES[currentScene] ?? FIXTURES.normal);
           }
           state.revision = backend.revision;
+          state.reload_required = backend.reloadRequired === true;
           state.sun = { elevation_deg: 38.5, azimuth_deg: 205.2 };
           return Promise.resolve(state);
         }
@@ -585,9 +604,11 @@ const fakeHass = {
           backend.active = structuredClone(draft);
           backend.draft = null;
           backend.revision += 1;
+          backend.reloadRequired = structural;
           return Promise.resolve({ applied: true, revision: backend.revision, reload_required: structural });
         }
         case "solar_window_system/reload_integration":
+          backend.reloadRequired = false;
           return Promise.resolve({ reloaded: true });
         case "solar_window_system/get_day_chart":
           return Promise.resolve(dayChart(msg));
