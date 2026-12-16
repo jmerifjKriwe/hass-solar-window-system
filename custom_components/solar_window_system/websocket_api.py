@@ -14,6 +14,7 @@ too_large, no_draft) rather than raised, so the panel can render them.
 
 from __future__ import annotations
 
+import asyncio
 import bisect
 import copy
 import logging
@@ -106,6 +107,26 @@ def _user_id(connection: ActiveConnection) -> str:
     user = getattr(connection, "user", None)
     user_id = getattr(user, "id", None)
     return str(user_id) if user_id else "anonymous"
+
+
+def _begin_own_write(store: dict[str, Any]) -> asyncio.Event:
+    """Publish the completion event the entry update listener waits on.
+
+    Called synchronously BEFORE persisting: async_update_entry eagerly
+    starts the listener, which then waits here instead of on a fixed
+    number of loop turns. The writer sets the event after its synchronous
+    live-replace/revision block (or on failure), so the listener always
+    re-checks revisions against the final state.
+    """
+    event = asyncio.Event()
+    store["own_write_event"] = event
+    return event
+
+
+def _finish_own_write(store: dict[str, Any], event: asyncio.Event) -> None:
+    """Release the update listener once the own write reached a final state."""
+    event.set()
+    store.pop("own_write_event", None)
 
 
 def _drafts(store: dict[str, Any]) -> dict[str, Any]:
@@ -510,9 +531,14 @@ async def handle_apply_draft(
     new_parsed = _dc_replace(parsed_draft, revision=new_revision)
     new_data = entry_data(new_parsed.name, new_parsed)
 
+    # Published BEFORE persisting: async_update_entry eagerly starts the
+    # update listener, which waits on this event instead of a fixed yield.
+    own_write = _begin_own_write(store)
+
     try:
         hass.config_entries.async_update_entry(entry_obj, data=new_data)
     except Exception as err:  # noqa: BLE001 - live config untouched, report failure
+        _finish_own_write(store, own_write)
         _LOGGER.warning("Solar Window apply could not persist entry %s: %s", entry_id, err)
         connection.send_result(
             msg["id"],
@@ -536,6 +562,7 @@ async def handle_apply_draft(
         store["parsed"] = new_parsed
         runtime.config_revision = new_revision
     except Exception as err:  # noqa: BLE001 - persisted ahead; listener converges
+        _finish_own_write(store, own_write)
         _LOGGER.exception(
             "Solar Window apply persisted revision %s but live replace failed for %s",
             new_revision,
@@ -556,6 +583,9 @@ async def handle_apply_draft(
             },
         )
         return
+    # Release the listener after the successful live swap: it re-checks the
+    # revisions and ignores this apply (entry revision == runtime revision).
+    _finish_own_write(store, own_write)
     _drafts(store).pop(_user_id(connection), None)
 
     connection.send_result(
@@ -611,11 +641,18 @@ def _spec_for(key: str) -> SensorSpec | None:
 
 
 def _build_snapshots(raw_snapshots: list[Any]) -> tuple[Snapshot, ...]:
-    """Resolve manual snapshot dicts through DEFAULT_SPECS into Snapshots."""
+    """Resolve manual snapshot dicts through DEFAULT_SPECS into Snapshots.
+
+    Unknown snapshot, reading and reading-entry keys raise ValueError
+    (mapped to an invalid_snapshots result) instead of being dropped.
+    """
     snapshots: list[Snapshot] = []
     for index, raw in enumerate(raw_snapshots):
         if not isinstance(raw, Mapping):
             raise ValueError(f"snapshots[{index}]: must be a mapping")
+        unknown_keys = sorted(str(key) for key in raw if key not in ("taken_at", "readings"))
+        if unknown_keys:
+            raise ValueError(f"snapshots[{index}]: unknown key(s) {unknown_keys!r}")
         taken_at = _parse_dt(raw.get("taken_at"))
         readings_raw = raw.get("readings") or {}
         if not isinstance(readings_raw, Mapping):
@@ -624,9 +661,20 @@ def _build_snapshots(raw_snapshots: list[Any]) -> tuple[Snapshot, ...]:
         for key, reading_raw in readings_raw.items():
             spec = _spec_for(str(key))
             if spec is None:
-                continue
+                # Never drop a reading silently: a typo would otherwise look
+                # like a missing measurement in the simulation result.
+                raise ValueError(f"snapshots[{index}].readings.{key}: unknown reading key")
             if not isinstance(reading_raw, Mapping):
                 raise ValueError(f"snapshots[{index}].readings.{key}: must be a mapping")
+            unknown_fields = sorted(
+                str(field)
+                for field in reading_raw
+                if field not in ("value", "source", "observed_at")
+            )
+            if unknown_fields:
+                raise ValueError(
+                    f"snapshots[{index}].readings.{key}: unknown key(s) {unknown_fields!r}"
+                )
             raw_value = reading_raw.get("value")
             if isinstance(raw_value, bool):
                 raise ValueError(f"snapshots[{index}].readings.{key}.value: must be a number")
@@ -654,7 +702,11 @@ def _run_chunked(snapshots, config, cancel_event: threading.Event) -> Simulation
         if cancel_event.is_set():
             raise _SimulationCancelledError
         chunk = snapshots[start : start + _CHUNK_SIZE]
-        run = run_series(chunk, effective, initial_state=state, policy=Policy.REPLAY)
+        # adapt_interval=False: the full-series spacing already adapted
+        # "effective"; re-adapting per chunk could diverge from a full run.
+        run = run_series(
+            chunk, effective, initial_state=state, policy=Policy.REPLAY, adapt_interval=False
+        )
         entries.extend(
             (taken_at, _dc_replace(result, resolution_limited=resolution_limited))
             for taken_at, result in run.entries
@@ -1790,9 +1842,13 @@ async def handle_calibrate_thermal(
     new_revision = runtime.config_revision + 1
     new_parsed = _dc_replace(parsed, thermal=new_thermal, revision=new_revision)
     new_data = entry_data(new_parsed.name, new_parsed)
+    # Same own-write contract as apply_draft: the listener waits for the
+    # synchronous revision bump below instead of a fixed loop yield.
+    own_write = _begin_own_write(store)
     try:
         hass.config_entries.async_update_entry(entry_obj, data=new_data)
     except Exception as err:  # noqa: BLE001 - live state untouched, report failure
+        _finish_own_write(store, own_write)
         _LOGGER.warning(
             "Solar Window thermal calibration could not persist entry %s: %s",
             entry_id,
@@ -1819,6 +1875,7 @@ async def handle_calibrate_thermal(
     # own write (non-structural, no reload).
     runtime.config_revision = new_revision
     store["parsed"] = new_parsed
+    _finish_own_write(store, own_write)
     connection.send_result(
         msg["id"],
         _thermal_result_base(

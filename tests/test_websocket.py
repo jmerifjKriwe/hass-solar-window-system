@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import math
 import threading
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 pytest.importorskip("homeassistant")
 
-from pytest_homeassistant.common import MockConfigEntry  # noqa: E402
+from pytest_homeassistant.common import MockConfigEntry, MockUser  # noqa: E402
 
 from custom_components.solar_window_system.config import initial_entry_data  # noqa: E402
 from custom_components.solar_window_system.const import DOMAIN  # noqa: E402
@@ -2412,3 +2414,152 @@ async def test_calibrate_thermal_conflicts_with_concurrent_draft_apply(
     assert store["parsed"].revision == 1
     assert store["parsed"].engine_config.windows[0].schwelle_poa_an == pytest.approx(512.0)
     assert store["parsed"].thermal["w1"].h_w_per_k == pytest.approx(91.0)
+
+
+async def test_run_simulation_manual_rejects_unknown_keys(hass, hass_ws_client) -> None:
+    await setup_entry(hass)
+    client = await hass_ws_client()
+
+    async def run(snapshots):
+        return await ws_result(
+            client,
+            {
+                "type": f"{DOMAIN}/run_simulation",
+                "entry_id": ENTRY_ID,
+                "source": "manual",
+                "job_id": "job_unknown_keys",
+                "snapshots": snapshots,
+                "config": "active",
+            },
+        )
+
+    snapshots = _manual_snapshots()
+    snapshots[0]["readings"]["bogus"] = {"value": 1.0}
+    result = await run(snapshots)
+    assert result["error"] == "invalid_snapshots"
+    assert "bogus" in result["message"]
+
+    snapshots = _manual_snapshots()
+    snapshots[0]["extra"] = 1
+    result = await run(snapshots)
+    assert result["error"] == "invalid_snapshots"
+    assert "extra" in result["message"]
+
+    snapshots = _manual_snapshots()
+    snapshots[0]["readings"]["ghi"]["extra"] = 1
+    result = await run(snapshots)
+    assert result["error"] == "invalid_snapshots"
+    assert "extra" in result["message"]
+
+
+async def test_chunked_simulation_does_not_re_adapt_per_chunk(hass, monkeypatch) -> None:
+    from custom_components.solar_window_system import websocket_api as ws_module
+    from custom_components.solar_window_system.engine import simulation as sim_module
+    from custom_components.solar_window_system.engine.model import Snapshot
+
+    await setup_entry(hass)
+    config = store_of(hass)["config"]
+
+    # 401 snapshots: first two chunks are uniform (15 min, then 60 min), so the
+    # full-series median is 37.5 min while the second chunk's own median is
+    # 60 min. Re-adapting inside run_series would raise the interval for that
+    # chunk and could diverge from the unchunked run.
+    start = datetime(2026, 6, 21, tzinfo=UTC)
+    times = []
+    at = start
+    for index in range(401):
+        times.append(at)
+        at += timedelta(minutes=15 if index < 199 else 60)
+
+    calls = []
+    real_adapted = sim_module.adapted_config
+
+    def spy(config_in, spacing):
+        calls.append(spacing)
+        return real_adapted(config_in, spacing)
+
+    monkeypatch.setattr(sim_module, "adapted_config", spy)
+    ws_module._run_chunked(
+        tuple(Snapshot(taken_at=taken, readings={}) for taken in times),
+        config,
+        threading.Event(),
+    )
+    # The only adaptation is the full-series one in _run_chunked; the chunked
+    # run_series calls must not adapt again.
+    assert calls == []
+
+
+async def test_drafts_are_per_user_and_cas_conflicts_across_clients(hass, hass_ws_client) -> None:
+    from homeassistant.auth.const import GROUP_ID_ADMIN
+
+    await setup_entry(hass)
+    admin_group = await hass.auth.async_get_group(GROUP_ID_ADMIN)
+    second = MockUser(name="Second Admin", groups=[admin_group]).add_to_hass(hass)
+    refresh = await hass.auth.async_create_refresh_token(second, "https://example.com/app")
+    second_token = hass.auth.async_create_access_token(refresh)
+
+    client_a = await hass_ws_client()
+    client_b = await hass_ws_client(access_token=second_token)
+
+    config_result = await ws_result(
+        client_a, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID}
+    )
+    draft_a = draft_from_config(config_result["config"])
+    draft_a["windows"][0]["schwelle_poa_an"] = 500.0
+    await ws_result(
+        client_a, {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": draft_a}
+    )
+
+    # B neither sees nor overwrites A's draft; each user has their own slot.
+    config_b = await ws_result(client_b, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    assert config_b["draft"] is None
+    draft_b = draft_from_config(config_b["config"])
+    draft_b["windows"][0]["schwelle_poa_an"] = 600.0
+    await ws_result(
+        client_b, {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": draft_b}
+    )
+    config_a = await ws_result(client_a, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    assert config_a["draft"]["windows"][0]["schwelle_poa_an"] == 500.0
+
+    # Both clients saw revision 0; B applies first and A's CAS apply loses.
+    applied_b = await ws_result(
+        client_b, {"type": f"{DOMAIN}/apply_draft", "entry_id": ENTRY_ID, "expected_revision": 0}
+    )
+    assert applied_b["applied"] is True
+    conflict_a = await ws_result(
+        client_a, {"type": f"{DOMAIN}/apply_draft", "entry_id": ENTRY_ID, "expected_revision": 0}
+    )
+    assert conflict_a["error"] == "revision_conflict"
+    assert conflict_a["current_revision"] == 1
+
+
+async def test_update_listener_waits_for_apply_event(hass, monkeypatch) -> None:
+    from custom_components.solar_window_system import _async_update_listener
+
+    entry = await setup_entry(hass)
+    store = store_of(hass)
+    runtime = store["runtime"]
+    reload_spy = AsyncMock(return_value=True)
+    monkeypatch.setattr(hass.config_entries, "async_reload", reload_spy)
+
+    # Own apply still in flight: the listener must wait, then ignore the
+    # equal revisions instead of reloading.
+    event = asyncio.Event()
+    store["own_write_event"] = event
+    task = hass.async_create_task(_async_update_listener(hass, entry))
+    await asyncio.sleep(0)
+    assert not task.done()
+    event.set()
+    await task
+    reload_spy.assert_not_called()
+
+    # Failed live swap: entry revision is ahead, the listener reloads.
+    # A fake entry keeps the real registered listener out of this unit test.
+    ahead = SimpleNamespace(entry_id=entry.entry_id, data={"revision": runtime.config_revision + 1})
+    store["own_write_event"] = asyncio.Event()
+    task = hass.async_create_task(_async_update_listener(hass, ahead))
+    await asyncio.sleep(0)
+    assert not task.done()
+    store["own_write_event"].set()
+    await task
+    reload_spy.assert_called_once_with(entry.entry_id)

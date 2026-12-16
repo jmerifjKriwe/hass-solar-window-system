@@ -170,19 +170,25 @@ def run_series(
     config: SystemConfig,
     initial_state: EngineState | None = None,
     policy: Policy = Policy.REPLAY,
+    *,
+    adapt_interval: bool = True,
 ) -> SimulationRun:
     """Evaluate snapshots in order, threading the engine state.
 
-    Each step uses snapshot.taken_at as now. The config is copied with its
-    eval_interval adapted to the median snapshot spacing when that spacing
-    is larger (see module docstring); the caller config is never mutated.
-    not_live_equivalent follows policy (REPLAY runs are not live-equivalent).
+    Each step uses snapshot.taken_at as now. When adapt_interval is true
+    (default) the config is copied with its eval_interval adapted to the
+    median snapshot spacing when that spacing is larger (see module
+    docstring); the caller config is never mutated. adapt_interval=False
+    keeps config.eval_interval as given - chunked callers that already
+    adapted on the full series must not re-adapt per chunk, which could
+    diverge from an unchunked run. not_live_equivalent follows policy
+    (REPLAY runs are not live-equivalent).
     """
     policy = Policy(policy)
     series = tuple(snapshots)
     times = [snapshot.taken_at for snapshot in series]
     spacing = median_spacing(times)
-    effective_config = adapted_config(config, spacing)
+    effective_config = adapted_config(config, spacing) if adapt_interval else config
     smallest = smallest_debounce_delay(config)
     resolution_limited = spacing is not None and smallest is not None and spacing > smallest
 

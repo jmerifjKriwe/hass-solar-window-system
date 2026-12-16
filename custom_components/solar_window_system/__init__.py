@@ -81,17 +81,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reload only for external edits (entry revision ahead of the runtime).
 
-    The revision check is deferred by one loop turn: HA starts listener
-    tasks eagerly inside async_update_entry, i.e. before an applier's
-    synchronous (no-await) live-replace block has run. Yielding once lets
-    that block complete first, so our own persisted apply compares equal
-    and is ignored, while a failed live replace still leaves the entry
-    ahead and reloads here to converge.
+    HA starts listener tasks eagerly inside async_update_entry, i.e. while
+    an apply handler is still between persisting the entry and swapping the
+    live config. Instead of yielding a fixed number of loop turns, the
+    listener waits on the writer's completion event (published in the entry
+    store before persisting): once it is set, either the live swap ran (own
+    write: revisions equal, ignore) or it failed (entry ahead: reload to
+    converge). An external edit has no event and is checked immediately.
     """
-    await asyncio.sleep(0)
     store = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     if store is None:
         return
+    own_write_event = store.get("own_write_event")
+    if isinstance(own_write_event, asyncio.Event) and not own_write_event.is_set():
+        await own_write_event.wait()
     runtime: DecisionRuntime = store["runtime"]
     new_revision = entry.data.get("revision", 0)
     if isinstance(new_revision, bool) or not isinstance(new_revision, int):
