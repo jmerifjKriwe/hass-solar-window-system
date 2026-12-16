@@ -83,6 +83,8 @@ function loadDeps() {
         buildRoomRows: roomsView.buildRoomRows,
         buildLayeredFieldRows: roomsView.buildLayeredFieldRows,
         buildIndoorLevels: roomsView.buildIndoorLevels,
+        resolveWindowOriginState: roomsView.resolveWindowOriginState,
+        resolveIndoorLevelState: roomsView.resolveIndoorLevelState,
         deriveOriginsForWindow: roomsView.deriveOriginsForWindow,
         PANEL_CSS: styles.PANEL_CSS,
       }),
@@ -451,6 +453,14 @@ class SolarWindowSystemPanel extends HTMLElement {
       }
       return;
     }
+    const defaultField = event.target?.closest?.("input[data-default-field]");
+    if (defaultField) {
+      void this._onDefaultInputValue(
+        defaultField.getAttribute("data-default-field"),
+        defaultField.value,
+      );
+      return;
+    }
     const globalIndoor = event.target?.closest?.("input[data-global-indoor]");
     if (globalIndoor) {
       void this._onGlobalIndoorInput(globalIndoor.value);
@@ -558,9 +568,87 @@ class SolarWindowSystemPanel extends HTMLElement {
   }
 
 
-  _rememberDraft(payload) {
+  _layerMetaFromResponse(response) {
+    if (!response || typeof response !== "object") {
+      return null;
+    }
+    const origins =
+      response.origins && typeof response.origins === "object" ? response.origins : null;
+    const effectiveIndoor =
+      response.effective_indoor && typeof response.effective_indoor === "object"
+        ? response.effective_indoor
+        : null;
+    const indoorOrigins =
+      response.indoor_origins && typeof response.indoor_origins === "object"
+        ? response.indoor_origins
+        : null;
+    if (!origins && !effectiveIndoor && !indoorOrigins) {
+      return null;
+    }
+    return {
+      origins: origins ? clonePlain(origins) : null,
+      effective_indoor: effectiveIndoor ? clonePlain(effectiveIndoor) : null,
+      indoor_origins: indoorOrigins ? clonePlain(indoorOrigins) : null,
+      source: "backend",
+    };
+  }
+
+  _activeLayerMeta() {
+    if (!this._configData) {
+      return null;
+    }
+    const meta = this._layerMetaFromResponse({
+      origins: this._configData.origins,
+      effective_indoor: this._configData.effective_indoor,
+      indoor_origins: this._configData.indoor_origins,
+    });
+    return meta;
+  }
+
+  _applyLayerMeta(edit, response) {
+    if (!edit) {
+      return false;
+    }
+    const meta = this._layerMetaFromResponse(response);
+    if (!meta) {
+      return false;
+    }
+    edit.layerMeta = {
+      origins: meta.origins ?? edit.layerMeta?.origins ?? null,
+      effective_indoor:
+        meta.effective_indoor ?? edit.layerMeta?.effective_indoor ?? null,
+      indoor_origins: meta.indoor_origins ?? edit.layerMeta?.indoor_origins ?? null,
+      source: "backend",
+    };
+    return true;
+  }
+
+  _rememberDraft(payload, response) {
     if (this._configData && payload && typeof payload === "object") {
       this._configData.draft = clonePlain(payload);
+      this._configData.draftMeta = this._layerMetaFromResponse(response);
+    }
+  }
+
+  _revertUnresolvedDefaults(edit, message) {
+    if (!edit?.pendingDefaultReverts || typeof edit.pendingDefaultReverts !== "object") {
+      return;
+    }
+    const text = String(message ?? "");
+    const defaults =
+      edit.draftConfig?.defaults &&
+      typeof edit.draftConfig.defaults === "object" &&
+      !Array.isArray(edit.draftConfig.defaults)
+        ? edit.draftConfig.defaults
+        : null;
+    if (!defaults) {
+      return;
+    }
+    for (const [field, previous] of Object.entries(edit.pendingDefaultReverts)) {
+      if (text.includes(field)) {
+        defaults[field] = previous;
+        delete edit.pendingDefaultReverts[field];
+      }
     }
   }
 
@@ -591,20 +679,33 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (!this._api || !this._entryId) {
       return null;
     }
+    if (this._editing) {
+      const flushed = await this._flushWindowEditor();
+      if (!flushed) {
+        return null;
+      }
+      this._editing = null;
+    }
     if (!this._configData) {
       await this._loadConfig(this._entryId);
     }
-    const base = this._configData?.draft ?? this._configData?.config;
+    const hasDraft =
+      this._configData?.draft !== null && this._configData?.draft !== undefined;
+    const base = hasDraft ? this._configData.draft : this._configData?.config;
     if (!base) {
       return null;
     }
-    this._editing = null;
     if (this._debounceTimer !== null) {
       clearTimeout(this._debounceTimer);
       this._debounceTimer = null;
     }
     this._settingsEdit = {
       draftConfig: clonePlain(base),
+      baseKind: hasDraft ? "draft" : "active",
+      layerMeta: hasDraft
+        ? (this._configData?.draftMeta ?? null)
+        : this._activeLayerMeta(),
+      pendingDefaultReverts: {},
       baseRevision:
         typeof this._configRevision === "number"
           ? this._configRevision
@@ -639,6 +740,61 @@ class SolarWindowSystemPanel extends HTMLElement {
     } else {
       defaults.indoor_entity_id = trimmed;
     }
+    edit.draftConfig.defaults = defaults;
+    const hadError = !!edit.error;
+    edit.error = null;
+    if (!hadEdit || hadError) {
+      this._render();
+    }
+    this._scheduleSettingsRefresh();
+  }
+
+  async _onDefaultInputValue(field, value) {
+    const hadEdit = !!this._settingsEdit;
+    const edit = await this._ensureSettingsEdit();
+    if (!edit) {
+      return;
+    }
+    const descriptor = this._deps.LAYERED_FIELDS.find((entry) => entry.field === field);
+    if (!descriptor) {
+      return;
+    }
+    const defaults =
+      edit.draftConfig.defaults &&
+      typeof edit.draftConfig.defaults === "object" &&
+      !Array.isArray(edit.draftConfig.defaults)
+        ? edit.draftConfig.defaults
+        : {};
+    if (
+      !edit.pendingDefaultReverts ||
+      typeof edit.pendingDefaultReverts !== "object" ||
+      Array.isArray(edit.pendingDefaultReverts)
+    ) {
+      edit.pendingDefaultReverts = {};
+    }
+    const raw = String(value ?? "").trim();
+    if (raw === "") {
+      if (Object.prototype.hasOwnProperty.call(defaults, field)) {
+        edit.pendingDefaultReverts[field] = defaults[field];
+        delete defaults[field];
+      }
+      edit.draftConfig.defaults = defaults;
+      const hadError = !!edit.error;
+      edit.error = null;
+      if (!hadEdit || hadError) {
+        this._render();
+      }
+      this._scheduleSettingsRefresh();
+      return;
+    }
+    const numeric = Number(raw);
+    if (!Number.isFinite(numeric)) {
+      edit.error = `Ungültiger Wert für „${descriptor.label}“.`;
+      this._render();
+      return;
+    }
+    delete edit.pendingDefaultReverts[field];
+    defaults[field] = numeric;
     edit.draftConfig.defaults = defaults;
     const hadError = !!edit.error;
     edit.error = null;
@@ -820,21 +976,33 @@ class SolarWindowSystemPanel extends HTMLElement {
         return;
       }
       if (saved?.error) {
-        edit.error = saved.message ?? saved.error;
+        const message = saved.message ?? saved.error;
+        this._revertUnresolvedDefaults(edit, message);
+        edit.error = message;
         this._render();
         return;
       }
-      this._rememberDraft(payload);
+      edit.pendingDefaultReverts = {};
+      this._rememberDraft(payload, saved);
+      if (!this._applyLayerMeta(edit, saved)) {
+        edit.layerMeta = null;
+      }
       const preview = await this._api.previewCurrent(this._entryId, payload);
       if (seq !== this._settingsSeq || !this._settingsEdit) {
         return;
       }
       if (preview?.error) {
-        edit.error = preview.message ?? preview.error;
+        const message = preview.message ?? preview.error;
+        this._revertUnresolvedDefaults(edit, message);
+        edit.error = message;
         this._render();
         return;
       }
       edit.preview = preview;
+      if (!this._applyLayerMeta(edit, preview)) {
+        edit.layerMeta = null;
+      }
+      this._rememberDraft(payload, preview);
       edit.error = null;
       this._render();
     } catch (err) {
@@ -865,6 +1033,82 @@ class SolarWindowSystemPanel extends HTMLElement {
     return payload;
   }
 
+  async _flushWindowEditor() {
+    const edit = this._editing;
+    if (this._debounceTimer !== null) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
+    if (!edit) {
+      return true;
+    }
+    this._editSeq += 1;
+    if (!this._api || !this._entryId) {
+      return false;
+    }
+    const payload = this._draftPayload();
+    try {
+      const saved = await this._api.saveDraft(this._entryId, payload);
+      if (this._editing !== edit) {
+        return true;
+      }
+      if (saved?.error) {
+        edit.error = saved.message ?? saved.error;
+        this._render();
+        return false;
+      }
+      this._rememberDraft(payload, saved);
+      this._applyLayerMeta(edit, saved);
+      return true;
+    } catch (err) {
+      if (this._editing === edit) {
+        edit.error = err?.message ?? String(err);
+        this._render();
+      }
+      return false;
+    }
+  }
+
+  async _flushSettingsEditor() {
+    const edit = this._settingsEdit;
+    if (this._settingsDebounceTimer !== null) {
+      clearTimeout(this._settingsDebounceTimer);
+      this._settingsDebounceTimer = null;
+    }
+    if (!edit) {
+      return true;
+    }
+    this._settingsSeq += 1;
+    if (!this._api || !this._entryId) {
+      return false;
+    }
+    const payload = clonePlain(edit.draftConfig) ?? {};
+    delete payload.revision;
+    try {
+      const saved = await this._api.saveDraft(this._entryId, payload);
+      if (this._settingsEdit !== edit) {
+        return true;
+      }
+      if (saved?.error) {
+        const message = saved.message ?? saved.error;
+        this._revertUnresolvedDefaults(edit, message);
+        edit.error = message;
+        this._render();
+        return false;
+      }
+      edit.pendingDefaultReverts = {};
+      this._rememberDraft(payload, saved);
+      this._applyLayerMeta(edit, saved);
+      return true;
+    } catch (err) {
+      if (this._settingsEdit === edit) {
+        edit.error = err?.message ?? String(err);
+        this._render();
+      }
+      return false;
+    }
+  }
+
   async _openEditor(windowId) {
     if (!this._api || !this._entryId) {
       return;
@@ -872,18 +1116,39 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (!this._configData) {
       await this._loadConfig(this._entryId);
     }
-    const base = this._configData?.draft ?? this._configData?.config;
-    if (!base) {
-      return;
+    if (this._settingsEdit) {
+      const flushed = await this._flushSettingsEditor();
+      if (!flushed) {
+        return;
+      }
+      this._settingsEdit = null;
+      this._settingsSeq += 1;
     }
-    this._settingsEdit = null;
+    if (this._editing) {
+      const flushed = await this._flushWindowEditor();
+      if (!flushed) {
+        return;
+      }
+      this._editing = null;
+    }
     if (this._settingsDebounceTimer !== null) {
       clearTimeout(this._settingsDebounceTimer);
       this._settingsDebounceTimer = null;
     }
+    const hasDraft =
+      this._configData?.draft !== null && this._configData?.draft !== undefined;
+    const base = hasDraft ? this._configData.draft : this._configData?.config;
+    if (!base) {
+      return;
+    }
+    this._editSeq += 1;
     this._editing = {
       windowId,
       draftConfig: clonePlain(base),
+      baseKind: hasDraft ? "draft" : "active",
+      layerMeta: hasDraft
+        ? (this._configData?.draftMeta ?? null)
+        : this._activeLayerMeta(),
       baseRevision:
         typeof this._configRevision === "number"
           ? this._configRevision
@@ -969,6 +1234,11 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (!edit || !this._api || !this._entryId) {
       return;
     }
+    if (this._settingsDebounceTimer !== null) {
+      clearTimeout(this._settingsDebounceTimer);
+      this._settingsDebounceTimer = null;
+    }
+    this._settingsSeq += 1;
     const payload = clonePlain(edit.draftConfig) ?? {};
     delete payload.revision;
     try {
@@ -1032,6 +1302,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       clearTimeout(this._settingsDebounceTimer);
       this._settingsDebounceTimer = null;
     }
+    this._settingsSeq += 1;
     await this._loadConfig(this._entryId);
     if (this._state) {
       this._render();
@@ -1050,7 +1321,15 @@ class SolarWindowSystemPanel extends HTMLElement {
       this._render();
       return;
     }
+    if (this._settingsDebounceTimer !== null) {
+      clearTimeout(this._settingsDebounceTimer);
+      this._settingsDebounceTimer = null;
+    }
+    this._settingsSeq += 1;
     edit.draftConfig = clonePlain(active);
+    edit.baseKind = "active";
+    edit.layerMeta = this._activeLayerMeta();
+    edit.pendingDefaultReverts = {};
     edit.baseRevision =
       typeof this._configRevision === "number"
         ? this._configRevision
@@ -1086,7 +1365,10 @@ class SolarWindowSystemPanel extends HTMLElement {
         this._render();
         return;
       }
-      this._rememberDraft(payload);
+      this._rememberDraft(payload, saved);
+      if (!this._applyLayerMeta(edit, saved)) {
+        edit.layerMeta = null;
+      }
       const preview = await this._api.previewCurrent(this._entryId, payload);
       if (seq !== this._editSeq || !this._editing) {
         return;
@@ -1097,6 +1379,10 @@ class SolarWindowSystemPanel extends HTMLElement {
         return;
       }
       edit.preview = preview;
+      if (!this._applyLayerMeta(edit, preview)) {
+        edit.layerMeta = null;
+      }
+      this._rememberDraft(payload, preview);
       const chart = await this._api.getDayChart(this._entryId, {
         window_id: edit.windowId,
         day: todayLocal(),
@@ -1126,6 +1412,11 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (!edit || !this._api || !this._entryId) {
       return;
     }
+    if (this._debounceTimer !== null) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
+    this._editSeq += 1;
     try {
       const result = await this._api.applyDraft(
         this._entryId,
@@ -1180,6 +1471,11 @@ class SolarWindowSystemPanel extends HTMLElement {
     } catch {
       // Closing the editor restores the active view either way.
     }
+    if (this._debounceTimer !== null) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
+    this._editSeq += 1;
     this._editing = null;
     this._highlightField = null;
     this._focusField = null;
@@ -1201,7 +1497,14 @@ class SolarWindowSystemPanel extends HTMLElement {
       this._render();
       return;
     }
+    if (this._debounceTimer !== null) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
+    this._editSeq += 1;
     edit.draftConfig = clonePlain(active);
+    edit.baseKind = "active";
+    edit.layerMeta = this._activeLayerMeta();
     edit.baseRevision =
       typeof this._configRevision === "number"
         ? this._configRevision
@@ -1228,6 +1531,16 @@ class SolarWindowSystemPanel extends HTMLElement {
     } catch {
       // The reload outcome surfaces via the next poll/error banner.
     }
+    if (this._debounceTimer !== null) {
+      clearTimeout(this._debounceTimer);
+      this._debounceTimer = null;
+    }
+    if (this._settingsDebounceTimer !== null) {
+      clearTimeout(this._settingsDebounceTimer);
+      this._settingsDebounceTimer = null;
+    }
+    this._editSeq += 1;
+    this._settingsSeq += 1;
     this._editing = null;
     this._settingsEdit = null;
     this._firstImport = null;
@@ -1765,16 +2078,21 @@ class SolarWindowSystemPanel extends HTMLElement {
         `<button type="button" class="action-btn" data-reload-integration>Integration neu laden</button>`;
     }
     html += `<h3>Globale Standardwerte</h3>`;
+    html +=
+      `<div class="edit-hint">Globale Regelwerte als Zahlen; leeren löscht den Eintrag. ` +
+      `Wird ein Wert dadurch für ein Fenster unauflösbar, zeigt das Backend den Fehler und der Wert wird zurückgesetzt.</div>`;
     html += `<div class="layered-grid">`;
     for (const descriptor of deps.LAYERED_FIELDS) {
-      const value =
-        Object.prototype.hasOwnProperty.call(defaults, descriptor.field)
-          ? defaults[descriptor.field]
-          : undefined;
+      const hasValue = Object.prototype.hasOwnProperty.call(defaults, descriptor.field);
+      const value = hasValue ? defaults[descriptor.field] : "";
+      const highlighted = this._highlightField === descriptor.highlight;
       html +=
         `<div class="layered-row settings-default-row">` +
-        `<div class="layered-head"><span class="layered-label">${esc(descriptor.label)}</span>` +
-        `<span class="layered-effective">Global: ${esc(value === undefined ? "–" : value)}</span></div>` +
+        `<div class="layered-head"><span class="layered-label">${esc(descriptor.label)}</span></div>` +
+        `<label class="edit-field layered-override">Global` +
+        `<input type="number" step="any" class="oc-input${highlighted ? " field-highlighted" : ""}" ` +
+        `data-default-field="${esc(descriptor.field)}" data-highlight="${esc(descriptor.highlight)}" ` +
+        `placeholder="nicht gesetzt" value="${esc(value)}"/></label>` +
         `</div>`;
     }
     html += `</div>`;
@@ -1880,12 +2198,21 @@ class SolarWindowSystemPanel extends HTMLElement {
           ? edit.draftConfig.defaults
           : {};
       const editRooms = Array.isArray(edit.draftConfig?.rooms) ? edit.draftConfig.rooms : [];
-      const draftOrigins =
-        this._configData?.origins?.[edit.windowId] ?? null;
-      const origins =
-        draftOrigins && edit.draftConfig === this._configData?.config
-          ? draftOrigins
-          : deps.deriveOriginsForWindow(draftWindow, editRooms);
+      // Backend origins (get_config / save_draft / preview_current) are
+      // authoritative; the local derivation is a clearly-labelled fallback
+      // only when the backend response carried no origins.
+      const originState = deps.resolveWindowOriginState(
+        edit.windowId,
+        edit.layerMeta,
+        draftWindow,
+        editRooms,
+      );
+      const origins = originState.origins;
+      const indoorState = deps.resolveIndoorLevelState(
+        edit.draftConfig,
+        edit.windowId,
+        edit.layerMeta,
+      );
       const roomId = typeof draftWindow.room_id === "string" ? draftWindow.room_id : null;
       const room =
         roomId === null
@@ -1904,6 +2231,11 @@ class SolarWindowSystemPanel extends HTMLElement {
         `<div class="edit-hint">Effektiver Wert und Herkunft kommen aus der geschichteten Konfiguration ` +
         `(Fenster schlägt Raum, Raum schlägt Global). Ein Override ersetzt den geerbten Wert; ` +
         `leeren heißt „erben“ und entfernt das Fenster-Override aus dem Entwurf.</div>`;
+      if (originState.source === "fallback" || indoorState.source === "fallback") {
+        html +=
+          `<div class="banner banner-problem fallback-origin-note">` +
+          `Herkunft clientseitig abgeleitet (Fallback): Das Backend hat keine Herkunftsdaten für diesen Entwurf geliefert.</div>`;
+      }
       html += `<div class="layered-grid">`;
       for (const row of layeredRows) {
         const highlighted = this._highlightField === row.field;
@@ -1931,7 +2263,7 @@ class SolarWindowSystemPanel extends HTMLElement {
       }
       html += `</div>`;
 
-      const indoor = deps.buildIndoorLevels(edit.draftConfig, edit.windowId);
+      const indoor = indoorState;
       const indoorOriginLabel =
         indoor.origin !== null ? (deps.ORIGIN_LABELS[indoor.origin] ?? indoor.origin) : "nicht gesetzt";
       const indoorMap =
@@ -2279,6 +2611,9 @@ class SolarWindowSystemPanel extends HTMLElement {
       const value = active.getAttribute(name);
       return value === null ? null : `input[${name}="${CSS.escape(value)}"]`;
     };
+    if (active.matches("input[data-default-field]")) {
+      return attr("data-default-field");
+    }
     if (active.matches("input[data-global-indoor]")) {
       return "input[data-global-indoor]";
     }

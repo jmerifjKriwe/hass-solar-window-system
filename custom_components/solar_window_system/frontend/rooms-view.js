@@ -256,6 +256,52 @@ export function buildLayeredFieldRows(
  * {global, room, window, effective, origin} with origin
  * "window" | "room" | "default" | null (null when nothing is bound).
  */
+export function resolveWindowOriginState(windowId, backendMeta, windowConfig, rooms) {
+  if (
+    isPlainObject(backendMeta) &&
+    isPlainObject(backendMeta.origins) &&
+    isPlainObject(backendMeta.origins[windowId])
+  ) {
+    return { origins: backendMeta.origins[windowId], source: "backend" };
+  }
+  // Clearly-labelled fallback only when the backend response carried no
+  // origins for this window.
+  return {
+    origins: deriveOriginsForWindow(windowConfig, rooms),
+    source: "fallback",
+  };
+}
+
+/**
+ * Resolve indoor levels, preferring backend effective_indoor/indoor_origins
+ * (save_draft / preview_current / get_config metadata) and falling back to
+ * the local three-level mapping only when the backend supplied neither.
+ */
+export function resolveIndoorLevelState(config, windowId, backendMeta) {
+  const levels = buildIndoorLevels(config, windowId);
+  const hasEffective =
+    isPlainObject(backendMeta) &&
+    isPlainObject(backendMeta.effective_indoor) &&
+    Object.prototype.hasOwnProperty.call(backendMeta.effective_indoor, windowId);
+  const hasOrigin =
+    isPlainObject(backendMeta) &&
+    isPlainObject(backendMeta.indoor_origins) &&
+    Object.prototype.hasOwnProperty.call(backendMeta.indoor_origins, windowId);
+  if (hasEffective || hasOrigin) {
+    return {
+      ...levels,
+      effective: hasEffective
+        ? valueOrNull(backendMeta.effective_indoor[windowId])
+        : levels.effective,
+      origin: hasOrigin
+        ? valueOrNull(backendMeta.indoor_origins[windowId])
+        : levels.origin,
+      source: "backend",
+    };
+  }
+  return { ...levels, source: "fallback" };
+}
+
 export function buildIndoorLevels(config, windowId) {
   const empty = {
     global: null,

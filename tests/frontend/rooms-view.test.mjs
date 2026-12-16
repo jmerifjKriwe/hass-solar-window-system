@@ -6,6 +6,8 @@ import {
   buildIndoorLevels,
   buildLayeredFieldRows,
   buildRoomRows,
+  resolveIndoorLevelState,
+  resolveWindowOriginState,
 } from "../../custom_components/solar_window_system/frontend/rooms-view.js";
 
 const DEFAULTS = {
@@ -175,6 +177,58 @@ describe("buildLayeredFieldRows", () => {
     assert.equal(row.effectiveValue, 24);
     assert.equal(row.origin, "room");
     assert.equal(row.overrideValue, null);
+  });
+});
+
+describe("backend metadata resolution", () => {
+  test("prefers backend origins and marks fallback only when absent", () => {
+    const windowConfig = { schwelle_poa_an: 310, room_id: "wohnzimmer" };
+    const rooms = [
+      { id: "wohnzimmer", name: "Wohnzimmer", overrides: { schwelle_poa_an: 320 } },
+    ];
+    const backend = {
+      origins: {
+        w1: { schwelle_poa_an: "room", temp_innen_a: "default" },
+      },
+    };
+    const backendState = resolveWindowOriginState("w1", backend, windowConfig, rooms);
+    assert.equal(backendState.source, "backend");
+    assert.equal(backendState.origins.schwelle_poa_an, "room");
+
+    const fallbackState = resolveWindowOriginState("w1", null, windowConfig, rooms);
+    assert.equal(fallbackState.source, "fallback");
+    assert.equal(fallbackState.origins.schwelle_poa_an, "window");
+
+    const missingWindow = resolveWindowOriginState(
+      "w2",
+      { origins: { w1: { schwelle_poa_an: "room" } } },
+      windowConfig,
+      rooms,
+    );
+    assert.equal(missingWindow.source, "fallback");
+  });
+
+  test("prefers backend effective_indoor and indoor_origins, fallback otherwise", () => {
+    const config = {
+      defaults: { indoor_entity_id: "sensor.global" },
+      rooms: [{ id: "r1", name: "R1", indoor_entity_id: "sensor.room" }],
+      windows: [{ window_id: "w1", room_id: "r1" }],
+      indoor_entity_ids: { w1: "sensor.window" },
+    };
+    const backend = resolveIndoorLevelState(config, "w1", {
+      effective_indoor: { w1: "sensor.backend_effective" },
+      indoor_origins: { w1: "default" },
+    });
+    assert.equal(backend.source, "backend");
+    assert.equal(backend.effective, "sensor.backend_effective");
+    assert.equal(backend.origin, "default");
+    assert.equal(backend.window, "sensor.window");
+    assert.equal(backend.room, "sensor.room");
+
+    const fallback = resolveIndoorLevelState(config, "w1", null);
+    assert.equal(fallback.source, "fallback");
+    assert.equal(fallback.effective, "sensor.window");
+    assert.equal(fallback.origin, "window");
   });
 });
 

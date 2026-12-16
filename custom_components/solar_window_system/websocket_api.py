@@ -123,6 +123,19 @@ def _entry_not_found(entry_id: str) -> dict[str, Any]:
     return {"error": "entry_not_found", "entry_id": entry_id}
 
 
+def _parsed_layer_metadata(parsed: ParsedConfig) -> dict[str, Any]:
+    """Derived layered metadata of a parsed draft (no second resolver).
+
+    Reuses the origins/effective_indoor/indoor_origins already computed by
+    parse_entry_data so draft responses match get_config exactly.
+    """
+    return {
+        "origins": copy.deepcopy(parsed.origins),
+        "effective_indoor": dict(parsed.effective_indoor),
+        "indoor_origins": dict(parsed.indoor_origins),
+    }
+
+
 def _json_number(value: Any) -> Any:
     """Finite JSON-safe number/bool passthrough; anything else becomes None."""
     if value is None or isinstance(value, bool):
@@ -315,7 +328,14 @@ async def handle_save_draft(
         parsed_draft.name, parsed_draft, include_revision=False
     )
     runtime: DecisionRuntime = store["runtime"]
-    connection.send_result(msg["id"], {"saved": True, "revision": runtime.config_revision})
+    connection.send_result(
+        msg["id"],
+        {
+            "saved": True,
+            "revision": runtime.config_revision,
+            **_parsed_layer_metadata(parsed_draft),
+        },
+    )
 
 
 @require_admin
@@ -389,6 +409,7 @@ async def handle_preview_current(
             "entry_id": entry_id,
             "taken_at": result.evaluated_at.isoformat(),
             "result": serialize_step_result(result),
+            **_parsed_layer_metadata(parsed_draft),
         },
     )
 

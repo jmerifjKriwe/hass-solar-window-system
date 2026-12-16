@@ -1,0 +1,534 @@
+import { describe, test } from "node:test";
+import assert from "node:assert/strict";
+
+// Minimal DOM stub so the real custom element module can be exercised in
+// Node without a browser: the panel's rendered HTML is captured as a string
+// and its draft/editor methods are driven directly.
+
+class FakeShadowRoot {
+  constructor() {
+    this.innerHTML = "";
+    this.activeElement = null;
+  }
+  addEventListener() {}
+  querySelector() {
+    return null;
+  }
+}
+
+class FakeHTMLElement {
+  constructor() {
+    this._shadow = new FakeShadowRoot();
+  }
+  attachShadow() {
+    return this._shadow;
+  }
+  get shadowRoot() {
+    return this._shadow;
+  }
+}
+
+globalThis.HTMLElement = FakeHTMLElement;
+globalThis.CSS = { escape: (value) => String(value) };
+const registry = new Map();
+if (!globalThis.customElements) {
+  globalThis.customElements = {
+    get: (name) => registry.get(name),
+    define: (name, cls) => registry.set(name, cls),
+  };
+}
+
+await import("../../custom_components/solar_window_system/frontend/panel.js");
+const Panel = registry.get("solar-window-system-panel") ?? customElements.get("solar-window-system-panel");
+
+const LAYERED_FIELDS = [
+  "schwelle_poa_an",
+  "schwelle_poa_diffus",
+  "schwelle_poa_c",
+  "temp_innen_a",
+  "temp_innen_b",
+  "temp_innen_c",
+  "temp_aussen_a",
+  "temp_aussen_b",
+  "temp_aussen_c",
+  "temp_prognose_c",
+];
+
+function baseConfig() {
+  return {
+    name: "Solar Window System",
+    site: {
+      latitude_deg: 50.29,
+      longitude_deg: 8.87,
+      elevation_m: 123,
+      timezone_name: "Europe/Berlin",
+    },
+    engine: { preset_factor: 1.0, sensitivity: 1.0 },
+    defaults: {
+      schwelle_poa_an: 300,
+      schwelle_poa_diffus: 1000,
+      schwelle_poa_c: 1000,
+      temp_innen_a: 22,
+      temp_innen_b: 26,
+      temp_innen_c: 26,
+      temp_aussen_a: 30,
+      temp_aussen_b: 35,
+      temp_aussen_c: 35,
+      temp_prognose_c: 35,
+      indoor_entity_id: "sensor.indoor_global",
+    },
+    rooms: [
+      {
+        id: "wohnzimmer",
+        name: "Wohnzimmer",
+        indoor_entity_id: "sensor.temperaturwohnzimmer_temperature",
+        overrides: { schwelle_poa_an: 320, temp_innen_b: 25 },
+      },
+      {
+        id: "kueche",
+        name: "Küche",
+        indoor_entity_id: null,
+        overrides: { temp_innen_a: 23 },
+      },
+    ],
+    entity_ids: { ghi: "sensor.ghi" },
+    indoor_entity_ids: {},
+    thermal: {},
+    windows: [
+      {
+        window_id: "w1",
+        name: "Wohnzimmer Süd",
+        geometry: {
+          window_id: "w1",
+          azimuth_deg: 180,
+          tilt_deg: 90,
+          width_m: 1.8,
+          height_m: 1.4,
+          frame_width_m: 0.125,
+          shade_depth_m: 0.6,
+          shade_offset_m: 0.1,
+        },
+        room_id: "wohnzimmer",
+        schwelle_poa_an: 310,
+        temp_innen_c: 27,
+        schutzraum: false,
+        start_hour: null,
+      },
+      {
+        window_id: "w2",
+        name: "Küche West",
+        geometry: {
+          window_id: "w2",
+          azimuth_deg: 270,
+          tilt_deg: 90,
+          width_m: 1.8,
+          height_m: 1.4,
+          frame_width_m: 0.125,
+          shade_depth_m: 0.6,
+          shade_offset_m: 0.1,
+        },
+        room_id: "kueche",
+        schutzraum: false,
+        start_hour: null,
+      },
+    ],
+  };
+}
+
+function deriveMeta(config) {
+  const origins = {};
+  const effective_indoor = {};
+  const indoor_origins = {};
+  for (const win of config.windows ?? []) {
+    const room = (config.rooms ?? []).find((entry) => entry?.id === win.room_id) ?? null;
+    const overrides = room?.overrides ?? {};
+    origins[win.window_id] = {};
+    for (const field of LAYERED_FIELDS) {
+      origins[win.window_id][field] = Object.prototype.hasOwnProperty.call(win, field)
+        ? "window"
+        : Object.prototype.hasOwnProperty.call(overrides, field)
+          ? "room"
+          : "default";
+    }
+    const indoorMap = config.indoor_entity_ids ?? {};
+    if (Object.prototype.hasOwnProperty.call(indoorMap, win.window_id) && indoorMap[win.window_id]) {
+      effective_indoor[win.window_id] = indoorMap[win.window_id];
+      indoor_origins[win.window_id] = "window";
+    } else if (room?.indoor_entity_id) {
+      effective_indoor[win.window_id] = room.indoor_entity_id;
+      indoor_origins[win.window_id] = "room";
+    } else if (config.defaults?.indoor_entity_id) {
+      effective_indoor[win.window_id] = config.defaults.indoor_entity_id;
+      indoor_origins[win.window_id] = "default";
+    } else {
+      effective_indoor[win.window_id] = null;
+      indoor_origins[win.window_id] = null;
+    }
+  }
+  return { origins, effective_indoor, indoor_origins };
+}
+
+function stateFixture() {
+  return {
+    entry_id: "mock_entry",
+    revision: 7,
+    last_raw_unknown: false,
+    restore_complete: true,
+    windows: {
+      w1: { shading: "on", close_window: "off", ventilate: "off", wind_cooling: "off" },
+      w2: { shading: "off", close_window: "off", ventilate: "off", wind_cooling: "off" },
+    },
+    last_result: null,
+    sun: { elevation_deg: 38.5, azimuth_deg: 205.2 },
+  };
+}
+
+async function createHarness(options = {}) {
+  const config = structuredClone(options.config ?? baseConfig());
+  let draft = options.initialDraft ? structuredClone(options.initialDraft) : null;
+  let revision = 7;
+  const calls = [];
+  const savedDrafts = [];
+
+  const transport = (rawMsg) => {
+    const msg = structuredClone(rawMsg);
+    calls.push(msg);
+    switch (msg.type) {
+      case "solar_window_system/get_state":
+        return Promise.resolve({ ...stateFixture(), revision });
+      case "solar_window_system/get_config": {
+        const meta =
+          typeof options.getConfigMeta === "function"
+            ? options.getConfigMeta(config)
+            : deriveMeta(config);
+        return Promise.resolve({
+          entry_id: "mock_entry",
+          revision,
+          config: structuredClone(config),
+          ...structuredClone(meta ?? {}),
+          draft: draft ? structuredClone(draft) : null,
+        });
+      }
+      case "solar_window_system/save_draft": {
+        savedDrafts.push(structuredClone(msg.draft));
+        if (typeof options.saveDraft === "function") {
+          return Promise.resolve(
+            options.saveDraft(msg.draft, {
+              acceptDraft: (payload, metaOverride) => {
+                draft = structuredClone(payload);
+                delete draft.revision;
+                const meta =
+                  metaOverride !== undefined
+                    ? metaOverride
+                    : typeof options.draftMeta === "function"
+                      ? options.draftMeta(payload)
+                      : deriveMeta(payload);
+                return { saved: true, revision, ...structuredClone(meta ?? {}) };
+              },
+            }),
+          );
+        }
+        const meta =
+          typeof options.draftMeta === "function"
+            ? options.draftMeta(msg.draft)
+            : deriveMeta(msg.draft);
+        draft = structuredClone(msg.draft);
+        delete draft.revision;
+        return Promise.resolve({ saved: true, revision, ...structuredClone(meta ?? {}) });
+      }
+      case "solar_window_system/preview_current": {
+        const payload = msg.draft ?? draft ?? config;
+        const meta =
+          typeof options.draftMeta === "function"
+            ? options.draftMeta(payload)
+            : deriveMeta(payload);
+        return Promise.resolve({
+          entry_id: "mock_entry",
+          taken_at: "2026-06-01T10:00:00+02:00",
+          ...structuredClone(meta ?? {}),
+          result: {
+            taken_at: "2026-06-01T10:00:00+02:00",
+            windows: {
+              w1: { load: null, rules: {}, modes: [] },
+              w2: { load: null, rules: {}, modes: [] },
+            },
+          },
+        });
+      }
+      case "solar_window_system/get_day_chart":
+        return Promise.resolve({
+          entry_id: "mock_entry",
+          window_id: msg.window_id,
+          day: msg.day,
+          source: msg.source,
+          points: [],
+          thresholds: { direct: 310, diffus: 1000, c: 1000 },
+        });
+      case "solar_window_system/apply_draft": {
+        if (typeof options.applyDraft === "function") {
+          return Promise.resolve(options.applyDraft(msg));
+        }
+        draft = null;
+        revision += 1;
+        return Promise.resolve({ applied: true, revision, reload_required: false });
+      }
+      case "solar_window_system/discard_draft":
+        draft = null;
+        return Promise.resolve({ discarded: true });
+      case "solar_window_system/reload_integration":
+        return Promise.resolve({ reloaded: true });
+      default:
+        return Promise.resolve({ error: "unsupported" });
+    }
+  };
+
+  const fakeHass = { connection: { sendMessagePromise: (msg) => transport(msg) } };
+  const panel = new Panel();
+  panel._connected = true;
+  panel._config = { entry_id: "mock_entry" };
+  panel._hass = fakeHass;
+  await panel._maybeStart();
+  for (let i = 0; i < 80 && (!panel._configData || !panel._state); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  panel._api.stopPolling();
+  panel._render();
+  return { panel, calls, savedDrafts, config };
+}
+
+function cleanup(panel) {
+  if (panel._debounceTimer !== null) {
+    clearTimeout(panel._debounceTimer);
+    panel._debounceTimer = null;
+  }
+  if (panel._settingsDebounceTimer !== null) {
+    clearTimeout(panel._settingsDebounceTimer);
+    panel._settingsDebounceTimer = null;
+  }
+  panel._api?.stopPolling();
+  panel._connected = false;
+}
+
+function fakeInput(attrName, attrValue, value) {
+  return {
+    value,
+    getAttribute: (name) => (name === attrName ? attrValue : null),
+  };
+}
+
+describe("panel backend metadata and fallback", () => {
+  test("renders backend origins and indoor metadata instead of client derivation", async () => {
+    const backendMeta = (config) => {
+      const meta = deriveMeta(config);
+      // Deliberately differs from client precedence: backend says room for
+      // schwelle_poa_an even though the draft window sets 310 itself.
+      meta.origins.w1.schwelle_poa_an = "room";
+      meta.effective_indoor.w1 = "sensor.backend_indoor";
+      meta.indoor_origins.w1 = "default";
+      return meta;
+    };
+    const h = await createHarness({
+      getConfigMeta: backendMeta,
+      draftMeta: backendMeta,
+    });
+    try {
+      await h.panel._openEditor("w1");
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.equal(h.panel._editing.baseKind, "active");
+      assert.equal(h.panel._editing.layerMeta.source, "backend");
+      assert.ok(html.includes("Effektiv: 320"));
+      assert.ok(!html.includes("Effektiv: 310"));
+      assert.ok(html.includes("origin-room"));
+      assert.ok(html.includes(">Raum<"));
+      assert.ok(html.includes("sensor.backend_indoor"));
+      assert.ok(!html.includes("fallback-origin-note"));
+      assert.ok(!html.includes("Herkunft clientseitig abgeleitet"));
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("labels fallback clearly when backend metadata is absent", async () => {
+    const h = await createHarness({
+      getConfigMeta: () => ({}),
+      draftMeta: () => ({}),
+    });
+    try {
+      await h.panel._openEditor("w1");
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.equal(h.panel._editing.layerMeta, null);
+      assert.ok(html.includes("Herkunft clientseitig abgeleitet (Fallback)"));
+      assert.ok(html.includes("fallback-origin-note"));
+      assert.ok(html.includes("Effektiv: 310"));
+      assert.ok(html.includes(">Fenster<"));
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("tracks explicit draft/active editor state", async () => {
+    const active = await createHarness();
+    try {
+      await active.panel._openEditor("w1");
+      assert.equal(active.panel._editing.baseKind, "active");
+    } finally {
+      cleanup(active.panel);
+    }
+    const draft = await createHarness({ initialDraft: baseConfig() });
+    try {
+      await draft.panel._openEditor("w1");
+      assert.equal(draft.panel._editing.baseKind, "draft");
+    } finally {
+      cleanup(draft.panel);
+    }
+  });
+});
+
+describe("panel editable global defaults", () => {
+  test("renders every layered default as a numeric input and saves edits", async () => {
+    const h = await createHarness();
+    try {
+      let html = h.panel.shadowRoot.innerHTML;
+      for (const field of LAYERED_FIELDS) {
+        assert.ok(html.includes(`data-default-field="${field}"`), `missing input for ${field}`);
+      }
+      await h.panel._onDefaultInputValue("temp_aussen_a", "12");
+      const flushed = await h.panel._flushSettingsEditor();
+      assert.equal(flushed, true);
+      assert.equal(h.savedDrafts.at(-1).defaults.temp_aussen_a, 12);
+      assert.equal(h.panel._settingsEdit.error, null);
+      html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-default-field="temp_aussen_a"[^>]*value="12"/);
+
+      await h.panel._onDefaultInputValue("temp_innen_a", "abc");
+      assert.match(h.panel._settingsEdit.error, /Ungültiger Wert/);
+      assert.equal(h.panel._settingsEdit.draftConfig.defaults.temp_innen_a, 22);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("deleting an unresolvable default shows backend error and reverts the field", async () => {
+    const h = await createHarness({
+      saveDraft: (payload, ctx) => {
+        if (!Object.prototype.hasOwnProperty.call(payload.defaults ?? {}, "schwelle_poa_an")) {
+          return {
+            saved: false,
+            error: "invalid_config",
+            message:
+              "windows[1].schwelle_poa_an: missing and no room/default provides it (window_id 'w2')",
+          };
+        }
+        return ctx.acceptDraft(payload);
+      },
+    });
+    try {
+      await h.panel._onDefaultInputValue("schwelle_poa_an", "");
+      const flushed = await h.panel._flushSettingsEditor();
+      assert.equal(flushed, false);
+      assert.match(h.panel._settingsEdit.error, /schwelle_poa_an/);
+      assert.equal(h.panel._settingsEdit.draftConfig.defaults.schwelle_poa_an, 300);
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.match(html, /data-default-field="schwelle_poa_an"[^>]*value="300"/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+});
+
+describe("panel safe editor switches and timers", () => {
+  test("flushes and awaits a pending settings save before opening the window editor", async () => {
+    let holdNextSave = false;
+    let heldResolve = null;
+    let heldPayload = null;
+    const h = await createHarness({
+      saveDraft: (payload, ctx) => {
+        if (holdNextSave) {
+          holdNextSave = false;
+          heldPayload = structuredClone(payload);
+          return new Promise((resolve) => {
+            heldResolve = () => resolve(ctx.acceptDraft(payload));
+          });
+        }
+        return ctx.acceptDraft(payload);
+      },
+    });
+    try {
+      await h.panel._openRoomEditor("wohnzimmer");
+      h.panel._onRoomOverrideInput(fakeInput("data-room-override", "temp_innen_b", "24"));
+      assert.notEqual(h.panel._settingsDebounceTimer, null);
+      holdNextSave = true;
+      const switchPromise = h.panel._openEditor("w1");
+      for (let i = 0; i < 50 && heldResolve === null; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      assert.ok(heldPayload, "pending settings draft was flushed before switching");
+      assert.equal(heldPayload.rooms[0].overrides.temp_innen_b, 24);
+      assert.equal(h.panel._settingsDebounceTimer, null);
+      // Switch is blocked until the awaited save finishes.
+      assert.equal(h.panel._editing, null);
+      assert.ok(h.panel._settingsEdit);
+      heldResolve();
+      await switchPromise;
+      assert.equal(h.panel._settingsEdit, null);
+      assert.equal(h.panel._editing.windowId, "w1");
+      assert.equal(h.panel._configData.draft.rooms[0].overrides.temp_innen_b, 24);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("flushes a pending window save before opening the room editor", async () => {
+    const h = await createHarness();
+    try {
+      await h.panel._openEditor("w1");
+      h.panel._onWindowOverrideInput(fakeInput("data-window-override", "temp_innen_c", "29"));
+      assert.notEqual(h.panel._debounceTimer, null);
+      await h.panel._openRoomEditor("wohnzimmer");
+      assert.equal(h.panel._debounceTimer, null);
+      assert.equal(h.panel._editing, null);
+      assert.equal(h.panel._settingsEdit.selectedRoomId, "wohnzimmer");
+      const saved = h.savedDrafts.find(
+        (draft) => draft.windows?.find((w) => w.window_id === "w1")?.temp_innen_c === 29,
+      );
+      assert.ok(saved, "window draft with the pending override was saved before switching");
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("clears pending save timers on apply so no stale draft is saved afterwards", async () => {
+    const windowHarness = await createHarness();
+    try {
+      await windowHarness.panel._openEditor("w1");
+      windowHarness.panel._onWindowOverrideInput(
+        fakeInput("data-window-override", "temp_innen_b", "24"),
+      );
+      assert.notEqual(windowHarness.panel._debounceTimer, null);
+      const savesBeforeApply = windowHarness.savedDrafts.length;
+      await windowHarness.panel._applyDraft();
+      assert.equal(windowHarness.panel._debounceTimer, null);
+      assert.equal(windowHarness.savedDrafts.length, savesBeforeApply);
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      assert.equal(windowHarness.savedDrafts.length, savesBeforeApply);
+    } finally {
+      cleanup(windowHarness.panel);
+    }
+
+    const settingsHarness = await createHarness();
+    try {
+      await settingsHarness.panel._openRoomEditor("wohnzimmer");
+      settingsHarness.panel._onRoomOverrideInput(
+        fakeInput("data-room-override", "temp_innen_b", "24"),
+      );
+      assert.notEqual(settingsHarness.panel._settingsDebounceTimer, null);
+      const savesBeforeApply = settingsHarness.savedDrafts.length;
+      await settingsHarness.panel._applySettingsDraft();
+      assert.equal(settingsHarness.panel._settingsDebounceTimer, null);
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      assert.equal(settingsHarness.savedDrafts.length, savesBeforeApply);
+    } finally {
+      cleanup(settingsHarness.panel);
+    }
+  });
+});

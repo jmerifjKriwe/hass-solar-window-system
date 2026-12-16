@@ -232,6 +232,15 @@ function deriveConfigMeta(config) {
   return { defaults, rooms, origins, effectiveIndoor, indoorOrigins };
 }
 
+function layerResponseMeta(config) {
+  const meta = deriveConfigMeta(config);
+  return {
+    origins: structuredClone(meta.origins),
+    effective_indoor: structuredClone(meta.effectiveIndoor),
+    indoor_origins: structuredClone(meta.indoorOrigins),
+  };
+}
+
 function effectiveField(config, windowId, field) {
   const { defaults, rooms, windows } = configCollections(config);
   const win = windows.find((entry) => entry?.window_id === windowId) ?? null;
@@ -352,6 +361,7 @@ function previewCurrent(msg) {
   return {
     entry_id: msg.entry_id,
     taken_at: "2026-06-01T10:00:00+02:00",
+    ...layerResponseMeta(draft),
     result: {
       taken_at: "2026-06-01T10:00:00+02:00",
       policy: "live",
@@ -546,9 +556,10 @@ const fakeHass = {
           });
         }
         case "solar_window_system/save_draft": {
+          const meta = layerResponseMeta(msg.draft);
           backend.draft = structuredClone(msg.draft);
           delete backend.draft.revision;
-          return Promise.resolve({ saved: true, revision: backend.revision });
+          return Promise.resolve({ saved: true, revision: backend.revision, ...meta });
         }
         case "solar_window_system/discard_draft": {
           const existed = backend.draft !== null;

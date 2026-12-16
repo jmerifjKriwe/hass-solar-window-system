@@ -1681,6 +1681,39 @@ async def test_save_draft_accepts_layered_shape_and_rejects_invalid(hass, hass_w
     assert "nope" in rejected_default["message"]
 
 
+async def test_draft_responses_include_parsed_layer_metadata(hass, hass_ws_client) -> None:
+    from custom_components.solar_window_system.config import parse_entry_data
+
+    await setup_entry(hass, make_layered_data())
+    client = await hass_ws_client()
+    config_result = await ws_result(client, {"type": f"{DOMAIN}/get_config", "entry_id": ENTRY_ID})
+    draft = draft_from_config(config_result["config"])
+    draft["rooms"][0]["overrides"]["schwelle_poa_an"] = 360.0
+    draft["defaults"]["temp_aussen_a"] = 12.0
+    draft["indoor_entity_ids"] = {"w2": "sensor.indoor_window"}
+    parsed = parse_entry_data(draft)
+
+    saved = await ws_result(
+        client, {"type": f"{DOMAIN}/save_draft", "entry_id": ENTRY_ID, "draft": draft}
+    )
+    assert saved["saved"] is True
+    assert saved["origins"] == parsed.origins
+    assert saved["effective_indoor"] == parsed.effective_indoor
+    assert saved["indoor_origins"] == parsed.indoor_origins
+    assert saved["origins"]["w1"]["schwelle_poa_an"] == "room"
+    assert saved["origins"]["w2"]["temp_innen_a"] == "default"
+    assert saved["effective_indoor"]["w2"] == "sensor.indoor_window"
+    assert saved["indoor_origins"] == {"w1": "room", "w2": "window"}
+
+    preview = await ws_result(
+        client, {"type": f"{DOMAIN}/preview_current", "entry_id": ENTRY_ID, "draft": draft}
+    )
+    assert "error" not in preview
+    assert preview["origins"] == parsed.origins
+    assert preview["effective_indoor"] == parsed.effective_indoor
+    assert preview["indoor_origins"] == parsed.indoor_origins
+
+
 async def test_apply_draft_room_and_default_edits_are_non_structural(
     hass, hass_ws_client, monkeypatch
 ) -> None:
