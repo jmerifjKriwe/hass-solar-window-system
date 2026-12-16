@@ -662,3 +662,21 @@ def test_window_minimal_uses_defaults_name_fallback_and_window_only_fields() -> 
     assert parsed.origins["w1"] == dict.fromkeys(LAYERED_FIELDS, "default")
     assert parsed.effective_indoor == {"w1": None}
     assert parsed.snapshot_config.indoor_entity_ids == {}
+
+
+def test_engine_defaults_follow_system_config_field_defaults() -> None:
+    from dataclasses import fields
+
+    from custom_components.solar_window_system.engine.engine import SystemConfig
+
+    parsed = parse_entry_data(
+        {"name": "Defaults", "site": {"latitude_deg": 50.0, "longitude_deg": 8.0}}
+    )
+    expected = {
+        spec.name: spec.default
+        for spec in fields(SystemConfig)
+        if spec.name not in ("site", "windows")
+    }
+    assert expected  # guard: the dataclass actually exposes engine defaults
+    for name, value in expected.items():
+        assert getattr(parsed.engine_config, name) == value, name

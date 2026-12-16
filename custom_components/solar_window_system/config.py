@@ -87,7 +87,8 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import MISSING, dataclass, field
+from dataclasses import fields as dataclass_fields
 from datetime import timedelta
 from typing import Any, NoReturn
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -160,33 +161,12 @@ _ENGINE_TIMEDELTA_FIELDS = (
     "debounce_wind_cooling_off",
     "wind_stable_delay",
 )
+# Engine defaults are the SystemConfig field defaults, derived (not
+# duplicated) so the parser and the engine can never drift apart.
 _ENGINE_DEFAULTS: dict[str, Any] = {
-    "preset_factor": 1.0,
-    "sensitivity": 1.0,
-    "children_factor": 0.8,
-    "temp_offset": 0.0,
-    "hysterese": 1.0,
-    "preheat_margin": 1.0,
-    "cooling_release_threshold": 350.0,
-    "thermal_forecast_threshold": 28.0,
-    "thermal_indoor_min": 21.5,
-    "wind_min_kmh": 8.0,
-    "gust_max_kmh": 45.0,
-    "wind_temp_tol": 0.5,
-    "scenario_b": True,
-    "scenario_c": True,
-    "thermal_protection": True,
-    "wind_cooling": True,
-    "eval_interval": timedelta(seconds=120),
-    "debounce_shading_on": timedelta(minutes=3),
-    "debounce_shading_off": timedelta(minutes=5),
-    "debounce_close_window_on": timedelta(minutes=10),
-    "debounce_close_window_off": timedelta(minutes=5),
-    "debounce_ventilate_on": timedelta(minutes=5),
-    "debounce_ventilate_off": timedelta(minutes=5),
-    "debounce_wind_cooling_on": timedelta(minutes=5),
-    "debounce_wind_cooling_off": timedelta(minutes=5),
-    "wind_stable_delay": timedelta(minutes=10),
+    spec.name: spec.default
+    for spec in dataclass_fields(SystemConfig)
+    if spec.name not in ("site", "windows") and spec.default is not MISSING
 }
 
 _WINDOW_KEYS = frozenset(
