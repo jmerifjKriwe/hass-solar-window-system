@@ -1811,7 +1811,11 @@ class SolarWindowSystemPanel extends HTMLElement {
     if (!edit) {
       return;
     }
-    edit.newWindow = this._createNewWindowForm();
+    // Keep an already open form (and whatever the user typed) instead of
+    // silently discarding it; Abbrechen is the explicit way to reset it.
+    if (!edit.newWindow) {
+      edit.newWindow = this._createNewWindowForm();
+    }
     edit.error = null;
     edit.notice = null;
     this._render();
@@ -1833,14 +1837,24 @@ class SolarWindowSystemPanel extends HTMLElement {
     }
     edit.newWindow[field] =
       value === null || value === undefined ? "" : String(value);
+    let cleared = false;
     if (
       edit.newWindow.errors &&
       typeof edit.newWindow.errors === "object" &&
       Object.prototype.hasOwnProperty.call(edit.newWindow.errors, field)
     ) {
       delete edit.newWindow.errors[field];
+      cleared = true;
     }
-    edit.newWindow.error = null;
+    if (edit.newWindow.error) {
+      edit.newWindow.error = null;
+      cleared = true;
+    }
+    // Re-render only when an error was actually on screen, so typing in a
+    // clean form keeps its focus and does no per-keystroke DOM work.
+    if (cleared) {
+      this._render();
+    }
   }
 
   async _submitNewWindow() {
@@ -1872,11 +1886,19 @@ class SolarWindowSystemPanel extends HTMLElement {
       this._render();
       return;
     }
+    if (edit.newWindowInFlight) {
+      return;
+    }
+    edit.newWindowInFlight = true;
     const candidate = this._deps.applyNewWindowToDraft(edit.draftConfig, fields);
     const addedWindow = candidate.windows[candidate.windows.length - 1];
     const payload = clonePlain(candidate) ?? {};
     delete payload.revision;
-    if (this._settingsDebounceTimer !== null) {
+    // Remember whether a debounced save was pending: it is cancelled for the
+    // submit, but must be rescheduled when the submit fails, or the edits made
+    // before opening the form would never reach the backend draft.
+    const hadPendingSettingsSave = this._settingsDebounceTimer !== null;
+    if (hadPendingSettingsSave) {
       clearTimeout(this._settingsDebounceTimer);
       this._settingsDebounceTimer = null;
     }
@@ -1893,6 +1915,9 @@ class SolarWindowSystemPanel extends HTMLElement {
         form.error = message;
         form.errors = {};
         edit.error = null;
+        if (hadPendingSettingsSave) {
+          this._scheduleSettingsRefresh();
+        }
         this._render();
         return;
       }
@@ -1913,8 +1938,13 @@ class SolarWindowSystemPanel extends HTMLElement {
     } catch (err) {
       if (this._settingsEdit === edit && edit.newWindow) {
         form.error = err?.message ?? String(err);
+        if (hadPendingSettingsSave) {
+          this._scheduleSettingsRefresh();
+        }
         this._render();
       }
+    } finally {
+      edit.newWindowInFlight = false;
     }
   }
 
@@ -2460,7 +2490,7 @@ class SolarWindowSystemPanel extends HTMLElement {
         this._render();
         return;
       }
-      this._rememberDraft(payload);
+      this._rememberDraft(payload, saved);
       fi.notice =
         "Import in den Entwurf übernommen – prüfen und dann „Übernehmen“ klicken. " +
         "Es erfolgt kein automatisches Übernehmen." +

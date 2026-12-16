@@ -1260,10 +1260,130 @@ describe("panel create window form", () => {
     }
   });
 
-  test("escapes room names and form values in all new render paths", async () => {
+  test("ignores a second submit while the first save is in flight", async () => {
+    const gate = deferred();
+    let newWindowSaves = 0;
+    const h = await createHarness({
+      saveDraft: (payload) => {
+        if ((payload.windows ?? []).some((win) => win.window_id === "w3")) {
+          newWindowSaves += 1;
+          return gate.promise;
+        }
+        return { saved: true, revision: 7 };
+      },
+    });
+    try {
+      await h.panel._openSettingsEditor();
+      await h.panel._openNewWindowForm();
+      await fillValidNewWindow(h.panel);
+      const first = h.panel._submitNewWindow();
+      const second = h.panel._submitNewWindow();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(newWindowSaves, 1, "double click sends only one save_draft");
+      gate.resolve({ saved: true, revision: 7 });
+      await Promise.all([first, second]);
+      assert.equal(h.panel._settingsEdit.newWindow, null);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("clears a rendered backend error when the field is edited", async () => {
+    const h = await createHarness({
+      saveDraft: (payload) =>
+        (payload.windows ?? []).some((win) => win.window_id === "w3")
+          ? {
+              saved: false,
+              error: "invalid_config",
+              message: "windows[2].geometry.width_m: too small",
+            }
+          : { saved: true, revision: 7 },
+    });
+    try {
+      await h.panel._openSettingsEditor();
+      await h.panel._openNewWindowForm();
+      await fillValidNewWindow(h.panel);
+      await h.panel._submitNewWindow();
+      assert.match(h.panel.shadowRoot.innerHTML, /windows\[2\]\.geometry\.width_m/);
+
+      h.panel._onNewWindowField("width", "1.6");
+      const html = h.panel.shadowRoot.innerHTML;
+      assert.doesNotMatch(html, /windows\[2\]\.geometry\.width_m/);
+      assert.match(html, /data-new-window-field="width"[^>]*value="1.6"/);
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("reopening the create form keeps typed values", async () => {
+    const h = await createHarness();
+    try {
+      await h.panel._openSettingsEditor();
+      await h.panel._openNewWindowForm();
+      await fillValidNewWindow(h.panel, { name: "Zwischenstand" });
+      await h.panel._openNewWindowForm();
+      assert.equal(h.panel._settingsEdit.newWindow.name, "Zwischenstand");
+      assert.match(
+        h.panel.shadowRoot.innerHTML,
+        /data-new-window-field="name"[^>]*value="Zwischenstand"/,
+      );
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("reschedules the pending settings save when the new-window save fails", async () => {
+    const h = await createHarness({
+      saveDraft: (payload) =>
+        (payload.windows ?? []).some((win) => win.window_id === "w3")
+          ? { saved: false, error: "invalid_config", message: "bad window" }
+          : { saved: true, revision: 7 },
+    });
+    try {
+      await h.panel._openSettingsEditor();
+      h.panel._scheduleSettingsRefresh();
+      assert.notEqual(h.panel._settingsDebounceTimer, null);
+      await h.panel._openNewWindowForm();
+      await fillValidNewWindow(h.panel);
+      await h.panel._submitNewWindow();
+      assert.notEqual(
+        h.panel._settingsDebounceTimer,
+        null,
+        "cancelled debounce is rescheduled after the failed submit",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      const lastSaved = h.savedDrafts.at(-1);
+      assert.ok(lastSaved);
+      assert.equal(
+        lastSaved.windows.some((win) => win.window_id === "w3"),
+        false,
+        "the rescheduled save persists the pre-submit draft",
+      );
+    } finally {
+      cleanup(h.panel);
+    }
+  });
+
+  test("escapes room names, room ids, form values and backend errors", async () => {
     const config = baseConfig();
     config.rooms[0].name = '<img src=x onerror="alert(1)">';
-    const h = await createHarness({ config });
+    config.rooms.push({
+      id: '<img src=x onerror="alert(2)">',
+      name: "Böser Raum",
+      indoor_entity_id: null,
+      overrides: {},
+    });
+    const h = await createHarness({
+      config,
+      saveDraft: (payload) =>
+        (payload.windows ?? []).some((win) => win.window_id === "w3")
+          ? {
+              saved: false,
+              error: "invalid_config",
+              message: '<img src=x onerror="alert(3)">',
+            }
+          : { saved: true, revision: 7 },
+    });
     try {
       await h.panel._openEditor("w1");
       let html = h.panel.shadowRoot.innerHTML;
@@ -1284,6 +1404,19 @@ describe("panel create window form", () => {
       assert.ok(!html.includes('<img src=x onerror='));
       assert.ok(
         html.includes("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"),
+      );
+      // Room ids render as option values/labels and must be escaped too.
+      assert.ok(
+        html.includes("&lt;img src=x onerror=&quot;alert(2)&quot;&gt;"),
+      );
+
+      h.panel._onNewWindowField("width", "1.5");
+      await h.panel._submitNewWindow();
+      html = h.panel.shadowRoot.innerHTML;
+      // The backend error banner is escaped like any other injected text.
+      assert.ok(!html.includes('<img src=x onerror="alert(3)">'));
+      assert.ok(
+        html.includes("&lt;img src=x onerror=&quot;alert(3)&quot;&gt;"),
       );
     } finally {
       cleanup(h.panel);
@@ -1585,6 +1718,12 @@ describe("panel first-import room derivation", () => {
       );
       html = h.panel.shadowRoot.innerHTML;
       assert.match(html, /kein automatisches Übernehmen/i);
+      // The save response carries the layered meta; remembering it keeps the
+      // origin badges from falling back to a banner until the next preview.
+      assert.ok(
+        h.panel._configData.draftMeta?.origins,
+        "draft meta comes from the save response, not only from a later preview",
+      );
     } finally {
       cleanup(h.panel);
     }
